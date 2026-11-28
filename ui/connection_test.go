@@ -17,9 +17,10 @@ func TestConnectionChoice(t *testing.T) {
 	ta := newTestApp(t, fakeapi.ThreePhones)
 	ta.sync()
 	ta.page, ta.set.sec = pageSettings, secPhones
-	tt := mg.NewTester(ta.view, 1280, 1400)
+	tt := mg.NewTester(ta.view, 1280, 1600)
 	ta.waitFor(t, "the iPhone's connections", func() bool { tt.Frame(); _, ok := ta.conn.got["iphone-17"]; return ok })
 	tt.Frame()
+	tt.Scroll(640, 400, 0, 2000)
 	for _, want := range []string{locales.ConnectionTitle(), locales.ConnectionAutoNow("CoreDevice"), locales.ConnectionWDA(), locales.ConnectionNotInstalled()} {
 		if !hasText(tt, want) {
 			t.Errorf("no %q in %q", want, tt.Texts())

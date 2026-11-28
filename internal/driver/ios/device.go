@@ -142,7 +142,8 @@ type Device struct {
 	capture     captureMarks // what screenshots did not show (capture.go)
 	pb          *pbConn
 
-	logs appLogs // the apps whose logs a task reads (logs.go)
+	logs appLogs    // the apps whose logs a task reads (logs.go)
+	rt   runtimeLog // the phone's runtime log for the person (runtimelog.go)
 
 	typeStats   TypeStats // guarded by mu
 	inputNote   string    // for the agent, about the last Type (TakeInputNote); guarded by mu
@@ -1193,6 +1194,7 @@ func (d *Device) Close() error {
 	}
 	d.svcMu.Unlock()
 	d.logs.stopAll()
+	d.rt.stop()
 	errs = append(errs, d.cur().Close())
 	return errors.Join(errs...)
 }

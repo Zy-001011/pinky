@@ -61,6 +61,7 @@ func (a *app) changed() {
 	if a.opt.OnSettings != nil {
 		a.opt.OnSettings(old, a.settings.clone())
 	}
+	a.considerAutoUnlock()
 }
 
 // clone returns s with a list of blocked apps, and maps, of its own.
@@ -68,6 +69,21 @@ func (s Settings) clone() Settings {
 	s.BlockedApps = append([]BlockedApp(nil), s.BlockedApps...)
 	s.PilotModels = maps.Clone(s.PilotModels)
 	s.PilotURLs = maps.Clone(s.PilotURLs)
+	if s.PhoneUnlock != nil {
+		m := make(map[string]PhoneUnlockPref, len(s.PhoneUnlock))
+		for id, p := range s.PhoneUnlock {
+			if p.AutoUnlock != nil {
+				v := *p.AutoUnlock
+				p.AutoUnlock = &v
+			}
+			if p.AutoEnter != nil {
+				v := *p.AutoEnter
+				p.AutoEnter = &v
+			}
+			m[id] = p
+		}
+		s.PhoneUnlock = m
+	}
 	return s
 }
 
@@ -310,6 +326,8 @@ func (a *app) settingsSafety(c *mg.Context) {
 			settingRow(c, locales.SettingsUnlockFromComputer(), locales.UnlockNotAvailable(), false, nil)
 		} else {
 			a.toggleRow(c, "unlock", locales.SettingsUnlockFromComputer(), desc, false, &st.UnlockFromComputer)
+			a.toggleRow(c, "auto-unlock", locales.SettingsAutoUnlock(), locales.SettingsAutoUnlockDesc(), false, &st.AutoUnlock)
+			a.toggleRow(c, "auto-enter", locales.SettingsAutoEnter(), locales.SettingsAutoEnterDesc(), false, &st.AutoEnterPassword)
 		}
 		a.offWhile(c, rulesYAML).Children(func() {
 			a.toggleRow(c, "codes", locales.SettingsSafetyHideCodes(), locales.SettingsSafetyHideCodesDesc(), false, &st.HideCodes)
@@ -431,6 +449,7 @@ func (a *app) settingsPhones(c *mg.Context) {
 						a.pinForm(c, d, "settings")
 					})
 				}
+				a.phoneAutoRows(c, d)
 				a.windowSettingsRow(c, d)
 				if d.Features.Background {
 					a.backgroundRow(c, d, false)
@@ -472,6 +491,44 @@ func (a *app) settingsPhones(c *mg.Context) {
 		}
 	})
 	a.webMirrorSettings(c)
+}
+
+// phoneAutoRows is a phone's automatic unlock switches. A choice here is
+// kept for this phone; otherwise Safety's switch applies. Remove, next to
+// a saved PIN, clears the passcode. Unlock without asking stays a separate
+// control below.
+func (a *app) phoneAutoRows(c *mg.Context, d gateway.DeviceView) {
+	if !d.Features.Unlock || (a.pin.ready && !a.pin.supported) {
+		return
+	}
+	id := d.Info.ID
+	st := &a.settings
+	unlockOn := st.phoneAutoUnlock(id)
+	if a.toggleRowFor(c, "auto-unlock-"+id, locales.SettingsAutoUnlock(), locales.SettingsAutoPhoneDesc(), false, &unlockOn) {
+		st.setPhoneAutoUnlock(id, unlockOn)
+		a.changed()
+	}
+	if p := st.PhoneUnlock[id]; p.AutoUnlock != nil {
+		groupRow(c, mg.Row(c).Justify(mg.End), false).Children(func() {
+			if linkButton(c.Key("auto-unlock-clear-"+id), locales.SettingsAutoUseSafety()).Label(locales.SettingsAutoUseSafetyUnlock(d.Info.Name)).Clicked() {
+				st.clearPhoneAutoUnlock(id)
+				a.changed()
+			}
+		})
+	}
+	enterOn := st.phoneAutoEnter(id)
+	if a.toggleRowFor(c, "auto-enter-"+id, locales.SettingsAutoEnter(), locales.SettingsAutoEnterPhoneDesc(), false, &enterOn) {
+		st.setPhoneAutoEnter(id, enterOn)
+		a.changed()
+	}
+	if p := st.PhoneUnlock[id]; p.AutoEnter != nil {
+		groupRow(c, mg.Row(c).Justify(mg.End), false).Children(func() {
+			if linkButton(c.Key("auto-enter-clear-"+id), locales.SettingsAutoUseSafety()).Label(locales.SettingsAutoUseSafetyEnter(d.Info.Name)).Clicked() {
+				st.clearPhoneAutoEnter(id)
+				a.changed()
+			}
+		})
+	}
 }
 
 // phoneHead is the head of a phone's group in Settings › Phones: its

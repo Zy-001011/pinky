@@ -40,6 +40,11 @@ type pinState struct {
 	// changes: phones lock out, or erase themselves, after repeated wrong
 	// PINs. The person can still try it once more with Try again.
 	wrong map[string]bool
+	// autoTried is a phone Pinky already tried to unlock by itself during
+	// this lock. It is cleared once the phone is seen unlocked, so the
+	// next lock can try once. A wrong PIN is not tried again until the
+	// person asks (wrong).
+	autoTried map[string]bool
 }
 
 // notAvailableHere is what the client says where the system has no
@@ -92,6 +97,7 @@ func (a *app) loadPINs() {
 			for id, ok := range has {
 				st.saved[id] = ok
 			}
+			a.considerAutoUnlock()
 		})
 	}()
 }
@@ -421,6 +427,78 @@ func (a *app) lockCard(c *mg.Context, d gateway.DeviceView) {
 				a.pin.later[id] = true
 			}
 		}
+	})
+}
+
+// reachLocker is the gateway's ReachLock: wake the phone and bring up
+// its passcode prompt without typing the passcode.
+type reachLocker interface {
+	ReachLock(deviceID string) error
+}
+
+// considerAutoUnlock unlocks a locked phone by itself when the person
+// turned that on. It tries once per lock. Typing the saved passcode
+// needs the separate switch, and still goes through Unlock, which asks
+// the keychain before it reads the passcode. Agents never see it. An
+// official Unlock without asking window already covers agent steps, so
+// a phone with one open is left to that path.
+func (a *app) considerAutoUnlock() {
+	if !a.settings.UnlockFromComputer || !a.pin.ready || !a.pin.supported {
+		return
+	}
+	if a.pin.autoTried == nil {
+		a.pin.autoTried = map[string]bool{}
+	}
+	for _, d := range a.devices {
+		id := d.Info.ID
+		if windowOn(d) {
+			continue
+		}
+		locked := d.Status == gateway.DeviceLocked || a.unlocks[id]
+		if !locked {
+			delete(a.pin.autoTried, id)
+			continue
+		}
+		if !d.Features.Unlock || !a.settings.autoUnlockOn(id) {
+			continue
+		}
+		if a.pin.unlocking[id] || a.pin.wrong[id] || a.pin.autoTried[id] {
+			continue
+		}
+		a.pin.autoTried[id] = true
+		if a.settings.phoneAutoEnter(id) && a.pin.saved[id] {
+			a.unlock(id)
+			continue
+		}
+		a.reachLock(id)
+	}
+}
+
+// reachLock brings up the lock screen without typing a passcode.
+func (a *app) reachLock(id string) {
+	rl, ok := a.api.(reachLocker)
+	if !ok || a.pin.unlocking[id] {
+		return
+	}
+	a.pin.unlocking[id] = true
+	name := id
+	if d := a.device(id); d != nil {
+		name = d.Info.Name
+	}
+	a.call(id, locales.UnlockCallWhat(), func() error {
+		err := rl.ReachLock(id)
+		a.post(func() {
+			delete(a.pin.unlocking, id)
+			if err == nil {
+				delete(a.pin.wrong, id)
+			}
+			if err != nil && !errors.Is(err, driver.ErrPINNotEntered) {
+				if msg := unlockError(err, name); msg != "" {
+					a.toasts = append(a.toasts, msg)
+				}
+			}
+		})
+		return nil
 	})
 }
 

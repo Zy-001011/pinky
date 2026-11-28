@@ -567,3 +567,8 @@ GitHub DIYgod/pinky#231; the gateway's side, and when a window unlocks a phone, 
 - **Ending from the client.** Saving or removing the phone's PIN ends its window first (`windowEnder`), with a toast that it ended; removing the phone forgets the client's state for it (`forgetPhone`). A newly refused PIN (`DeviceView.UnlockRefused`) marks the phone's PIN wrong (`noteRefusedPINs`), so the unlock card offers Try again rather than Unlock, and the switch stays off until the phone is unlocked or its PIN changes.
 - **Steps.** `internal/gwtext` translates the gateway's steps: "Unlocked without asking (until 18:30)" and its three failures.
 - **Tests.** `ui/unlockwindow_test.go`: turning it on in Settings and in ⋯, the lengths, confirming, cancelling, a window ended while the person confirmed, End on the strip, running out, what keeps the switch off, a refused PIN, the PIN changed or removed, a removed phone, an API without windows, the words for the time left, and the lengths and the strip fitting in English, Chinese and Japanese (`TestUnlockWindowFits`).
+
+## Runtime logs and automatic unlock (2026-11-28)
+
+- **Runtime logs.** ⋯ under the mirror opens the phone's recent log: Android logcat, or an iPhone's syslog from the moment it is opened (the phone keeps no older log). Filter, level, refresh and Save. Agents still use `phone_logs` for one app. See [device-logs.md](device-logs.md).
+- **Unlock automatically** and **Enter the saved passcode automatically**, off by default, in Settings › Safety and per phone in Settings › Phones. The passcode stays in the keychain. This is separate from official **Unlock without asking**. See [auto-unlock.md](auto-unlock.md).

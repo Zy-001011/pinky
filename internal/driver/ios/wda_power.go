@@ -21,6 +21,16 @@ func (d *WDADevice) Unlock(ctx context.Context, pin string) error {
 	return unlock(ctx, &wdaPower{d: d}, pin)
 }
 
+// ReachLock implements driver.ReachLocker through WebDriverAgent, with the
+// same wake and swipe as Unlock and without typing a passcode.
+func (d *WDADevice) ReachLock(ctx context.Context) error {
+	unlocked, err := reachPad(ctx, &wdaPower{d: d})
+	if err != nil || unlocked {
+		return err
+	}
+	return fmt.Errorf("unlock: the passcode pad is up and nothing was entered: %w", driver.ErrPINNotEntered)
+}
+
 // lockState reads whether the phone needs its passcode: from lockdown, as
 // the CoreDevice path does, or from WDA on a simulator, which has no
 // lockdown, or when lockdown does not answer (over Wi-Fi it can fail, and
@@ -239,4 +249,7 @@ func strokeRune(k keyStroke) (rune, bool) {
 	return 0, false
 }
 
-var _ driver.Unlocker = (*WDADevice)(nil)
+var (
+	_ driver.Unlocker    = (*WDADevice)(nil)
+	_ driver.ReachLocker = (*WDADevice)(nil)
+)

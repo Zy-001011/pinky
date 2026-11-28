@@ -120,6 +120,36 @@ const (
 	lockPoll     = 200 * time.Millisecond // between lock checks
 )
 
+// ReachLock implements driver.ReachLocker. It wakes the screen and brings
+// up the PIN pad or password field the same way Unlock does, and types
+// nothing. It returns nil when the lock screen is gone and
+// ErrPINNotEntered when a passcode is still required.
+func (d *Device) ReachLock(ctx context.Context) error {
+	d.used()
+	l, err := d.session(ctx)
+	if err != nil {
+		return err
+	}
+	if err := d.wakeNow(ctx, l); err != nil {
+		return err
+	}
+	locked, err := d.Locked(ctx)
+	if err != nil || !locked {
+		return err
+	}
+	b, err := d.showBouncer(ctx, l)
+	if err != nil {
+		return err
+	}
+	if b.kind == bouncerGone {
+		return nil
+	}
+	if b.kind == bouncerPattern {
+		return fmt.Errorf("android: the phone is locked with a pattern; Pinky enters only a PIN or a password: %w", driver.ErrUnsupported)
+	}
+	return fmt.Errorf("android: the passcode screen is up and nothing was entered: %w", driver.ErrPINNotEntered)
+}
+
 // Unlock implements driver.Unlocker. It wakes the screen, asks the system
 // to dismiss the lock screen (`wm dismiss-keyguard`, which shows the PIN
 // pad on a secure lock screen), and swipes up if no PIN pad or password

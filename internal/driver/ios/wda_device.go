@@ -72,7 +72,8 @@ type WDADevice struct {
 	closeOnce sync.Once
 	idle      wdaIdle // rest_wda.go
 
-	logs    appLogs // the apps whose logs a task reads (logs.go)
+	logs    appLogs    // the apps whose logs a task reads (logs.go)
+	rt      runtimeLog // the phone's runtime log for the person (runtimelog.go)
 	procMu  sync.Mutex
 	procSvc *instruments.DeviceInfoService // lists processes for logs
 
@@ -1272,6 +1273,7 @@ func (d *WDADevice) Close() error {
 		d.trees.close()
 		d.idle.close()
 		d.StopAppLogs()
+		d.rt.stop()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		d.c.deleteSession(ctx)
 		cancel()

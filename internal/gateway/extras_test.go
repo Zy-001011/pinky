@@ -26,6 +26,8 @@ type extraDev struct {
 	mu       sync.Mutex
 	pin      string
 	entered  []string // PINs entered
+	reached  int      // ReachLock calls
+	runtime  []driver.LogLine
 	screenOn bool
 	wakes    int
 	files    map[string]memFile
@@ -97,6 +99,23 @@ func (x *extraDev) Unlock(_ context.Context, pin string) error {
 	}
 	x.SetLocked(false)
 	return nil
+}
+
+func (x *extraDev) ReachLock(context.Context) error {
+	x.mu.Lock()
+	x.reached++
+	x.mu.Unlock()
+	locked, err := x.Locked(context.Background())
+	if err != nil || !locked {
+		return err
+	}
+	return fmt.Errorf("the passcode screen is up: %w", driver.ErrPINNotEntered)
+}
+
+func (x *extraDev) RuntimeLogs(context.Context, driver.LogQuery) (driver.LogResult, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return driver.LogResult{Lines: append([]driver.LogLine(nil), x.runtime...)}, nil
 }
 
 func (x *extraDev) ListFiles(context.Context) ([]driver.FileInfo, error) {
@@ -214,10 +233,12 @@ type extraProvider struct {
 func (p extraProvider) Open(context.Context, string) (driver.Device, error) { return p.x, nil }
 
 var (
-	_ driver.Waker        = (*extraDev)(nil)
-	_ driver.Unlocker     = (*extraDev)(nil)
-	_ driver.Files        = (*extraDev)(nil)
-	_ driver.Backgrounder = (*extraDev)(nil)
+	_ driver.Waker         = (*extraDev)(nil)
+	_ driver.Unlocker      = (*extraDev)(nil)
+	_ driver.ReachLocker   = (*extraDev)(nil)
+	_ driver.RuntimeLogger = (*extraDev)(nil)
+	_ driver.Files         = (*extraDev)(nil)
+	_ driver.Backgrounder  = (*extraDev)(nil)
 )
 
 // newExtraGateway runs a gateway on one extraDev, with history in a

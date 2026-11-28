@@ -508,6 +508,16 @@ func (a *app) moreControls(c *mg.Context, d gateway.DeviceView, m *mirror) {
 			open = false
 			a.openCheckup(d)
 		}
+		if d.Info.State == driver.StateOnline && d.Status != gateway.DeviceOffline {
+			if d.Features.Logs {
+				if menuItem(c, icHistory, locales.PhoneRuntimeLogs(), mg.Color{}).Clicked() {
+					open = false
+					a.openLogs(d)
+				}
+			} else {
+				menuItem(c, icHistory, locales.PhoneRuntimeLogs(), p.ink3).Disabled(true).Tooltip(locales.PhoneRuntimeLogsNone())
+			}
+		}
 		a.phoneWiFiMenu(c, d, func() { open = false })
 		menuItem(c, icVideo, locales.PhoneRecordScreen(), p.ink3).Disabled(true).Tooltip(locales.PhoneRecordScreenTooltip())
 		a.rotateMenu(c, d, func() { open = false })

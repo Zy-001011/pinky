@@ -176,7 +176,18 @@ type Settings struct {
 	BlockedApps        []BlockedApp
 	ReadOnly           bool
 	UnlockFromComputer bool
-	HideCodes          bool
+	// AutoUnlock, when UnlockFromComputer is also on, unlocks a locked
+	// phone Pinky already knows how to unlock, without waiting for the
+	// person to click Unlock or to answer a handoff that only asks for
+	// the lock. Off by default. A saved passcode is used only when
+	// AutoEnterPassword is on for that phone, and only after the keychain
+	// asks the person to confirm. PhoneUnlock overrides either switch for
+	// one phone; a nil pointer follows the switch here. This is separate
+	// from Unlock without asking, which lasts a set time for an agent's work.
+	AutoUnlock        bool
+	AutoEnterPassword bool
+	PhoneUnlock       map[string]PhoneUnlockPref `json:",omitempty"`
+	HideCodes         bool
 	// VirtualCredentials lets agents type passwords and one-time codes on
 	// virtual phones (policy.File.VirtualCredentials).
 	VirtualCredentials bool
@@ -252,6 +263,83 @@ type Settings struct {
 	// notes (Settings › Agents › Ask Pinky › Memory); the notes stay.
 	PilotNoMemory bool
 }
+
+// PhoneUnlockPref is one phone's choice of the automatic unlock switches.
+// A nil pointer follows Settings.AutoUnlock or Settings.AutoEnterPassword.
+type PhoneUnlockPref struct {
+	AutoUnlock *bool `json:",omitempty"`
+	AutoEnter  *bool `json:",omitempty"`
+}
+
+// phoneAutoUnlock reports the switch for one phone, before the master
+// UnlockFromComputer switch is applied.
+func (s Settings) phoneAutoUnlock(id string) bool {
+	if p, ok := s.PhoneUnlock[id]; ok && p.AutoUnlock != nil {
+		return *p.AutoUnlock
+	}
+	return s.AutoUnlock
+}
+
+// phoneAutoEnter reports whether Pinky may type the saved passcode when
+// it unlocks this phone by itself.
+func (s Settings) phoneAutoEnter(id string) bool {
+	if p, ok := s.PhoneUnlock[id]; ok && p.AutoEnter != nil {
+		return *p.AutoEnter
+	}
+	return s.AutoEnterPassword
+}
+
+// autoUnlockOn reports whether Pinky may unlock this phone by itself.
+func (s Settings) autoUnlockOn(id string) bool {
+	return s.UnlockFromComputer && s.phoneAutoUnlock(id)
+}
+
+func (s *Settings) setPhoneAutoUnlock(id string, on bool) {
+	p := s.phoneUnlock(id)
+	p.AutoUnlock = boolPtr(on)
+	s.storePhoneUnlock(id, p)
+}
+
+func (s *Settings) setPhoneAutoEnter(id string, on bool) {
+	p := s.phoneUnlock(id)
+	p.AutoEnter = boolPtr(on)
+	s.storePhoneUnlock(id, p)
+}
+
+func (s *Settings) clearPhoneAutoUnlock(id string) {
+	p := s.phoneUnlock(id)
+	p.AutoUnlock = nil
+	s.storePhoneUnlock(id, p)
+}
+
+func (s *Settings) clearPhoneAutoEnter(id string) {
+	p := s.phoneUnlock(id)
+	p.AutoEnter = nil
+	s.storePhoneUnlock(id, p)
+}
+
+func (s *Settings) phoneUnlock(id string) PhoneUnlockPref {
+	if s.PhoneUnlock == nil {
+		return PhoneUnlockPref{}
+	}
+	return s.PhoneUnlock[id]
+}
+
+func (s *Settings) storePhoneUnlock(id string, p PhoneUnlockPref) {
+	if s.PhoneUnlock == nil {
+		s.PhoneUnlock = map[string]PhoneUnlockPref{}
+	}
+	if p.AutoUnlock == nil && p.AutoEnter == nil {
+		delete(s.PhoneUnlock, id)
+		if len(s.PhoneUnlock) == 0 {
+			s.PhoneUnlock = nil
+		}
+		return
+	}
+	s.PhoneUnlock[id] = p
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 // PilotConfig is the pilot.Config of the settings.
 func (s Settings) PilotConfig() pilot.Config {
@@ -487,6 +575,7 @@ type app struct {
 	early   []func()     // posts made before that
 
 	pin       pinState       // PINs for unlocking from this computer
+	logs      logsState      // a phone's runtime log (devicelogs.go)
 	uw        uwState        // unlock without asking, per phone (unlockwindow.go)
 	t         telState       // usage statistics, crash reports and feedback
 	comp      companionState // the Android companion app, per phone
@@ -569,7 +658,7 @@ func newApp(api gateway.API, opt Options) *app {
 		awake: keepAwake, awayAwake: keepAwakeAway, exportTo: exportFolder, reveal: revealFile,
 	}
 	a.pin = pinState{saved: map[string]bool{}, asked: map[string]bool{}, unlocking: map[string]bool{}, later: map[string]bool{},
-		wrong: map[string]bool{}}
+		wrong: map[string]bool{}, autoTried: map[string]bool{}}
 	a.uw = uwState{busy: map[string]bool{}, want: map[string]bool{}, refused: map[string]bool{}}
 	a.comp = companionState{state: map[string]driver.CompanionState{}, checked: map[string]time.Time{},
 		loading: map[string]bool{}, installing: map[string]time.Time{}, err: map[string]string{}, failure: map[string]string{}, later: map[string]bool{}}
@@ -825,6 +914,7 @@ func (a *app) afterRefresh(first bool) {
 		}
 	}
 	a.loadPINs()
+	a.considerAutoUnlock()
 	a.noteRefusedPINs()
 	a.setAwake(a.anyRunning())
 	a.setAwayAwake(a.settings.KeepAwakeAway && a.anyAway())

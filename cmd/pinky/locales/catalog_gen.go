@@ -21833,6 +21833,302 @@ func (msgs Messages) PhoneRotateUpsideDown() string {
 	return Catalog.Format(msgs.locale, "phoneRotateUpsideDown", nil)
 }
 
+// PhoneRuntimeLogs says "Runtime logs"
+// in the language the app shows.
+//
+// Item of ⋯ under the mirror: opens the phone's recent runtime log. Also
+// the name of that dialog.
+func PhoneRuntimeLogs() string { return In(i18n.Locale()).PhoneRuntimeLogs() }
+
+// PhoneRuntimeLogs says "Runtime logs"
+// in the language of msgs.
+//
+// Item of ⋯ under the mirror: opens the phone's recent runtime log. Also
+// the name of that dialog.
+func (msgs Messages) PhoneRuntimeLogs() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogs", nil)
+}
+
+// PhoneRuntimeLogsDropped says "{count} older lines aren't shown."
+// in the language the app shows.
+//
+// Runtime logs: how many older lines were left out so the newest fit.
+func PhoneRuntimeLogsDropped(count int) string {
+	return In(i18n.Locale()).PhoneRuntimeLogsDropped(count)
+}
+
+// PhoneRuntimeLogsDropped says "{count} older lines aren't shown."
+// in the language of msgs.
+//
+// Runtime logs: how many older lines were left out so the newest fit.
+func (msgs Messages) PhoneRuntimeLogsDropped(count int) string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsDropped", map[string]any{"count": count})
+}
+
+// PhoneRuntimeLogsEmpty says "No lines match."
+// in the language the app shows.
+//
+// Runtime logs: the empty list, and the toast when Save is clicked with
+// nothing showing.
+func PhoneRuntimeLogsEmpty() string { return In(i18n.Locale()).PhoneRuntimeLogsEmpty() }
+
+// PhoneRuntimeLogsEmpty says "No lines match."
+// in the language of msgs.
+//
+// Runtime logs: the empty list, and the toast when Save is clicked with
+// nothing showing.
+func (msgs Messages) PhoneRuntimeLogsEmpty() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsEmpty", nil)
+}
+
+// PhoneRuntimeLogsFile says "{phone} logs {date} at {clock}"
+// in the language the app shows.
+//
+// The name of a saved runtime log, before ".log": the phone, the date as
+// 2026-11-28 and the time as 09.30.12 (dots: file names can't have colons).
+func PhoneRuntimeLogsFile(phone string, date string, clock string) string {
+	return In(i18n.Locale()).PhoneRuntimeLogsFile(phone, date, clock)
+}
+
+// PhoneRuntimeLogsFile says "{phone} logs {date} at {clock}"
+// in the language of msgs.
+//
+// The name of a saved runtime log, before ".log": the phone, the date as
+// 2026-11-28 and the time as 09.30.12 (dots: file names can't have colons).
+func (msgs Messages) PhoneRuntimeLogsFile(phone string, date string, clock string) string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFile", map[string]any{"phone": phone, "date": date, "clock": clock})
+}
+
+// PhoneRuntimeLogsFilter says "Filter"
+// in the language the app shows.
+//
+// Runtime logs: the accessibility label of the search field. It keeps lines
+// whose tag or text contains what was typed.
+func PhoneRuntimeLogsFilter() string { return In(i18n.Locale()).PhoneRuntimeLogsFilter() }
+
+// PhoneRuntimeLogsFilter says "Filter"
+// in the language of msgs.
+//
+// Runtime logs: the accessibility label of the search field. It keeps lines
+// whose tag or text contains what was typed.
+func (msgs Messages) PhoneRuntimeLogsFilter() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFilter", nil)
+}
+
+// PhoneRuntimeLogsFilterPlaceholder says "Search the lines"
+// in the language the app shows.
+//
+// Runtime logs: the placeholder of the search field.
+func PhoneRuntimeLogsFilterPlaceholder() string {
+	return In(i18n.Locale()).PhoneRuntimeLogsFilterPlaceholder()
+}
+
+// PhoneRuntimeLogsFilterPlaceholder says "Search the lines"
+// in the language of msgs.
+//
+// Runtime logs: the placeholder of the search field.
+func (msgs Messages) PhoneRuntimeLogsFilterPlaceholder() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFilterPlaceholder", nil)
+}
+
+// PhoneRuntimeLogsLevelAll says "All"
+// in the language the app shows.
+//
+// Runtime logs: the button that shows every level.
+func PhoneRuntimeLogsLevelAll() string { return In(i18n.Locale()).PhoneRuntimeLogsLevelAll() }
+
+// PhoneRuntimeLogsLevelAll says "All"
+// in the language of msgs.
+//
+// Runtime logs: the button that shows every level.
+func (msgs Messages) PhoneRuntimeLogsLevelAll() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLevelAll", nil)
+}
+
+// PhoneRuntimeLogsLevelError says "Errors"
+// in the language the app shows.
+//
+// Runtime logs: the button that shows errors and more severe lines.
+func PhoneRuntimeLogsLevelError() string { return In(i18n.Locale()).PhoneRuntimeLogsLevelError() }
+
+// PhoneRuntimeLogsLevelError says "Errors"
+// in the language of msgs.
+//
+// Runtime logs: the button that shows errors and more severe lines.
+func (msgs Messages) PhoneRuntimeLogsLevelError() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLevelError", nil)
+}
+
+// PhoneRuntimeLogsLevelInfo says "Info"
+// in the language the app shows.
+//
+// Runtime logs: the button that shows info and more severe lines.
+func PhoneRuntimeLogsLevelInfo() string { return In(i18n.Locale()).PhoneRuntimeLogsLevelInfo() }
+
+// PhoneRuntimeLogsLevelInfo says "Info"
+// in the language of msgs.
+//
+// Runtime logs: the button that shows info and more severe lines.
+func (msgs Messages) PhoneRuntimeLogsLevelInfo() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLevelInfo", nil)
+}
+
+// PhoneRuntimeLogsLevelWarn says "Warnings"
+// in the language the app shows.
+//
+// Runtime logs: the button that shows warnings and more severe lines.
+func PhoneRuntimeLogsLevelWarn() string { return In(i18n.Locale()).PhoneRuntimeLogsLevelWarn() }
+
+// PhoneRuntimeLogsLevelWarn says "Warnings"
+// in the language of msgs.
+//
+// Runtime logs: the button that shows warnings and more severe lines.
+func (msgs Messages) PhoneRuntimeLogsLevelWarn() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLevelWarn", nil)
+}
+
+// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from since you opened Runtime logs. Refresh to see new…"
+// in the language the app shows.
+//
+// Runtime logs, on an iPhone: Pinky listens to the system log and cannot
+// read lines from before that. A Simulator is named as Xcode names it.
+// Runtime logs is this dialog.
+func PhoneRuntimeLogsLive() string { return In(i18n.Locale()).PhoneRuntimeLogsLive() }
+
+// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from since you opened Runtime logs. Refresh to see new…"
+// in the language of msgs.
+//
+// Runtime logs, on an iPhone: Pinky listens to the system log and cannot
+// read lines from before that. A Simulator is named as Xcode names it.
+// Runtime logs is this dialog.
+func (msgs Messages) PhoneRuntimeLogsLive() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLive", nil)
+}
+
+// PhoneRuntimeLogsLoading says "Reading…"
+// in the language the app shows.
+//
+// Runtime logs: shown while the first read has not come back.
+func PhoneRuntimeLogsLoading() string { return In(i18n.Locale()).PhoneRuntimeLogsLoading() }
+
+// PhoneRuntimeLogsLoading says "Reading…"
+// in the language of msgs.
+//
+// Runtime logs: shown while the first read has not come back.
+func (msgs Messages) PhoneRuntimeLogsLoading() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLoading", nil)
+}
+
+// PhoneRuntimeLogsNone says "Runtime logs aren't available for this phone."
+// in the language the app shows.
+//
+// The tooltip of the disabled Runtime logs item, and the dialog when this
+// Pinky cannot read a phone's runtime log.
+func PhoneRuntimeLogsNone() string { return In(i18n.Locale()).PhoneRuntimeLogsNone() }
+
+// PhoneRuntimeLogsNone says "Runtime logs aren't available for this phone."
+// in the language of msgs.
+//
+// The tooltip of the disabled Runtime logs item, and the dialog when this
+// Pinky cannot read a phone's runtime log.
+func (msgs Messages) PhoneRuntimeLogsNone() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsNone", nil)
+}
+
+// PhoneRuntimeLogsRefresh says "Refresh"
+// in the language the app shows.
+//
+// Runtime logs: reads the phone again.
+func PhoneRuntimeLogsRefresh() string { return In(i18n.Locale()).PhoneRuntimeLogsRefresh() }
+
+// PhoneRuntimeLogsRefresh says "Refresh"
+// in the language of msgs.
+//
+// Runtime logs: reads the phone again.
+func (msgs Messages) PhoneRuntimeLogsRefresh() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsRefresh", nil)
+}
+
+// PhoneRuntimeLogsSave says "Save"
+// in the language the app shows.
+//
+// Runtime logs: writes the lines on screen to a file on the Desktop.
+func PhoneRuntimeLogsSave() string { return In(i18n.Locale()).PhoneRuntimeLogsSave() }
+
+// PhoneRuntimeLogsSave says "Save"
+// in the language of msgs.
+//
+// Runtime logs: writes the lines on screen to a file on the Desktop.
+func (msgs Messages) PhoneRuntimeLogsSave() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsSave", nil)
+}
+
+// PhoneRuntimeLogsSaved says "Saved {file}"
+// in the language the app shows.
+//
+// Toast after Runtime logs saved a file. file is the file's name.
+func PhoneRuntimeLogsSaved(file string) string { return In(i18n.Locale()).PhoneRuntimeLogsSaved(file) }
+
+// PhoneRuntimeLogsSaved says "Saved {file}"
+// in the language of msgs.
+//
+// Toast after Runtime logs saved a file. file is the file's name.
+func (msgs Messages) PhoneRuntimeLogsSaved(file string) string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsSaved", map[string]any{"file": file})
+}
+
+// PhoneRuntimeLogsSaveFailed says "Couldn't save the log: {reason}"
+// in the language the app shows.
+//
+// Toast when writing a runtime log failed. reason is the system's error, in
+// English.
+func PhoneRuntimeLogsSaveFailed(reason string) string {
+	return In(i18n.Locale()).PhoneRuntimeLogsSaveFailed(reason)
+}
+
+// PhoneRuntimeLogsSaveFailed says "Couldn't save the log: {reason}"
+// in the language of msgs.
+//
+// Toast when writing a runtime log failed. reason is the system's error, in
+// English.
+func (msgs Messages) PhoneRuntimeLogsSaveFailed(reason string) string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsSaveFailed", map[string]any{"reason": reason})
+}
+
+// PhoneRuntimeLogsTitle says "Runtime logs · {phone}"
+// in the language the app shows.
+//
+// The title of the Runtime logs dialog. phone is the phone's name.
+func PhoneRuntimeLogsTitle(phone string) string {
+	return In(i18n.Locale()).PhoneRuntimeLogsTitle(phone)
+}
+
+// PhoneRuntimeLogsTitle says "Runtime logs · {phone}"
+// in the language of msgs.
+//
+// The title of the Runtime logs dialog. phone is the phone's name.
+func (msgs Messages) PhoneRuntimeLogsTitle(phone string) string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsTitle", map[string]any{"phone": phone})
+}
+
+// PhoneRuntimeLogsUnsupported says "Pinky can't read this phone's runtime log. {detail}"
+// in the language the app shows.
+//
+// Runtime logs: the driver could not read the log. detail is the driver's
+// reason, in English.
+func PhoneRuntimeLogsUnsupported(detail string) string {
+	return In(i18n.Locale()).PhoneRuntimeLogsUnsupported(detail)
+}
+
+// PhoneRuntimeLogsUnsupported says "Pinky can't read this phone's runtime log. {detail}"
+// in the language of msgs.
+//
+// Runtime logs: the driver could not read the log. detail is the driver's
+// reason, in English.
+func (msgs Messages) PhoneRuntimeLogsUnsupported(detail string) string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsUnsupported", map[string]any{"detail": detail})
+}
+
 // PhoneScreenLabel says "{phone} screen"
 // in the language the app shows.
 //
@@ -24943,6 +25239,176 @@ func SettingsAdvancedVideo() string { return In(i18n.Locale()).SettingsAdvancedV
 // use.
 func (msgs Messages) SettingsAdvancedVideo() string {
 	return Catalog.Format(msgs.locale, "settingsAdvancedVideo", nil)
+}
+
+// SettingsAutoEnter says "Enter the saved passcode automatically"
+// in the language the app shows.
+//
+// Settings › Safety, under Unlock from this computer, and again on each
+// phone in Settings › Phones: the switch, off by default, that lets Pinky
+// type the phone's saved passcode when it unlocks the phone by itself. The
+// passcode stays in the system keychain. Clicking Unlock still types it.
+func SettingsAutoEnter() string { return In(i18n.Locale()).SettingsAutoEnter() }
+
+// SettingsAutoEnter says "Enter the saved passcode automatically"
+// in the language of msgs.
+//
+// Settings › Safety, under Unlock from this computer, and again on each
+// phone in Settings › Phones: the switch, off by default, that lets Pinky
+// type the phone's saved passcode when it unlocks the phone by itself. The
+// passcode stays in the system keychain. Clicking Unlock still types it.
+func (msgs Messages) SettingsAutoEnter() string {
+	return Catalog.Format(msgs.locale, "settingsAutoEnter", nil)
+}
+
+// SettingsAutoEnterDesc says "When Pinky unlocks a phone by itself, it types that phone's saved passcode into the lock screen. The passcode stays i…"
+// in the language the app shows.
+//
+// Settings › Safety: the line under Enter the saved passcode
+// automatically. The unlock button is platformUnlockMac,
+// platformUnlockWindows or platformUnlockOther.
+func SettingsAutoEnterDesc() string { return In(i18n.Locale()).SettingsAutoEnterDesc() }
+
+// SettingsAutoEnterDesc says "When Pinky unlocks a phone by itself, it types that phone's saved passcode into the lock screen. The passcode stays i…"
+// in the language of msgs.
+//
+// Settings › Safety: the line under Enter the saved passcode
+// automatically. The unlock button is platformUnlockMac,
+// platformUnlockWindows or platformUnlockOther.
+func (msgs Messages) SettingsAutoEnterDesc() string {
+	return Catalog.Format(msgs.locale, "settingsAutoEnterDesc", nil)
+}
+
+// SettingsAutoEnterPhoneDesc says "For this phone, when Pinky unlocks it by itself. Otherwise the switch in Settings › Safety applies. Remove, beside …"
+// in the language the app shows.
+//
+// Settings › Phones: the line under Enter the saved passcode
+// automatically for one phone. Settings › Safety is the section. PIN is
+// the saved passcode, and Remove is the button beside PIN saved.
+func SettingsAutoEnterPhoneDesc() string { return In(i18n.Locale()).SettingsAutoEnterPhoneDesc() }
+
+// SettingsAutoEnterPhoneDesc says "For this phone, when Pinky unlocks it by itself. Otherwise the switch in Settings › Safety applies. Remove, beside …"
+// in the language of msgs.
+//
+// Settings › Phones: the line under Enter the saved passcode
+// automatically for one phone. Settings › Safety is the section. PIN is
+// the saved passcode, and Remove is the button beside PIN saved.
+func (msgs Messages) SettingsAutoEnterPhoneDesc() string {
+	return Catalog.Format(msgs.locale, "settingsAutoEnterPhoneDesc", nil)
+}
+
+// SettingsAutoPhoneDesc says "For this phone. Otherwise the switch in Settings › Safety applies. It does nothing while Unlock from this computer …"
+// in the language the app shows.
+//
+// Settings › Phones: the line under Unlock automatically for one phone.
+// Unlock from this computer and Settings › Safety are the switch and the
+// section.
+func SettingsAutoPhoneDesc() string { return In(i18n.Locale()).SettingsAutoPhoneDesc() }
+
+// SettingsAutoPhoneDesc says "For this phone. Otherwise the switch in Settings › Safety applies. It does nothing while Unlock from this computer …"
+// in the language of msgs.
+//
+// Settings › Phones: the line under Unlock automatically for one phone.
+// Unlock from this computer and Settings › Safety are the switch and the
+// section.
+func (msgs Messages) SettingsAutoPhoneDesc() string {
+	return Catalog.Format(msgs.locale, "settingsAutoPhoneDesc", nil)
+}
+
+// SettingsAutoUnlock says "Unlock automatically"
+// in the language the app shows.
+//
+// Settings › Safety, under Unlock from this computer, and again on each
+// phone in Settings › Phones: the switch, off by default, that unlocks a
+// locked phone Pinky already knows how to unlock, without waiting for a
+// click or a handoff that only asks for the lock. It still asks before it
+// uses a saved passcode. This is separate from Unlock without asking, which
+// lasts a set time for an agent's work.
+func SettingsAutoUnlock() string { return In(i18n.Locale()).SettingsAutoUnlock() }
+
+// SettingsAutoUnlock says "Unlock automatically"
+// in the language of msgs.
+//
+// Settings › Safety, under Unlock from this computer, and again on each
+// phone in Settings › Phones: the switch, off by default, that unlocks a
+// locked phone Pinky already knows how to unlock, without waiting for a
+// click or a handoff that only asks for the lock. It still asks before it
+// uses a saved passcode. This is separate from Unlock without asking, which
+// lasts a set time for an agent's work.
+func (msgs Messages) SettingsAutoUnlock() string {
+	return Catalog.Format(msgs.locale, "settingsAutoUnlock", nil)
+}
+
+// SettingsAutoUnlockDesc says "When a phone locks, Pinky unlocks it without waiting for you to click the unlock button or to answer a handoff that o…"
+// in the language the app shows.
+//
+// Settings › Safety: the line under Unlock automatically. Unlock from
+// this computer is the switch above it. Unlock without asking is
+// unlockWindowTitle. The unlock button is platformUnlockMac,
+// platformUnlockWindows or platformUnlockOther.
+func SettingsAutoUnlockDesc() string { return In(i18n.Locale()).SettingsAutoUnlockDesc() }
+
+// SettingsAutoUnlockDesc says "When a phone locks, Pinky unlocks it without waiting for you to click the unlock button or to answer a handoff that o…"
+// in the language of msgs.
+//
+// Settings › Safety: the line under Unlock automatically. Unlock from
+// this computer is the switch above it. Unlock without asking is
+// unlockWindowTitle. The unlock button is platformUnlockMac,
+// platformUnlockWindows or platformUnlockOther.
+func (msgs Messages) SettingsAutoUnlockDesc() string {
+	return Catalog.Format(msgs.locale, "settingsAutoUnlockDesc", nil)
+}
+
+// SettingsAutoUseSafety says "Use the Safety setting"
+// in the language the app shows.
+//
+// Settings › Phones: clears this phone's own choice of an automatic
+// unlock switch, so the switch in Settings › Safety applies again.
+func SettingsAutoUseSafety() string { return In(i18n.Locale()).SettingsAutoUseSafety() }
+
+// SettingsAutoUseSafety says "Use the Safety setting"
+// in the language of msgs.
+//
+// Settings › Phones: clears this phone's own choice of an automatic
+// unlock switch, so the switch in Settings › Safety applies again.
+func (msgs Messages) SettingsAutoUseSafety() string {
+	return Catalog.Format(msgs.locale, "settingsAutoUseSafety", nil)
+}
+
+// SettingsAutoUseSafetyEnter says "Use the Safety setting for entering {phone}'s passcode"
+// in the language the app shows.
+//
+// The accessibility label of Use the Safety setting under Enter the saved
+// passcode automatically. phone is the phone's name.
+func SettingsAutoUseSafetyEnter(phone string) string {
+	return In(i18n.Locale()).SettingsAutoUseSafetyEnter(phone)
+}
+
+// SettingsAutoUseSafetyEnter says "Use the Safety setting for entering {phone}'s passcode"
+// in the language of msgs.
+//
+// The accessibility label of Use the Safety setting under Enter the saved
+// passcode automatically. phone is the phone's name.
+func (msgs Messages) SettingsAutoUseSafetyEnter(phone string) string {
+	return Catalog.Format(msgs.locale, "settingsAutoUseSafetyEnter", map[string]any{"phone": phone})
+}
+
+// SettingsAutoUseSafetyUnlock says "Use the Safety setting for unlocking {phone}"
+// in the language the app shows.
+//
+// The accessibility label of Use the Safety setting under Unlock
+// automatically. phone is the phone's name.
+func SettingsAutoUseSafetyUnlock(phone string) string {
+	return In(i18n.Locale()).SettingsAutoUseSafetyUnlock(phone)
+}
+
+// SettingsAutoUseSafetyUnlock says "Use the Safety setting for unlocking {phone}"
+// in the language of msgs.
+//
+// The accessibility label of Use the Safety setting under Unlock
+// automatically. phone is the phone's name.
+func (msgs Messages) SettingsAutoUseSafetyUnlock(phone string) string {
+	return Catalog.Format(msgs.locale, "settingsAutoUseSafetyUnlock", map[string]any{"phone": phone})
 }
 
 // SettingsAgentsAllowed says "Allowed"

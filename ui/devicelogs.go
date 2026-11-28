@@ -1,0 +1,240 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	mg "github.com/egoist/mygo/ui"
+
+	"github.com/DIYgod/pinky/cmd/pinky/locales"
+	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/gateway"
+)
+
+// A phone's runtime log, for the person: the same lines the driver already
+// reads (Android logcat, an iPhone's syslog). Agents do not get this view.
+// Values that look like passwords or tokens are hidden before a line is
+// shown or saved.
+
+// runtimeLogger is the gateway's RuntimeLogs.
+type runtimeLogger interface {
+	RuntimeLogs(ctx context.Context, deviceID string, q driver.LogQuery) (driver.LogResult, error)
+}
+
+// logsState is the Runtime logs dialog.
+type logsState struct {
+	open     bool
+	id       string
+	name     string
+	platform driver.Platform
+	filter   string
+	level    driver.LogLevel
+	lines    []driver.LogLine
+	dropped  int
+	live     bool
+	loading  bool
+	fetched  time.Time
+	err      string
+	seq      int
+}
+
+// logsRefresh is how often an open dialog asks for new lines.
+const logsRefresh = 3 * time.Second
+
+func (a *app) openLogs(d gateway.DeviceView) {
+	a.logs = logsState{open: true, id: d.Info.ID, name: d.Info.Name, platform: d.Info.Platform}
+	a.fetchLogs()
+}
+
+func (a *app) fetchLogs() {
+	st := &a.logs
+	lg, ok := a.api.(runtimeLogger)
+	if !ok || !st.open {
+		st.err = locales.PhoneRuntimeLogsNone()
+		return
+	}
+	st.loading = true
+	st.err = ""
+	st.seq++
+	seq := st.seq
+	id := st.id
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+		defer cancel()
+		res, err := lg.RuntimeLogs(ctx, id, driver.LogQuery{Max: 2000})
+		a.post(func() {
+			if !a.logs.open || a.logs.seq != seq {
+				return
+			}
+			a.logs.loading = false
+			a.logs.fetched = time.Now()
+			if err != nil {
+				a.logs.err = locales.PhoneRuntimeLogsUnsupported(err.Error())
+				a.logs.lines = nil
+				return
+			}
+			for i := range res.Lines {
+				res.Lines[i].Text = driver.RedactLogText(res.Lines[i].Text)
+				res.Lines[i].Tag = driver.RedactLogText(res.Lines[i].Tag)
+			}
+			a.logs.lines = res.Lines
+			a.logs.dropped = res.Dropped
+			a.logs.live = res.Live || a.logs.platform == driver.IOS
+		})
+	}()
+}
+
+func (st *logsState) shown() []driver.LogLine {
+	q := driver.LogQuery{Filter: strings.TrimSpace(st.filter), Level: st.level}
+	var out []driver.LogLine
+	for _, l := range st.lines {
+		if q.Keep(l) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func formatLogLine(l driver.LogLine) string {
+	ts := "--:--:--.---"
+	if !l.Time.IsZero() {
+		ts = l.Time.Format("15:04:05.000")
+	}
+	tag := l.Tag
+	if tag == "" {
+		tag = "-"
+	}
+	return fmt.Sprintf("%s %d %s %s: %s", ts, l.PID, l.Level.Letter(), tag, l.Text)
+}
+
+// logsDialog is Runtime logs for the selected phone: refresh, filter and
+// save. It asks again every few seconds while it is open.
+func (a *app) logsDialog(c *mg.Context) {
+	st := &a.logs
+	if !st.open {
+		return
+	}
+	if !st.loading && !st.fetched.IsZero() && time.Since(st.fetched) >= logsRefresh {
+		a.fetchLogs()
+	}
+	p := pal(c)
+	title := locales.PhoneRuntimeLogsTitle(st.name)
+	sheet(c.Key("runtime-logs"), &st.open, func() {
+		mg.Column(c).Width(720).Gap(12).Label(title).Children(func() {
+			mg.Row(c).Gap(8).AlignItems(mg.Center).Children(func() {
+				mg.Text(c, title).FontSize(fsTitle3).FontWeight(fwSemibold).Role(mg.RoleHeading).Grow(1).MinWidth(0)
+				if st.loading {
+					spinner(c)
+				}
+			})
+			if st.live {
+				mg.Text(c, locales.PhoneRuntimeLogsLive()).FontSize(fsSmall).TextColor(p.ink2).LineHeight(1.4)
+			}
+			mg.Row(c).Gap(8).AlignItems(mg.Center).Children(func() {
+				mg.TextInput(c.Key("log-filter"), &st.filter).Placeholder(locales.PhoneRuntimeLogsFilterPlaceholder()).
+					Label(locales.PhoneRuntimeLogsFilter()).Grow(1).MinWidth(0)
+				for _, lv := range []struct {
+					key   string
+					level driver.LogLevel
+					label string
+				}{
+					{"all", "", locales.PhoneRuntimeLogsLevelAll()},
+					{"info", driver.LevelInfo, locales.PhoneRuntimeLogsLevelInfo()},
+					{"warn", driver.LevelWarn, locales.PhoneRuntimeLogsLevelWarn()},
+					{"error", driver.LevelError, locales.PhoneRuntimeLogsLevelError()},
+				} {
+					lv := lv
+					opt := btnOpt{small: true}
+					if st.level == lv.level {
+						opt.kind = btnPrimary
+					}
+					if button(c.Key("log-level-"+lv.key), lv.label, opt).Clicked() {
+						st.level = lv.level
+					}
+				}
+			})
+			lines := st.shown()
+			body := locales.PhoneRuntimeLogsEmpty()
+			if st.loading && len(st.lines) == 0 && st.err == "" {
+				body = locales.PhoneRuntimeLogsLoading()
+			}
+			if len(lines) > 0 {
+				var b strings.Builder
+				for i, l := range lines {
+					if i > 0 {
+						b.WriteByte('\n')
+					}
+					b.WriteString(formatLogLine(l))
+				}
+				body = b.String()
+			}
+			mg.Scroll(c).MaxHeight(360).Padding(10, 12).Radius(8).Background(p.bg2).Border(1, p.line).Children(func() {
+				mg.Text(c, body).Font("monospace").FontSize(12).Selectable()
+			})
+			if st.dropped > 0 {
+				mg.Text(c, locales.PhoneRuntimeLogsDropped(st.dropped)).FontSize(fsCaption).TextColor(p.ink3)
+			}
+			if st.err != "" {
+				mg.Text(c, st.err).FontSize(fsSmall).TextColor(p.red).Role(mg.RoleStatus)
+			}
+			mg.Row(c).Gap(8).Justify(mg.End).AlignItems(mg.Center).Children(func() {
+				if button(c, locales.SettingsClose(), btnOpt{}).Clicked() {
+					st.open = false
+				}
+				if button(c, locales.PhoneRuntimeLogsRefresh(), btnOpt{}).Disabled(st.loading).Clicked() && !st.loading {
+					a.fetchLogs()
+				}
+				if button(c, locales.PhoneRuntimeLogsSave(), btnOpt{kind: btnPrimary}).Clicked() {
+					a.saveLogs(lines)
+				}
+			})
+		})
+	})
+}
+
+// saveLogs writes the lines the dialog is showing, already filtered, to
+// the Desktop (or the home folder). The text has had secrets that look
+// like passwords or tokens hidden.
+func (a *app) saveLogs(lines []driver.LogLine) {
+	st := &a.logs
+	if len(lines) == 0 {
+		a.toasts = append(a.toasts, locales.PhoneRuntimeLogsEmpty())
+		return
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Pinky runtime log\n# %s\n# %s\n", st.name, time.Now().Format(time.RFC3339))
+	for _, l := range lines {
+		b.WriteString(formatLogLine(l))
+		b.WriteByte('\n')
+	}
+	text := b.String()
+	name := st.name
+	go func() {
+		dir, err := a.exportTo()
+		if err != nil || dir == "" {
+			reason := ""
+			if err != nil {
+				reason = err.Error()
+			}
+			a.post(func() { a.toasts = append(a.toasts, locales.PhoneRuntimeLogsSaveFailed(reason)) })
+			return
+		}
+		now := time.Now()
+		path := filepath.Join(dir, locales.PhoneRuntimeLogsFile(name, now.Format("2006-01-02"), now.Format("15.04.05"))+".log")
+		err = os.WriteFile(path, []byte(text), 0o644)
+		a.post(func() {
+			if err != nil {
+				a.toasts = append(a.toasts, locales.PhoneRuntimeLogsSaveFailed(err.Error()))
+				return
+			}
+			a.toasts = append(a.toasts, locales.PhoneRuntimeLogsSaved(filepath.Base(path)))
+			if a.reveal != nil {
+				a.reveal(path)
+			}
+		})
+	}()
+}

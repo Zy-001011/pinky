@@ -8290,6 +8290,105 @@
   "@phoneRotateUpsideDown": {
     "description": "A button of the Rotate row, as its tooltip: the phone turned upside down."
   },
+  "phoneRuntimeLogs": "Runtime logs",
+  "@phoneRuntimeLogs": {
+    "description": "Item of ⋯ under the mirror: opens the phone's recent runtime log. Also the name of that dialog."
+  },
+  "phoneRuntimeLogsDropped": "{count} older lines aren't shown.",
+  "@phoneRuntimeLogsDropped": {
+    "description": "Runtime logs: how many older lines were left out so the newest fit.",
+    "placeholders": {
+      "count": {
+        "type": "int",
+        "example": "40"
+      }
+    }
+  },
+  "phoneRuntimeLogsEmpty": "No lines match.",
+  "@phoneRuntimeLogsEmpty": {
+    "description": "Runtime logs: the empty list, and the toast when Save is clicked with nothing showing."
+  },
+  "phoneRuntimeLogsFile": "{phone} logs {date} at {clock}",
+  "@phoneRuntimeLogsFile": {
+    "description": "The name of a saved runtime log, before \".log\": the phone, the date as 2026-11-28 and the time as 09.30.12 (dots: file names can't have colons).",
+    "placeholders": {
+      "phone": { "type": "String", "example": "Pixel 9" },
+      "date": { "type": "String", "example": "2026-11-28" },
+      "clock": { "type": "String", "example": "09.30.12" }
+    }
+  },
+  "phoneRuntimeLogsFilter": "Filter",
+  "@phoneRuntimeLogsFilter": {
+    "description": "Runtime logs: the accessibility label of the search field. It keeps lines whose tag or text contains what was typed."
+  },
+  "phoneRuntimeLogsFilterPlaceholder": "Search the lines",
+  "@phoneRuntimeLogsFilterPlaceholder": {
+    "description": "Runtime logs: the placeholder of the search field."
+  },
+  "phoneRuntimeLogsLevelAll": "All",
+  "@phoneRuntimeLogsLevelAll": {
+    "description": "Runtime logs: the button that shows every level."
+  },
+  "phoneRuntimeLogsLevelError": "Errors",
+  "@phoneRuntimeLogsLevelError": {
+    "description": "Runtime logs: the button that shows errors and more severe lines."
+  },
+  "phoneRuntimeLogsLevelInfo": "Info",
+  "@phoneRuntimeLogsLevelInfo": {
+    "description": "Runtime logs: the button that shows info and more severe lines."
+  },
+  "phoneRuntimeLogsLevelWarn": "Warnings",
+  "@phoneRuntimeLogsLevelWarn": {
+    "description": "Runtime logs: the button that shows warnings and more severe lines."
+  },
+  "phoneRuntimeLogsLive": "This iPhone keeps no older log Pinky can read. These lines are from since you opened Runtime logs. Refresh to see new ones. A Simulator's logs stay on the Mac.",
+  "@phoneRuntimeLogsLive": {
+    "description": "Runtime logs, on an iPhone: Pinky listens to the system log and cannot read lines from before that. A Simulator is named as Xcode names it. Runtime logs is this dialog."
+  },
+  "phoneRuntimeLogsLoading": "Reading…",
+  "@phoneRuntimeLogsLoading": {
+    "description": "Runtime logs: shown while the first read has not come back."
+  },
+  "phoneRuntimeLogsNone": "Runtime logs aren't available for this phone.",
+  "@phoneRuntimeLogsNone": {
+    "description": "The tooltip of the disabled Runtime logs item, and the dialog when this Pinky cannot read a phone's runtime log."
+  },
+  "phoneRuntimeLogsRefresh": "Refresh",
+  "@phoneRuntimeLogsRefresh": {
+    "description": "Runtime logs: reads the phone again."
+  },
+  "phoneRuntimeLogsSave": "Save",
+  "@phoneRuntimeLogsSave": {
+    "description": "Runtime logs: writes the lines on screen to a file on the Desktop."
+  },
+  "phoneRuntimeLogsSaved": "Saved {file}",
+  "@phoneRuntimeLogsSaved": {
+    "description": "Toast after Runtime logs saved a file. file is the file's name.",
+    "placeholders": {
+      "file": { "type": "String", "example": "Pixel 9 logs 2026-11-28 at 09.30.12.log" }
+    }
+  },
+  "phoneRuntimeLogsSaveFailed": "Couldn't save the log: {reason}",
+  "@phoneRuntimeLogsSaveFailed": {
+    "description": "Toast when writing a runtime log failed. reason is the system's error, in English.",
+    "placeholders": {
+      "reason": { "type": "String", "example": "permission denied" }
+    }
+  },
+  "phoneRuntimeLogsTitle": "Runtime logs · {phone}",
+  "@phoneRuntimeLogsTitle": {
+    "description": "The title of the Runtime logs dialog. phone is the phone's name.",
+    "placeholders": {
+      "phone": { "type": "String", "example": "Pixel 9" }
+    }
+  },
+  "phoneRuntimeLogsUnsupported": "Pinky can't read this phone's runtime log. {detail}",
+  "@phoneRuntimeLogsUnsupported": {
+    "description": "Runtime logs: the driver could not read the log. detail is the driver's reason, in English.",
+    "placeholders": {
+      "detail": { "type": "String", "example": "a Simulator's logs are on the Mac" }
+    }
+  },
   "phoneScreenLabel": "{phone} screen",
   "@phoneScreenLabel": {
     "description": "The accessibility label of the phone frame around the mirror, the live picture of the phone's screen.",
@@ -9359,6 +9458,48 @@
   "settingsAdvancedVideo": "Video",
   "@settingsAdvancedVideo": {
     "description": "Settings › Advanced, in Developer mode: the row of the video decoder in use."
+  },
+  "settingsAutoEnter": "Enter the saved passcode automatically",
+  "@settingsAutoEnter": {
+    "description": "Settings › Safety, under Unlock from this computer, and again on each phone in Settings › Phones: the switch, off by default, that lets Pinky type the phone's saved passcode when it unlocks the phone by itself. The passcode stays in the system keychain. Clicking Unlock still types it."
+  },
+  "settingsAutoEnterDesc": "When Pinky unlocks a phone by itself, it types that phone's saved passcode into the lock screen. The passcode stays in the system keychain and is never shown to an agent. Off unless you turn it on. Clicking the unlock button still types it.",
+  "@settingsAutoEnterDesc": {
+    "description": "Settings › Safety: the line under Enter the saved passcode automatically. The unlock button is platformUnlockMac, platformUnlockWindows or platformUnlockOther."
+  },
+  "settingsAutoEnterPhoneDesc": "For this phone, when Pinky unlocks it by itself. Otherwise the switch in Settings › Safety applies. Remove, beside a saved PIN, deletes the passcode.",
+  "@settingsAutoEnterPhoneDesc": {
+    "description": "Settings › Phones: the line under Enter the saved passcode automatically for one phone. Settings › Safety is the section. PIN is the saved passcode, and Remove is the button beside PIN saved."
+  },
+  "settingsAutoPhoneDesc": "For this phone. Otherwise the switch in Settings › Safety applies. It does nothing while Unlock from this computer is off.",
+  "@settingsAutoPhoneDesc": {
+    "description": "Settings › Phones: the line under Unlock automatically for one phone. Unlock from this computer and Settings › Safety are the switch and the section."
+  },
+  "settingsAutoUnlock": "Unlock automatically",
+  "@settingsAutoUnlock": {
+    "description": "Settings › Safety, under Unlock from this computer, and again on each phone in Settings › Phones: the switch, off by default, that unlocks a locked phone Pinky already knows how to unlock, without waiting for a click or a handoff that only asks for the lock. It still asks before it uses a saved passcode. This is separate from Unlock without asking, which lasts a set time for an agent's work."
+  },
+  "settingsAutoUnlockDesc": "When a phone locks, Pinky unlocks it without waiting for you to click the unlock button or to answer a handoff that only asks for the lock. That is separate from Unlock without asking, which lasts a few hours for an agent's work after you confirm once. Pinky still asks you to confirm before it uses a saved passcode. Off unless you turn it on. It does nothing while Unlock from this computer is off.",
+  "@settingsAutoUnlockDesc": {
+    "description": "Settings › Safety: the line under Unlock automatically. Unlock from this computer is the switch above it. Unlock without asking is unlockWindowTitle. The unlock button is platformUnlockMac, platformUnlockWindows or platformUnlockOther."
+  },
+  "settingsAutoUseSafety": "Use the Safety setting",
+  "@settingsAutoUseSafety": {
+    "description": "Settings › Phones: clears this phone's own choice of an automatic unlock switch, so the switch in Settings › Safety applies again."
+  },
+  "settingsAutoUseSafetyEnter": "Use the Safety setting for entering {phone}'s passcode",
+  "@settingsAutoUseSafetyEnter": {
+    "description": "The accessibility label of Use the Safety setting under Enter the saved passcode automatically. phone is the phone's name.",
+    "placeholders": {
+      "phone": { "type": "String", "example": "Pixel 9" }
+    }
+  },
+  "settingsAutoUseSafetyUnlock": "Use the Safety setting for unlocking {phone}",
+  "@settingsAutoUseSafetyUnlock": {
+    "description": "The accessibility label of Use the Safety setting under Unlock automatically. phone is the phone's name.",
+    "placeholders": {
+      "phone": { "type": "String", "example": "Pixel 9" }
+    }
   },
   "settingsAgentsAllowed": "Allowed",
   "@settingsAgentsAllowed": {

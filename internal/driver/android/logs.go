@@ -40,6 +40,43 @@ var dropboxTags = map[string]string{
 	"data_app_anr":          "ANR",
 }
 
+// runtimeLogMax is how many lines a runtime-log read keeps when the
+// caller sets no smaller limit. logcat's buffers hold more than a person
+// can read at once; the newest are kept.
+const runtimeLogMax = 2000
+
+// RuntimeLogs implements driver.RuntimeLogger: a dump of the phone's
+// logcat (main, system and crash), every app, newest lines kept. The
+// same reader as an app's logs, without a uid filter.
+func (d *Device) RuntimeLogs(ctx context.Context, q driver.LogQuery) (driver.LogResult, error) {
+	if q.Max <= 0 || q.Max > runtimeLogMax {
+		q.Max = runtimeLogMax
+	}
+	res, err := d.logcatDump(ctx, "main,system,crash", q)
+	if err != nil {
+		return driver.LogResult{}, wrapErr(err)
+	}
+	res.From = q.Since
+	return res, nil
+}
+
+// logcatDump reads every line of the given buffers. It does not ask
+// logcat for one uid.
+func (d *Device) logcatDump(ctx context.Context, buffers string, q driver.LogQuery) (driver.LogResult, error) {
+	conn, err := d.client.Dial(ctx, d.info.ID, "shell:"+logcatCommand(0, buffers, q, false))
+	if err != nil {
+		return driver.LogResult{}, err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	res, _, err := readLogcat(conn, -1, q)
+	stop()
+	conn.Close()
+	if err := ctx.Err(); err != nil {
+		return driver.LogResult{}, err
+	}
+	return res, err
+}
+
 // AppLogs implements driver.AppLogger.
 func (d *Device) AppLogs(ctx context.Context, q driver.LogQuery) (driver.LogResult, error) {
 	_, uid, err := d.appUID(ctx, q.App)
@@ -116,7 +153,9 @@ func readLogcat(r io.Reader, uid int, q driver.LogQuery) (res driver.LogResult, 
 			}
 		}
 		u, l, ok := parseLogcatLine(s)
-		if !ok || u != uid || l.Time.Before(q.Since) || !q.Keep(l) {
+		// A negative uid keeps every line: the phone's runtime log, not
+		// one app's. An app's read still requires that line's uid.
+		if !ok || (uid >= 0 && u != uid) || l.Time.Before(q.Since) || !q.Keep(l) {
 			return true
 		}
 		total++
@@ -161,7 +200,12 @@ func parseLogcatLine(s string) (uid int, l driver.LogLine, ok bool) {
 	}
 	uid, ok = parseUID(f[1])
 	if !ok {
-		return 0, l, false
+		// A name such as "root" or "system" is not an app. App logs skip
+		// it (its uid is not the app's); the runtime log keeps it.
+		if f[1] == "" {
+			return 0, l, false
+		}
+		uid = -1
 	}
 	pid, err := strconv.Atoi(f[2])
 	if err != nil {
@@ -563,4 +607,8 @@ func packageUIDs(out string) map[string]int {
 	return m
 }
 
-var _ driver.AppLogger = (*Device)(nil)
+var (
+	_ driver.AppLogger     = (*Device)(nil)
+	_ driver.RuntimeLogger = (*Device)(nil)
+	_ driver.ReachLocker   = (*Device)(nil)
+)

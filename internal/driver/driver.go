@@ -856,7 +856,7 @@ type LogLine struct {
 	Text  string
 }
 
-// LogResult is what AppLogs returns.
+// LogResult is what AppLogs and RuntimeLogs return.
 type LogResult struct {
 	Lines   []LogLine // oldest first
 	Dropped int       // older lines that passed but were left out
@@ -869,6 +869,31 @@ type LogResult struct {
 	// HiddenTag, and a Filter that names it keeps them.
 	Hidden    int
 	HiddenTag string
+	// Live is set when the phone keeps no log a computer can read back, so
+	// Lines are only what arrived since From. An iPhone's runtime log is
+	// live; Android's logcat dump is not.
+	Live bool
+}
+
+// RuntimeLogger reads the phone's own recent runtime log for the person
+// using Pinky on the computer. It is not one app's log (AppLogger): Android
+// reads logcat, and an iPhone reads the system log the driver already
+// reaches. Agents never call it. A driver that cannot returns
+// ErrUnsupported.
+type RuntimeLogger interface {
+	// RuntimeLogs returns lines since q.Since that pass q.Keep, oldest
+	// first. App is ignored. When more than q.Max pass, the newest q.Max
+	// are kept and Dropped counts the older ones left out.
+	RuntimeLogs(ctx context.Context, q LogQuery) (LogResult, error)
+}
+
+// ReachLocker brings a locked phone up to its passcode prompt without
+// typing a passcode, using the same wake and swipe as Unlocker.Unlock.
+// It returns nil when the phone is unlocked without a passcode (it was
+// not locked, or it unlocked itself, as with Face ID) and ErrPINNotEntered
+// when a passcode is still required and nothing was typed.
+type ReachLocker interface {
+	ReachLock(ctx context.Context) error
 }
 
 // CrashReport is one crash of an app.

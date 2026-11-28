@@ -111,6 +111,7 @@ type DeviceView struct {
 // Features are the optional driver capabilities the client has controls for.
 type Features struct {
 	Unlock     bool // driver.Unlocker: unlock from the computer
+	Logs       bool // driver.RuntimeLogger: the person can read the phone's runtime log
 	Background bool // driver.Backgrounder: agents can work on a background display
 	Files      bool // driver.Files: the phone's Pinky folder
 	Companion  bool // driver.CompanionInstaller: an Android companion app to install

@@ -283,9 +283,10 @@ func TestWiFiRow(t *testing.T) {
 	id := ta.api.AddAndroid10("Pixel")
 	ta.sync()
 	ta.page, ta.set.sec = pageSettings, secPhones
-	tt := mg.NewTester(ta.view, 1280, 1400)
+	tt := mg.NewTester(ta.view, 1280, 1600)
 	ta.waitFor(t, "the row", func() bool { tt.Frame(); return hasText(tt, "Wi-Fi connection") })
 	tt.Frame()
+	tt.Scroll(640, 400, 0, 2000)
 	if !hasText(tt, "Pixel has no Wireless debugging. Keep it on this computer's Wi-Fi, and Pinky can reach it without the cable.") {
 		t.Fatalf("row: %q", tt.Texts())
 	}

@@ -61,6 +61,17 @@ func (d *Device) Wake(ctx context.Context) error {
 	return wake(ctx, devicePower{d})
 }
 
+// ReachLock implements driver.ReachLocker. It wakes the phone and swipes
+// up for the passcode pad, as Unlock does, and types nothing. It returns
+// nil when the phone is unlocked and ErrPINNotEntered when the pad is up.
+func (d *Device) ReachLock(ctx context.Context) error {
+	unlocked, err := reachPad(ctx, devicePower{d})
+	if err != nil || unlocked {
+		return err
+	}
+	return fmt.Errorf("unlock: the passcode pad is up and nothing was entered: %w", driver.ErrPINNotEntered)
+}
+
 // Unlock implements driver.Unlocker. It wakes the screen, swipes up from
 // the bottom edge for the passcode pad, checks that the pad is showing,
 // types the passcode on the virtual keyboard, checking before each key that
@@ -507,6 +518,7 @@ func (p devicePower) pressKey(ctx context.Context, k keyStroke) error {
 func (p devicePower) sleep(ctx context.Context, d time.Duration) error { return sleepCtx(ctx, d) }
 
 var (
-	_ driver.Waker    = (*Device)(nil)
-	_ driver.Unlocker = (*Device)(nil)
+	_ driver.Waker       = (*Device)(nil)
+	_ driver.Unlocker    = (*Device)(nil)
+	_ driver.ReachLocker = (*Device)(nil)
 )

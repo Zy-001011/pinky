@@ -84,6 +84,7 @@ func TestSettingsWiFiSwitch(t *testing.T) {
 	if !ta.settings.IOSWiFi {
 		t.Fatal("iPhones over Wi-Fi are off by default")
 	}
+	tt.Scroll(640, 400, 0, 2000)
 	if err := tt.Click("Use iPhones and iPads over Wi-Fi"); err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +93,7 @@ func TestSettingsWiFiSwitch(t *testing.T) {
 		t.Error("the setting stayed on")
 	}
 	tt.Frame()
+	tt.Scroll(640, 400, 0, 2000)
 	if err := tt.Click("Use iPhones and iPads over Wi-Fi"); err != nil {
 		t.Fatal(err)
 	}

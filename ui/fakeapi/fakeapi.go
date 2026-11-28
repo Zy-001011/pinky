@@ -190,6 +190,9 @@ type device struct {
 	// (unlockwindow.go).
 	unlockUntil   time.Time
 	unlockRefused bool
+	logs          []driver.LogLine
+	logsErr       error
+	reached       int // ReachLock calls
 }
 
 type task struct {
@@ -620,6 +623,64 @@ func (a *API) Decide(needID string, d gateway.Decision, note string) error {
 	n.decision <- decision{d: d, note: note}
 	a.emit(gateway.Event{Kind: gateway.EventNeeds, NeedID: needID, DeviceID: n.view.DeviceID})
 	a.emit(gateway.Event{Kind: gateway.EventDevices, DeviceID: n.view.DeviceID})
+	return nil
+}
+
+// RuntimeLogs is the phone's runtime log for the person. A phone with
+// no scripted lines gets two, one of which looks like a password, so the
+// client can show that it hides such values.
+func (a *API) RuntimeLogs(_ context.Context, deviceID string, q driver.LogQuery) (driver.LogResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return driver.LogResult{}, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.logsErr != nil {
+		return driver.LogResult{}, d.logsErr
+	}
+	lines := d.logs
+	if lines == nil {
+		lines = []driver.LogLine{
+			{Time: time.Unix(1_700_000_000, 0), PID: 100, Level: driver.LevelInfo, Tag: "Pinky", Text: "phone is ready"},
+			{Time: time.Unix(1_700_000_001, 0), PID: 220, Level: driver.LevelError, Tag: "App", Text: "sign-in password=s3cret-value"},
+		}
+	}
+	var kept []driver.LogLine
+	for _, l := range lines {
+		if q.Keep(l) {
+			kept = append(kept, l)
+		}
+	}
+	return driver.LogResult{Lines: kept, Live: d.info.Platform == driver.IOS}, nil
+}
+
+// ReachCount is how many times ReachLock ran for a phone, for tests.
+func (a *API) ReachCount(deviceID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return 0
+	}
+	return d.reached
+}
+
+// ReachLock brings up the lock screen without typing a passcode and
+// without unlocking a phone that is still locked.
+func (a *API) ReachLock(deviceID string) error {
+	a.mu.Lock()
+	d := a.device(deviceID)
+	if d == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.reached++
+	locked := d.locked
+	a.mu.Unlock()
+	if locked {
+		return fmt.Errorf("the passcode screen is up: %w", driver.ErrPINNotEntered)
+	}
 	return nil
 }
 

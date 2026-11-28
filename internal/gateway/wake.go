@@ -308,6 +308,87 @@ func (g *Gateway) unlockedNow(l *lease, seq uint64) bool {
 	return true
 }
 
+// ReachLock brings up the phone's lock screen without typing a passcode,
+// through driver.ReachLocker. It does not read the saved PIN. A phone that
+// unlocks by itself (no passcode, or Face ID) is recorded as unlocked; a
+// passcode still required returns ErrPINNotEntered and types nothing.
+func (g *Gateway) ReachLock(deviceID string) error {
+	d, err := g.device(deviceID)
+	if err != nil {
+		return err
+	}
+	dev := g.driverOf(d)
+	if dev == nil {
+		return driver.ErrOffline
+	}
+	u, ok := dev.(driver.ReachLocker)
+	if !ok {
+		return fmt.Errorf("%w (%s cannot bring up the lock screen from the computer)", driver.ErrUnsupported, d.name())
+	}
+	ctx, cancel := context.WithTimeout(g.ctx, unlockTimeout)
+	defer cancel()
+	d.act.Lock()
+	g.mu.Lock()
+	g.inputLocked(d)
+	if l := d.lease; l == nil || l.bg == nil {
+		g.pauseVideoLocked(d)
+	}
+	l := d.lease
+	g.mu.Unlock()
+	if locked, known := g.lockedNow(ctx, dev); known && !locked {
+		d.act.Unlock()
+		g.log.Info("reach lock: the phone is already unlocked", "device", d.id)
+		g.setLocked(d, false)
+		g.answerUnlockHandoffs(d)
+		return nil
+	}
+	start := time.Now()
+	err = u.ReachLock(ctx)
+	d.act.Unlock()
+	g.recordReach(l, start, err)
+	if err != nil && !errors.Is(err, driver.ErrPINNotEntered) {
+		g.log.Info("reach lock", "device", d.id, "ok", false, "err", err.Error())
+		return err
+	}
+	g.checkLock(ctx, d)
+	if _, ok := dev.(driver.LockReporter); !ok {
+		g.readLock(ctx, d, dev)
+	}
+	g.mu.Lock()
+	unlocked := !d.locked
+	g.mu.Unlock()
+	if unlocked {
+		g.log.Info("reach lock", "device", d.id, "ok", true)
+		g.answerUnlockHandoffs(d)
+		return nil
+	}
+	g.log.Info("reach lock", "device", d.id, "ok", false, "passcode", true)
+	return err
+}
+
+// recordReach adds bringing up the lock screen to the task, if any. It
+// never mentions a passcode's value: none was read.
+func (g *Gateway) recordReach(l *lease, start time.Time, err error) {
+	if l == nil {
+		return
+	}
+	st := StepView{Text: "Brought up the lock screen", Status: string(StatusSettled), At: start, Elapsed: time.Since(start)}
+	switch {
+	case err == nil:
+		st.Text = "Unlocked from the computer without a passcode"
+	case errors.Is(err, driver.ErrPINNotEntered):
+		st.Text, st.Status = "Brought up the passcode screen without entering it", "pin_not_entered"
+	case err != nil:
+		st.Text, st.Status = "Could not bring up the lock screen", string(ErrInternal)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if l.ended {
+		return
+	}
+	g.addStepLocked(l.task, st, "", "")
+}
+
 // recordUnlock adds the unlock to the task running on the phone, if any.
 func (g *Gateway) recordUnlock(l *lease, start time.Time, err error) {
 	if l == nil {
