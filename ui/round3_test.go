@@ -634,7 +634,7 @@ func TestRemoteAgents(t *testing.T) {
 	ta.opt.OnSettings = func(_, s Settings) { saved = append(saved, s) }
 	ta.sync()
 	ta.page, ta.set.sec = pageSettings, secAgents
-	tt := mg.NewTester(ta.view, 1280, 820)
+	tt := mg.NewTester(ta.view, 1280, 1600)
 	if hasText(tt, "http://127.0.0.1:7465/mcp") {
 		t.Errorf("the URL shows while remote agents are off: %q", tt.Texts())
 	}
@@ -644,6 +644,8 @@ func TestRemoteAgents(t *testing.T) {
 	if !ta.settings.RemoteAgents || len(saved) == 0 || !saved[len(saved)-1].RemoteAgents {
 		t.Fatal("the switch did not turn remote agents on")
 	}
+	tt.Frame()
+	tt.Scroll(640, 400, 0, 2000)
 	tt.Frame()
 	if !hasText(tt, "http://127.0.0.1:7465/mcp") || hasText(tt, "tok-5ecret") {
 		t.Errorf("URL, or the token in the open: %q", tt.Texts())

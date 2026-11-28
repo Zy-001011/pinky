@@ -80,7 +80,7 @@ func (ta *testApp) sync() {
 	for _, fn := range q {
 		fn()
 	}
-	ta.devices, ta.tasks = ta.api.Devices(), ta.api.Tasks()
+	ta.devices, ta.tasks = ta.withRemotePhones(ta.api.Devices()), ta.api.Tasks()
 	ta.setNeeds(ta.api.Needs())
 	ta.setBackgrounds(ta.readBackground(ta.devices))
 	first := !ta.loaded

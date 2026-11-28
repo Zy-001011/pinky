@@ -96,9 +96,9 @@ func (a *app) diagnosticLines() []string {
 		}
 		return "off"
 	}
-	lines := []string{fmt.Sprintf("Settings: preset %d · read-only mode %s · unlock from computer %s · hide codes %s · record %s · recordings %s · keep %s · remote agents %s · developer mode %s",
+	lines := []string{fmt.Sprintf("Settings: preset %d · read-only mode %s · unlock from computer %s · hide codes %s · record %s · recordings %s · keep %s · remote agents %s · allow other computers %s · pinky on another computer %s · developer mode %s",
 		s.Preset, onOff(s.ReadOnly), onOff(s.UnlockFromComputer), onOff(s.HideCodes), onOff(s.Record), recordingSize(s.SmallerRecordings), keepLabelIn(locales.In("en"), s.KeepDays),
-		onOff(s.RemoteAgents), onOff(s.DeveloperMode))}
+		onOff(s.RemoteAgents), onOff(s.RemoteAllowOthers), onOff(s.RemotePinky), onOff(s.DeveloperMode))}
 	if v := videoLineIn(locales.In("en"), a); v != "" {
 		lines = append(lines, "Video: "+v)
 	}

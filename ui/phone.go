@@ -13,6 +13,7 @@ import (
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
+	"github.com/DIYgod/pinky/internal/remotepinky"
 )
 
 // phonesPage shows the selected phone, or all of them, with the Needs you
@@ -85,6 +86,10 @@ func (a *app) phonesPage(c *mg.Context) {
 // and the keys below it, then unlock without asking's strip while it is on.
 func (a *app) phoneCenter(c *mg.Context, d gateway.DeviceView) {
 	p := pal(c)
+	if remotepinky.IsRemote(d.Info.ID) {
+		a.remotePhoneCenter(c, d)
+		return
+	}
 	if a.chk.showing == d.Info.ID {
 		a.checkupPanel(c, d)
 		return

@@ -338,6 +338,10 @@ type Options struct {
 	// tools only through the Responses API; nil remembers them while the
 	// Runner runs.
 	APIs *APIs
+	// ConnectMCP, when set, may open an MCP session to a Pinky on another
+	// computer for a remote phone (remotepinky). A nil session uses this
+	// computer's Server. mcpDevice is the phone's id on that computer.
+	ConnectMCP func(ctx context.Context, device string) (cs *sdk.ClientSession, mcpDevice string, err error)
 }
 
 // Runner runs Pinky's own agent, one task a phone at a time.
@@ -878,33 +882,47 @@ func (ru *run) work(ctx context.Context) (End, string) {
 	// continues the task takes the gateway's task back.
 	sctx, scancel := context.WithCancel(context.Background())
 	defer scancel()
-	st, ct := sdk.NewInMemoryTransports()
-	// A scheduled run nobody started: an unlock window never unlocks the
-	// phone for it. One the person continued is theirs (attendLocked).
-	unattended := sch != nil && sch.Unattended
-	connect := func(ctx context.Context, t sdk.Transport) error {
-		if unattended {
-			return ru.r.opt.Server.ConnectUnattended(ctx, t, taskID)
+	var cs *sdk.ClientSession
+	if ru.r.opt.ConnectMCP != nil {
+		session, mcpDevice, err := ru.r.opt.ConnectMCP(sctx, device)
+		if err != nil {
+			return Error, err.Error()
 		}
-		return ru.r.opt.Server.ConnectBuiltinTask(ctx, t, taskID)
-	}
-	if ru.req.Agent.Name != "" {
-		// An agent's task works as that agent, also when the person
-		// continues it: its scope, its approval as a new agent, a Stop
-		// that keeps it off the phone.
-		connect = func(ctx context.Context, t sdk.Transport) error {
-			agent := ru.req.Agent
-			agent.Unattended = unattended
-			return ru.r.opt.Server.ConnectFor(ctx, t, agent, taskID)
+		if session != nil {
+			cs = session
+			device = mcpDevice
 		}
 	}
-	if err := connect(sctx, st); err != nil {
-		return Error, err.Error()
-	}
-	cl := sdk.NewClient(&sdk.Implementation{Name: "pinky-agent", Title: mcp.BuiltinName, Version: ru.r.opt.Version}, nil)
-	cs, err := cl.Connect(sctx, ct, nil)
-	if err != nil {
-		return Error, err.Error()
+	if cs == nil {
+		st, ct := sdk.NewInMemoryTransports()
+		// A scheduled run nobody started: an unlock window never unlocks the
+		// phone for it. One the person continued is theirs (attendLocked).
+		unattended := sch != nil && sch.Unattended
+		connect := func(ctx context.Context, t sdk.Transport) error {
+			if unattended {
+				return ru.r.opt.Server.ConnectUnattended(ctx, t, taskID)
+			}
+			return ru.r.opt.Server.ConnectBuiltinTask(ctx, t, taskID)
+		}
+		if ru.req.Agent.Name != "" {
+			// An agent's task works as that agent, also when the person
+			// continues it: its scope, its approval as a new agent, a Stop
+			// that keeps it off the phone.
+			connect = func(ctx context.Context, t sdk.Transport) error {
+				agent := ru.req.Agent
+				agent.Unattended = unattended
+				return ru.r.opt.Server.ConnectFor(ctx, t, agent, taskID)
+			}
+		}
+		if err := connect(sctx, st); err != nil {
+			return Error, err.Error()
+		}
+		cl := sdk.NewClient(&sdk.Implementation{Name: "pinky-agent", Title: mcp.BuiltinName, Version: ru.r.opt.Version}, nil)
+		var err error
+		cs, err = cl.Connect(sctx, ct, nil)
+		if err != nil {
+			return Error, err.Error()
+		}
 	}
 	defer cs.Close()
 	defer func() {

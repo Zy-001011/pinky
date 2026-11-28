@@ -122,6 +122,75 @@ func checkRemoteAddr(addr string) (msg string, others bool) {
 	return "", !ip.IsLoopback()
 }
 
+// ListenRemoteAddr is the address Pinky listens on when the person allows
+// other computers to connect: a loopback RemoteAddr is opened on every
+// address of this computer, at the same port. A non-loopback address is
+// left as the person typed it.
+func ListenRemoteAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return "0.0.0.0:" + port
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() {
+		if ip.To4() != nil {
+			return "0.0.0.0:" + port
+		}
+		return "[::]:" + port
+	}
+	return addr
+}
+
+// lanIPv4 is a non-loopback IPv4 address of this computer, for the URL
+// other computers copy; tests point it at a fixed address.
+var lanIPv4 = firstLANIPv4
+
+func firstLANIPv4() string {
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok || ipnet.IP == nil || ipnet.IP.IsLoopback() || ipnet.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		if v4 := ipnet.IP.To4(); v4 != nil {
+			return v4.String()
+		}
+	}
+	return ""
+}
+
+// ReachableRemoteURL is the URL other computers (or another Pinky) should
+// copy: when Pinky listens on every address, the first LAN IPv4, else the
+// address as typed.
+func ReachableRemoteURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return RemoteURL(addr)
+	}
+	ip := net.ParseIP(host)
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" || (ip != nil && ip.IsUnspecified()) {
+		if lan := lanIPv4(); lan != "" {
+			return "http://" + net.JoinHostPort(lan, port) + RemotePath
+		}
+	}
+	return RemoteURL(addr)
+}
+
+// remoteListenAddr is where the HTTP endpoint binds for these settings.
+func remoteListenAddr(st Settings) string {
+	addr := strings.TrimSpace(st.RemoteAddr)
+	if addr == "" {
+		addr = DefaultRemoteAddr
+	}
+	if st.RemoteAllowOthers {
+		return ListenRemoteAddr(addr)
+	}
+	return addr
+}
+
 // remoteAgents is the Remote agents part of Settings › Agents.
 func (a *app) remoteAgents(c *mg.Context) {
 	p := pal(c)
@@ -137,7 +206,9 @@ func (a *app) remoteAgents(c *mg.Context) {
 			if !st.RemoteAgents {
 				return
 			}
-			_, others := checkRemoteAddr(st.RemoteAddr)
+			a.toggleRow(c, "remote-others", locales.RemoteAllowOthers(), locales.RemoteAllowOthersDesc(), false, &st.RemoteAllowOthers)
+			listen := remoteListenAddr(*st)
+			_, others := checkRemoteAddr(listen)
 			settingRow(c, locales.RemoteAddress(), locales.RemoteAddressDesc(), false, func() {
 				if !r.editing {
 					mg.Row(c).Gap(10).AlignItems(mg.Center).Children(func() {
@@ -176,9 +247,9 @@ func (a *app) remoteAgents(c *mg.Context) {
 							FontSize(fsSmall).LineHeight(1.4).Grow(1).MinWidth(0)
 					})
 			}
-			url := RemoteURL(st.RemoteAddr)
+			url := ReachableRemoteURL(listen)
 			a.copyRow(c, locales.RemoteURLTitle(), url, url, locales.RemoteCopyURL(), locales.RemoteCopiedURL(), false)
-			tn := a.remoteTailnet(c, st.RemoteAddr)
+			tn := a.remoteTailnet(c, listen)
 			a.remoteTailnetURL(c, tn)
 			tok := a.opt.AgentToken
 			if tok == "" {
@@ -213,13 +284,13 @@ func (a *app) remoteAgents(c *mg.Context) {
 			if tok != "" && !r.showToken {
 				shownCmd = strings.Replace(cmd, tok, "…", 1)
 			}
-			serve := tn.Name != "" && tn.URL == "" && serveCommand(st.RemoteAddr) != ""
+			serve := tn.Name != "" && tn.URL == "" && serveCommand(listen) != ""
 			commandRow(c, "Claude Code", locales.RemoteRunHint(), shownCmd, locales.RemoteCommandLabel(), !serve, func() {
 				if button(c, "", btnOpt{small: true, icon: icCopy, label: locales.RemoteCopyCommand()}).Clicked() {
 					a.copy(c, cmd, locales.RemoteCopiedCommand())
 				}
 			})
-			a.remoteTailnetServe(c, tn, st.RemoteAddr)
+			a.remoteTailnetServe(c, tn, listen)
 		})
 	})
 }

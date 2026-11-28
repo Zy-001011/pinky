@@ -207,6 +207,16 @@ type Settings struct {
 	// that cannot start `pinky mcp`; each request needs the agent token.
 	RemoteAgents bool
 	RemoteAddr   string
+	// RemoteAllowOthers listens on every address of this computer when
+	// RemoteAgents is on and RemoteAddr is only this computer (127.0.0.1),
+	// so another computer can reach the endpoint. Off by default. The
+	// agent token is still required. Prefer Tailscale serve when possible.
+	RemoteAllowOthers bool
+	// RemotePinky uses phones held by a Pinky on another computer, over
+	// that computer's Remote agents URL and agent token. Off by default.
+	// The token is in the keychain (secret.RemotePinkyTokenAccount), not here.
+	RemotePinky    bool
+	RemotePinkyURL string
 	// WebMirror shows the phones' screens in a web browser, on this
 	// computer and through Tailscale; each viewer needs the mirror's token.
 	WebMirror bool
@@ -586,6 +596,7 @@ type app struct {
 	tasksTip  tasksTipState  // the card about tasks on the phone itself (phonetasks.go)
 	rec       recState       // task recordings in Activity
 	remote    remoteState    // Settings › Agents › Remote agents
+	link      linkState      // Settings › Agents › Pinky on another computer
 	webMirror webMirrorState // Settings › Phones › Web mirror
 	setup     setupState     // Settings › Agents › Connect an agent, and the sidebar's card
 	upd       updateState    // new versions of Pinky and the companion app
@@ -877,7 +888,7 @@ func (a *app) refresh(devs, tasks, needs bool) {
 	}
 	a.post(func() {
 		if devs {
-			a.devices = d
+			a.devices = a.withRemotePhones(d)
 			a.setBackgrounds(bg)
 			a.setTraffics(tr)
 			for id := range a.pin.wrong {

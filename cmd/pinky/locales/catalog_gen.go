@@ -17923,6 +17923,364 @@ func (msgs Messages) HelperThisIPhone() string {
 	return Catalog.Format(msgs.locale, "helperThisIPhone", nil)
 }
 
+// LinkPinkyApprovals says "When something needs you, allow it in Pinky on the other computer. You can also turn on Answer approvals in the brows…"
+// in the language the app shows.
+//
+// The Phone screen of a phone that lives on another computer's Pinky: how
+// the person answers approvals. Answer approvals in the browser is
+// webApprovalsToggle. Tailscale is a product name: keep it.
+func LinkPinkyApprovals() string { return In(i18n.Locale()).LinkPinkyApprovals() }
+
+// LinkPinkyApprovals says "When something needs you, allow it in Pinky on the other computer. You can also turn on Answer approvals in the brows…"
+// in the language of msgs.
+//
+// The Phone screen of a phone that lives on another computer's Pinky: how
+// the person answers approvals. Answer approvals in the browser is
+// webApprovalsToggle. Tailscale is a product name: keep it.
+func (msgs Messages) LinkPinkyApprovals() string {
+	return Catalog.Format(msgs.locale, "linkPinkyApprovals", nil)
+}
+
+// LinkPinkyCableStays says "The cable stays on the other computer. This Pinky does not install the iPhone helper or attach the phone over USB."
+// in the language the app shows.
+//
+// The Phone screen of a phone that lives on another computer's Pinky: the
+// older iPhone (or any phone) stays plugged into that computer.
+func LinkPinkyCableStays() string { return In(i18n.Locale()).LinkPinkyCableStays() }
+
+// LinkPinkyCableStays says "The cable stays on the other computer. This Pinky does not install the iPhone helper or attach the phone over USB."
+// in the language of msgs.
+//
+// The Phone screen of a phone that lives on another computer's Pinky: the
+// older iPhone (or any phone) stays plugged into that computer.
+func (msgs Messages) LinkPinkyCableStays() string {
+	return Catalog.Format(msgs.locale, "linkPinkyCableStays", nil)
+}
+
+// LinkPinkyChangeURL says "Change the URL"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the small button that
+// edits the other Pinky's Remote agents URL.
+func LinkPinkyChangeURL() string { return In(i18n.Locale()).LinkPinkyChangeURL() }
+
+// LinkPinkyChangeURL says "Change the URL"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the small button that
+// edits the other Pinky's Remote agents URL.
+func (msgs Messages) LinkPinkyChangeURL() string {
+	return Catalog.Format(msgs.locale, "linkPinkyChangeURL", nil)
+}
+
+// LinkPinkyConnect says "Connect"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the button that saves
+// the agent token and reaches the other Pinky.
+func LinkPinkyConnect() string { return In(i18n.Locale()).LinkPinkyConnect() }
+
+// LinkPinkyConnect says "Connect"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the button that saves
+// the agent token and reaches the other Pinky.
+func (msgs Messages) LinkPinkyConnect() string {
+	return Catalog.Format(msgs.locale, "linkPinkyConnect", nil)
+}
+
+// LinkPinkyConnected says "Connected. Approvals still appear in Pinky on the other computer. The cable stays there too."
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the status line after
+// a successful connection.
+func LinkPinkyConnected() string { return In(i18n.Locale()).LinkPinkyConnected() }
+
+// LinkPinkyConnected says "Connected. Approvals still appear in Pinky on the other computer. The cable stays there too."
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the status line after
+// a successful connection.
+func (msgs Messages) LinkPinkyConnected() string {
+	return Catalog.Format(msgs.locale, "linkPinkyConnected", nil)
+}
+
+// LinkPinkyFailed says "Couldn't reach that Pinky: {reason}"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the error when the URL
+// or token fails. reason is the short error from the request.
+func LinkPinkyFailed(reason string) string { return In(i18n.Locale()).LinkPinkyFailed(reason) }
+
+// LinkPinkyFailed says "Couldn't reach that Pinky: {reason}"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the error when the URL
+// or token fails. reason is the short error from the request.
+func (msgs Messages) LinkPinkyFailed(reason string) string {
+	return Catalog.Format(msgs.locale, "linkPinkyFailed", map[string]any{"reason": reason})
+}
+
+// LinkPinkyIntro says "Use phones plugged into another computer that runs Pinky, such as an older iPhone on a Mac. On that computer, turn on…"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the line under the
+// heading. Settings › Agents › Remote agents is the official section;
+// tailscale serve --bg 7465 is the command that section shows. Keep the
+// menu path and the command.
+func LinkPinkyIntro() string { return In(i18n.Locale()).LinkPinkyIntro() }
+
+// LinkPinkyIntro says "Use phones plugged into another computer that runs Pinky, such as an older iPhone on a Mac. On that computer, turn on…"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the line under the
+// heading. Settings › Agents › Remote agents is the official section;
+// tailscale serve --bg 7465 is the command that section shows. Keep the
+// menu path and the command.
+func (msgs Messages) LinkPinkyIntro() string {
+	return Catalog.Format(msgs.locale, "linkPinkyIntro", nil)
+}
+
+// LinkPinkyNeedURL says "Enter the URL and the agent token."
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: shown if Connect is
+// clicked without a URL or token.
+func LinkPinkyNeedURL() string { return In(i18n.Locale()).LinkPinkyNeedURL() }
+
+// LinkPinkyNeedURL says "Enter the URL and the agent token."
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: shown if Connect is
+// clicked without a URL or token.
+func (msgs Messages) LinkPinkyNeedURL() string {
+	return Catalog.Format(msgs.locale, "linkPinkyNeedURL", nil)
+}
+
+// LinkPinkyNoPhones says "That Pinky has no phone connected yet."
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: after a successful
+// connection, when the other computer lists no phones.
+func LinkPinkyNoPhones() string { return In(i18n.Locale()).LinkPinkyNoPhones() }
+
+// LinkPinkyNoPhones says "That Pinky has no phone connected yet."
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: after a successful
+// connection, when the other computer lists no phones.
+func (msgs Messages) LinkPinkyNoPhones() string {
+	return Catalog.Format(msgs.locale, "linkPinkyNoPhones", nil)
+}
+
+// LinkPinkyNoSecrets says "This computer can't keep the agent token in a keychain."
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: shown when this Pinky
+// has no secret store to save the token.
+func LinkPinkyNoSecrets() string { return In(i18n.Locale()).LinkPinkyNoSecrets() }
+
+// LinkPinkyNoSecrets says "This computer can't keep the agent token in a keychain."
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: shown when this Pinky
+// has no secret store to save the token.
+func (msgs Messages) LinkPinkyNoSecrets() string {
+	return Catalog.Format(msgs.locale, "linkPinkyNoSecrets", nil)
+}
+
+// LinkPinkyOnOther says "On another computer"
+// in the language the app shows.
+//
+// The line under a phone's name, in the sidebar and on the Phone screen,
+// when that phone is held by a Pinky on another computer.
+func LinkPinkyOnOther() string { return In(i18n.Locale()).LinkPinkyOnOther() }
+
+// LinkPinkyOnOther says "On another computer"
+// in the language of msgs.
+//
+// The line under a phone's name, in the sidebar and on the Phone screen,
+// when that phone is held by a Pinky on another computer.
+func (msgs Messages) LinkPinkyOnOther() string {
+	return Catalog.Format(msgs.locale, "linkPinkyOnOther", nil)
+}
+
+// LinkPinkyPhones says "Phones on that computer"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the heading of the
+// phones the other Pinky listed.
+func LinkPinkyPhones() string { return In(i18n.Locale()).LinkPinkyPhones() }
+
+// LinkPinkyPhones says "Phones on that computer"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the heading of the
+// phones the other Pinky listed.
+func (msgs Messages) LinkPinkyPhones() string {
+	return Catalog.Format(msgs.locale, "linkPinkyPhones", nil)
+}
+
+// LinkPinkySaved says "Saved the agent token"
+// in the language the app shows.
+//
+// A toast after Connect saves the other Pinky's agent token to the
+// keychain.
+func LinkPinkySaved() string { return In(i18n.Locale()).LinkPinkySaved() }
+
+// LinkPinkySaved says "Saved the agent token"
+// in the language of msgs.
+//
+// A toast after Connect saves the other Pinky's agent token to the
+// keychain.
+func (msgs Messages) LinkPinkySaved() string {
+	return Catalog.Format(msgs.locale, "linkPinkySaved", nil)
+}
+
+// LinkPinkyTitle says "Pinky on another computer"
+// in the language the app shows.
+//
+// Settings › Agents: the heading of the part that connects this Pinky to
+// a Pinky on another computer, over that computer's Remote agents URL.
+func LinkPinkyTitle() string { return In(i18n.Locale()).LinkPinkyTitle() }
+
+// LinkPinkyTitle says "Pinky on another computer"
+// in the language of msgs.
+//
+// Settings › Agents: the heading of the part that connects this Pinky to
+// a Pinky on another computer, over that computer's Remote agents URL.
+func (msgs Messages) LinkPinkyTitle() string {
+	return Catalog.Format(msgs.locale, "linkPinkyTitle", nil)
+}
+
+// LinkPinkyToggle says "Use phones on another computer"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the switch that lists
+// and uses phones held by the other Pinky. Off by default.
+func LinkPinkyToggle() string { return In(i18n.Locale()).LinkPinkyToggle() }
+
+// LinkPinkyToggle says "Use phones on another computer"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the switch that lists
+// and uses phones held by the other Pinky. Off by default.
+func (msgs Messages) LinkPinkyToggle() string {
+	return Catalog.Format(msgs.locale, "linkPinkyToggle", nil)
+}
+
+// LinkPinkyToken says "Agent token"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the row of the other
+// Pinky's agent token.
+func LinkPinkyToken() string { return In(i18n.Locale()).LinkPinkyToken() }
+
+// LinkPinkyToken says "Agent token"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the row of the other
+// Pinky's agent token.
+func (msgs Messages) LinkPinkyToken() string {
+	return Catalog.Format(msgs.locale, "linkPinkyToken", nil)
+}
+
+// LinkPinkyTokenDesc says "The agent token from that Pinky. It is kept in this computer's keychain, not in Settings."
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the line under Agent
+// token.
+func LinkPinkyTokenDesc() string { return In(i18n.Locale()).LinkPinkyTokenDesc() }
+
+// LinkPinkyTokenDesc says "The agent token from that Pinky. It is kept in this computer's keychain, not in Settings."
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the line under Agent
+// token.
+func (msgs Messages) LinkPinkyTokenDesc() string {
+	return Catalog.Format(msgs.locale, "linkPinkyTokenDesc", nil)
+}
+
+// LinkPinkyTokenPlaceholder says "Paste the agent token"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the placeholder of the
+// agent token field.
+func LinkPinkyTokenPlaceholder() string { return In(i18n.Locale()).LinkPinkyTokenPlaceholder() }
+
+// LinkPinkyTokenPlaceholder says "Paste the agent token"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the placeholder of the
+// agent token field.
+func (msgs Messages) LinkPinkyTokenPlaceholder() string {
+	return Catalog.Format(msgs.locale, "linkPinkyTokenPlaceholder", nil)
+}
+
+// LinkPinkyURL says "URL"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the row of the other
+// Pinky's Remote agents URL.
+func LinkPinkyURL() string { return In(i18n.Locale()).LinkPinkyURL() }
+
+// LinkPinkyURL says "URL"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the row of the other
+// Pinky's Remote agents URL.
+func (msgs Messages) LinkPinkyURL() string {
+	return Catalog.Format(msgs.locale, "linkPinkyURL", nil)
+}
+
+// LinkPinkyURLDesc says "The Remote agents URL, such as https://macbook.tail1234.ts.net/mcp or http://192.168.1.10:7465/mcp."
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the line under URL.
+// Keep the example paths ending in /mcp.
+func LinkPinkyURLDesc() string { return In(i18n.Locale()).LinkPinkyURLDesc() }
+
+// LinkPinkyURLDesc says "The Remote agents URL, such as https://macbook.tail1234.ts.net/mcp or http://192.168.1.10:7465/mcp."
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the line under URL.
+// Keep the example paths ending in /mcp.
+func (msgs Messages) LinkPinkyURLDesc() string {
+	return Catalog.Format(msgs.locale, "linkPinkyURLDesc", nil)
+}
+
+// LinkPinkyURLInvalid says "Enter a URL like http://192.168.1.10:7465/mcp, or a Tailscale URL ending in /mcp."
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: under the URL field,
+// when the value is not an http or https URL.
+func LinkPinkyURLInvalid() string { return In(i18n.Locale()).LinkPinkyURLInvalid() }
+
+// LinkPinkyURLInvalid says "Enter a URL like http://192.168.1.10:7465/mcp, or a Tailscale URL ending in /mcp."
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: under the URL field,
+// when the value is not an http or https URL.
+func (msgs Messages) LinkPinkyURLInvalid() string {
+	return Catalog.Format(msgs.locale, "linkPinkyURLInvalid", nil)
+}
+
+// LinkPinkyURLPlaceholder says "https://macbook.tail1234.ts.net/mcp"
+// in the language the app shows.
+//
+// Settings › Agents › Pinky on another computer: the placeholder of the
+// URL field, a typical Tailscale serve URL. Keep the example.
+func LinkPinkyURLPlaceholder() string { return In(i18n.Locale()).LinkPinkyURLPlaceholder() }
+
+// LinkPinkyURLPlaceholder says "https://macbook.tail1234.ts.net/mcp"
+// in the language of msgs.
+//
+// Settings › Agents › Pinky on another computer: the placeholder of the
+// URL field, a typical Tailscale serve URL. Keep the example.
+func (msgs Messages) LinkPinkyURLPlaceholder() string {
+	return Catalog.Format(msgs.locale, "linkPinkyURLPlaceholder", nil)
+}
+
 // ListMany says "{rest} and {last}"
 // in the language the app shows.
 //
@@ -23077,6 +23435,46 @@ func (msgs Messages) RemoteAddressDesc() string {
 	return Catalog.Format(msgs.locale, "remoteAddressDesc", nil)
 }
 
+// RemoteAllowOthers says "Allow other computers to connect"
+// in the language the app shows.
+//
+// Settings › Agents › Remote agents: the switch that makes Pinky listen
+// on every address of this computer, not only 127.0.0.1, so another
+// computer or another Pinky can reach the HTTP endpoint. Off by default.
+// The agent token is still required.
+func RemoteAllowOthers() string { return In(i18n.Locale()).RemoteAllowOthers() }
+
+// RemoteAllowOthers says "Allow other computers to connect"
+// in the language of msgs.
+//
+// Settings › Agents › Remote agents: the switch that makes Pinky listen
+// on every address of this computer, not only 127.0.0.1, so another
+// computer or another Pinky can reach the HTTP endpoint. Off by default.
+// The agent token is still required.
+func (msgs Messages) RemoteAllowOthers() string {
+	return Catalog.Format(msgs.locale, "remoteAllowOthers", nil)
+}
+
+// RemoteAllowOthersDesc says "Pinky then listens on every address of this computer, not only 127.0.0.1. Prefer Tailscale (below) when you can: Pink…"
+// in the language the app shows.
+//
+// Settings › Agents › Remote agents: the line under Allow other
+// computers to connect. Tailscale is a product name; tailnet is Tailscale's
+// word for the person's private network; keep them. The agent token is the
+// secret agents send (remoteToken).
+func RemoteAllowOthersDesc() string { return In(i18n.Locale()).RemoteAllowOthersDesc() }
+
+// RemoteAllowOthersDesc says "Pinky then listens on every address of this computer, not only 127.0.0.1. Prefer Tailscale (below) when you can: Pink…"
+// in the language of msgs.
+//
+// Settings › Agents › Remote agents: the line under Allow other
+// computers to connect. Tailscale is a product name; tailnet is Tailscale's
+// word for the person's private network; keep them. The agent token is the
+// secret agents send (remoteToken).
+func (msgs Messages) RemoteAllowOthersDesc() string {
+	return Catalog.Format(msgs.locale, "remoteAllowOthersDesc", nil)
+}
+
 // RemoteChangeAddress says "Change the address"
 // in the language the app shows.
 //
@@ -23269,22 +23667,22 @@ func (msgs Messages) RemoteHostInvalid() string {
 	return Catalog.Format(msgs.locale, "remoteHostInvalid", nil)
 }
 
-// RemoteIntro says "For agents that can't start Pinky on this computer, such as one in a container. They connect over HTTP with the agent…"
+// RemoteIntro says "For agents that can't start Pinky on this computer, such as one in a container, and for another Pinky (for example on…"
 // in the language the app shows.
 //
 // Settings › Agents › Remote agents: the line under the heading. Agents
-// on this computer start Pinky with a command (Add an agent, above it); the
-// agent token is the secret agents present; as above refers to the
-// connection requests above.
+// on this computer start Pinky with a command (Add an agent, above it);
+// another Pinky is a Pinky app on another computer; the agent token is the
+// secret agents present; as above refers to the connection requests above.
 func RemoteIntro() string { return In(i18n.Locale()).RemoteIntro() }
 
-// RemoteIntro says "For agents that can't start Pinky on this computer, such as one in a container. They connect over HTTP with the agent…"
+// RemoteIntro says "For agents that can't start Pinky on this computer, such as one in a container, and for another Pinky (for example on…"
 // in the language of msgs.
 //
 // Settings › Agents › Remote agents: the line under the heading. Agents
-// on this computer start Pinky with a command (Add an agent, above it); the
-// agent token is the secret agents present; as above refers to the
-// connection requests above.
+// on this computer start Pinky with a command (Add an agent, above it);
+// another Pinky is a Pinky app on another computer; the agent token is the
+// secret agents present; as above refers to the connection requests above.
 func (msgs Messages) RemoteIntro() string {
 	return Catalog.Format(msgs.locale, "remoteIntro", nil)
 }

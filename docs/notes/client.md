@@ -572,3 +572,7 @@ GitHub DIYgod/pinky#231; the gateway's side, and when a window unlocks a phone, 
 
 - **Runtime logs.** ⋯ under the mirror opens the phone's recent log: Android logcat, or an iPhone's syslog from the moment it is opened (the phone keeps no older log). Filter, level, refresh and Save. Agents still use `phone_logs` for one app. See [device-logs.md](device-logs.md).
 - **Unlock automatically** and **Enter the saved passcode automatically**, off by default, in Settings › Safety and per phone in Settings › Phones. The passcode stays in the keychain. This is separate from official **Unlock without asking**. See [auto-unlock.md](auto-unlock.md).
+
+## Pinky on another computer (2026-11-28)
+
+Official **Settings › Agents › Remote agents** already serves MCP over Streamable HTTP (off, `127.0.0.1:7465`, agent token). This branch adds **Allow other computers to connect** (listens on every address of this computer when the address is loopback; token still required; Tailscale serve stays the safer path) and **Settings › Agents › Pinky on another computer**, which lists the other Pinky's phones (`GET /phones` on the same HTTP server) and lets Ask Pinky use them over that MCP endpoint. Approvals stay on the computer that holds the phones. See [fork-sync.md](fork-sync.md).

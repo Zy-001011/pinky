@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/DIYgod/pinky"
 	"github.com/DIYgod/pinky/internal/api"
@@ -144,11 +145,15 @@ func runApp(args []string) error {
 		c.Log.Error("memory", "err", err)
 		memories, _ = pilot.OpenMemories("")
 	}
+	var askCfg atomic.Pointer[ui.Settings]
 	ask := pilot.New(pilot.Options{
 		Server:  rg.MCP,
 		Version: version,
 		Key: func(ctx context.Context, name string) (string, error) {
 			return secret.Get(ctx, secret.System(), secret.ModelKeyAccount(name))
+		},
+		ConnectMCP: func(ctx context.Context, device string) (*sdk.ClientSession, string, error) {
+			return connectRemotePinky(ctx, &askCfg, version, device)
 		},
 		Describe: ui.DescribePilot,
 		// What it used, by day, service and model, on this computer only.
@@ -166,7 +171,6 @@ func runApp(args []string) error {
 	// Agents may hand Pinky's own agent a whole task (phone_task_run),
 	// with the model and limits of Ask Pinky, while this window is open
 	// for the person to follow it.
-	var askCfg atomic.Pointer[ui.Settings]
 	// A copy: the client changes settings on its own thread.
 	first := settings
 	askCfg.Store(&first)
@@ -432,10 +436,14 @@ func webApprovals(rg *runningGateway) ui.WebApprovals {
 }
 
 func remoteAddr(s ui.Settings) string {
-	if a := strings.TrimSpace(s.RemoteAddr); a != "" {
-		return a
+	addr := strings.TrimSpace(s.RemoteAddr)
+	if addr == "" {
+		addr = ui.DefaultRemoteAddr
 	}
-	return ui.DefaultRemoteAddr
+	if s.RemoteAllowOthers {
+		return ui.ListenRemoteAddr(addr)
+	}
+	return addr
 }
 
 // pinSource hands out saved PINs from the system keychain, which asks the

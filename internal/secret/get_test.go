@@ -24,4 +24,10 @@ func TestGetReadsOnlyModelKeys(t *testing.T) {
 	if _, err := Get(ctx, m, ModelKeyAccount("openai")); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Get(missing model key) err = %v; want ErrNotFound", err)
 	}
+	if err := m.Save(RemotePinkyTokenAccount, "tok-remote"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Get(ctx, m, RemotePinkyTokenAccount); err != nil || got != "tok-remote" {
+		t.Fatalf("Get(remote Pinky token) = %q, %v", got, err)
+	}
 }

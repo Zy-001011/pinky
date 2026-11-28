@@ -825,6 +825,7 @@ func (a *app) settingsAgents(c *mg.Context) {
 		a.connectAgents(c)
 	}
 	a.remoteAgents(c)
+	a.linkPinky(c)
 }
 
 // keepChoices are the retention limits Settings offers, with the current

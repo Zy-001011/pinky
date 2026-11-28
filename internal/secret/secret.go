@@ -95,10 +95,15 @@ func ModelKeyAccount(service string) string { return modelKeyPrefix + service }
 // saved under (docs/notes/traffic-capture.md).
 const TrafficCAKeyAccount = "traffic-ca-key"
 
-// ErrNotModelKey is what Get returns for an account that is neither a model
-// service's API key nor the traffic CA's key: every other secret, a PIN
-// above all, goes through Reveal and the person's confirmation.
-var ErrNotModelKey = errors.New("secret: only model API keys and the traffic CA key can be read without confirmation")
+// RemotePinkyTokenAccount is the account of the agent token used to reach
+// a Pinky on another computer (Settings › Agents › Pinky on another computer).
+const RemotePinkyTokenAccount = "remote-pinky-token"
+
+// ErrNotModelKey is what Get returns for an account that is not a model
+// service's API key, the traffic CA's key, or the token of a Pinky on
+// another computer: every other secret, a PIN above all, goes through
+// Reveal and the person's confirmation.
+var ErrNotModelKey = errors.New("secret: only model API keys, the traffic CA key and the remote Pinky token can be read without confirmation")
 
 // Getter is a Store that can return a secret without asking the person to
 // confirm. Only Pinky's API keys are read this way; PINs always go through
@@ -111,10 +116,14 @@ type Getter interface {
 // (where the system keeps Pinky's secrets locked, as Linux's Secret Service
 // does, it may still ask to unlock them). It returns ErrNotFound when
 // nothing is saved, ErrUnsupported for a store that can only Reveal, and
-// ErrNotModelKey for an account other than one ModelKeyAccount made and
-// TrafficCAKeyAccount.
+// ErrNotModelKey for an account other than one ModelKeyAccount made,
+// TrafficCAKeyAccount, or RemotePinkyTokenAccount.
+func mayGet(account string) bool {
+	return strings.HasPrefix(account, modelKeyPrefix) || account == TrafficCAKeyAccount || account == RemotePinkyTokenAccount
+}
+
 func Get(ctx context.Context, s Store, account string) (string, error) {
-	if !strings.HasPrefix(account, modelKeyPrefix) && account != TrafficCAKeyAccount {
+	if !mayGet(account) {
 		return "", ErrNotModelKey
 	}
 	if g, ok := s.(Getter); ok {

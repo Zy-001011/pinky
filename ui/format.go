@@ -13,6 +13,7 @@ import (
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
+	"github.com/DIYgod/pinky/internal/remotepinky"
 )
 
 // How the client reads a step. The gateway writes steps in plain words;
@@ -167,6 +168,9 @@ func connectionLine(d gateway.DeviceView) string {
 	}
 	if d.Info.Virtual {
 		kind += " · " + virtualKind(d.Info.Platform)
+	}
+	if remotepinky.IsRemote(d.Info.ID) {
+		return kind + " · " + locales.LinkPinkyOnOther()
 	}
 	if d.Status == gateway.DeviceOffline || d.Info.State == driver.StateOffline {
 		return locales.ConnectionOffline(kind)

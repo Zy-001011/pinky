@@ -6764,6 +6764,100 @@
   "@helperThisIPhone": {
     "description": "Stands for the phone's name in the messages about installing Pinky on the iPhone, when Pinky does not know the phone yet (Add phone); written to read well in their middle."
   },
+  "linkPinkyApprovals": "When something needs you, allow it in Pinky on the other computer. You can also turn on Answer approvals in the browser there, to answer from this computer through Tailscale.",
+  "@linkPinkyApprovals": {
+    "description": "The Phone screen of a phone that lives on another computer's Pinky: how the person answers approvals. Answer approvals in the browser is webApprovalsToggle. Tailscale is a product name: keep it."
+  },
+  "linkPinkyCableStays": "The cable stays on the other computer. This Pinky does not install the iPhone helper or attach the phone over USB.",
+  "@linkPinkyCableStays": {
+    "description": "The Phone screen of a phone that lives on another computer's Pinky: the older iPhone (or any phone) stays plugged into that computer."
+  },
+  "linkPinkyChangeURL": "Change the URL",
+  "@linkPinkyChangeURL": {
+    "description": "Settings › Agents › Pinky on another computer: the small button that edits the other Pinky's Remote agents URL."
+  },
+  "linkPinkyConnect": "Connect",
+  "@linkPinkyConnect": {
+    "description": "Settings › Agents › Pinky on another computer: the button that saves the agent token and reaches the other Pinky."
+  },
+  "linkPinkyConnected": "Connected. Approvals still appear in Pinky on the other computer. The cable stays there too.",
+  "@linkPinkyConnected": {
+    "description": "Settings › Agents › Pinky on another computer: the status line after a successful connection."
+  },
+  "linkPinkyFailed": "Couldn't reach that Pinky: {reason}",
+  "@linkPinkyFailed": {
+    "description": "Settings › Agents › Pinky on another computer: the error when the URL or token fails. reason is the short error from the request.",
+    "placeholders": {
+      "reason": {
+        "type": "String",
+        "example": "Pinky needs the agent token"
+      }
+    }
+  },
+  "linkPinkyIntro": "Use phones plugged into another computer that runs Pinky, such as an older iPhone on a Mac. On that computer, turn on Settings › Agents › Remote agents, allow other computers or run tailscale serve --bg 7465, then paste its URL and agent token here.",
+  "@linkPinkyIntro": {
+    "description": "Settings › Agents › Pinky on another computer: the line under the heading. Settings › Agents › Remote agents is the official section; tailscale serve --bg 7465 is the command that section shows. Keep the menu path and the command."
+  },
+  "linkPinkyNeedURL": "Enter the URL and the agent token.",
+  "@linkPinkyNeedURL": {
+    "description": "Settings › Agents › Pinky on another computer: shown if Connect is clicked without a URL or token."
+  },
+  "linkPinkyNoPhones": "That Pinky has no phone connected yet.",
+  "@linkPinkyNoPhones": {
+    "description": "Settings › Agents › Pinky on another computer: after a successful connection, when the other computer lists no phones."
+  },
+  "linkPinkyNoSecrets": "This computer can't keep the agent token in a keychain.",
+  "@linkPinkyNoSecrets": {
+    "description": "Settings › Agents › Pinky on another computer: shown when this Pinky has no secret store to save the token."
+  },
+  "linkPinkyOnOther": "On another computer",
+  "@linkPinkyOnOther": {
+    "description": "The line under a phone's name, in the sidebar and on the Phone screen, when that phone is held by a Pinky on another computer."
+  },
+  "linkPinkyPhones": "Phones on that computer",
+  "@linkPinkyPhones": {
+    "description": "Settings › Agents › Pinky on another computer: the heading of the phones the other Pinky listed."
+  },
+  "linkPinkySaved": "Saved the agent token",
+  "@linkPinkySaved": {
+    "description": "A toast after Connect saves the other Pinky's agent token to the keychain."
+  },
+  "linkPinkyTitle": "Pinky on another computer",
+  "@linkPinkyTitle": {
+    "description": "Settings › Agents: the heading of the part that connects this Pinky to a Pinky on another computer, over that computer's Remote agents URL."
+  },
+  "linkPinkyToggle": "Use phones on another computer",
+  "@linkPinkyToggle": {
+    "description": "Settings › Agents › Pinky on another computer: the switch that lists and uses phones held by the other Pinky. Off by default."
+  },
+  "linkPinkyToken": "Agent token",
+  "@linkPinkyToken": {
+    "description": "Settings › Agents › Pinky on another computer: the row of the other Pinky's agent token."
+  },
+  "linkPinkyTokenDesc": "The agent token from that Pinky. It is kept in this computer's keychain, not in Settings.",
+  "@linkPinkyTokenDesc": {
+    "description": "Settings › Agents › Pinky on another computer: the line under Agent token."
+  },
+  "linkPinkyTokenPlaceholder": "Paste the agent token",
+  "@linkPinkyTokenPlaceholder": {
+    "description": "Settings › Agents › Pinky on another computer: the placeholder of the agent token field."
+  },
+  "linkPinkyURL": "URL",
+  "@linkPinkyURL": {
+    "description": "Settings › Agents › Pinky on another computer: the row of the other Pinky's Remote agents URL."
+  },
+  "linkPinkyURLDesc": "The Remote agents URL, such as https://macbook.tail1234.ts.net/mcp or http://192.168.1.10:7465/mcp.",
+  "@linkPinkyURLDesc": {
+    "description": "Settings › Agents › Pinky on another computer: the line under URL. Keep the example paths ending in /mcp."
+  },
+  "linkPinkyURLInvalid": "Enter a URL like http://192.168.1.10:7465/mcp, or a Tailscale URL ending in /mcp.",
+  "@linkPinkyURLInvalid": {
+    "description": "Settings › Agents › Pinky on another computer: under the URL field, when the value is not an http or https URL."
+  },
+  "linkPinkyURLPlaceholder": "https://macbook.tail1234.ts.net/mcp",
+  "@linkPinkyURLPlaceholder": {
+    "description": "Settings › Agents › Pinky on another computer: the placeholder of the URL field, a typical Tailscale serve URL. Keep the example."
+  },
   "listMany": "{rest} and {last}",
   "@listMany": {
     "description": "Three or more names in a sentence: rest is the names before the last, joined with listSeparator.",
@@ -8779,6 +8873,14 @@
   "@remoteAddressDesc": {
     "description": "Settings › Agents › Remote agents: the line under Address. 127.0.0.1 is the loopback address; keep it."
   },
+  "remoteAllowOthers": "Allow other computers to connect",
+  "@remoteAllowOthers": {
+    "description": "Settings › Agents › Remote agents: the switch that makes Pinky listen on every address of this computer, not only 127.0.0.1, so another computer or another Pinky can reach the HTTP endpoint. Off by default. The agent token is still required."
+  },
+  "remoteAllowOthersDesc": "Pinky then listens on every address of this computer, not only 127.0.0.1. Prefer Tailscale (below) when you can: Pinky stays on this computer only, and the tailnet URL is HTTPS. The agent token is still required.",
+  "@remoteAllowOthersDesc": {
+    "description": "Settings › Agents › Remote agents: the line under Allow other computers to connect. Tailscale is a product name; tailnet is Tailscale's word for the person's private network; keep them. The agent token is the secret agents send (remoteToken)."
+  },
   "remoteChangeAddress": "Change the address",
   "@remoteChangeAddress": {
     "description": "Settings › Agents › Remote agents: the accessibility label of the Change button next to the address."
@@ -8827,9 +8929,9 @@
   "@remoteHostInvalid": {
     "description": "Settings › Agents › Remote agents: under the address field, when the host is a name other than localhost. Keep 127.0.0.1 and localhost."
   },
-  "remoteIntro": "For agents that can't start Pinky on this computer, such as one in a container. They connect over HTTP with the agent token, and you allow each one, as above.",
+  "remoteIntro": "For agents that can't start Pinky on this computer, such as one in a container, and for another Pinky (for example on Windows) that should use the phones plugged in here. They connect over HTTP with the agent token, and you allow each one, as above.",
   "@remoteIntro": {
-    "description": "Settings › Agents › Remote agents: the line under the heading. Agents on this computer start Pinky with a command (Add an agent, above it); the agent token is the secret agents present; as above refers to the connection requests above."
+    "description": "Settings › Agents › Remote agents: the line under the heading. Agents on this computer start Pinky with a command (Add an agent, above it); another Pinky is a Pinky app on another computer; the agent token is the secret agents present; as above refers to the connection requests above."
   },
   "remoteOthersWarning": "Other computers on your network can reach Pinky at this address. Anyone with the agent token can ask to use your phones.",
   "@remoteOthersWarning": {

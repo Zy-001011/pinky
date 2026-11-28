@@ -73,6 +73,10 @@ func (h *HTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Pinky needs the agent token: send Authorization: Bearer <token>.", http.StatusUnauthorized)
 		return
 	}
+	if p := path.Clean(r.URL.Path); p == PhonesPath || p == PhonesPath+"/" {
+		h.servePhones(w, r)
+		return
+	}
 	if r.Method == http.MethodGet && r.Header.Get(sessionIDHeader) == "" {
 		// No session, no stream to offer: 405 tells a client that keeps
 		// no session id to go on with POST alone, where the SDK's 400

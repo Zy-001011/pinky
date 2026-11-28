@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -201,4 +202,49 @@ func (h hostHeader) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set("X-Test-Host", h.host)
 	return h.next.RoundTrip(r)
+}
+
+func TestHTTPPhones(t *testing.T) {
+	h := newHarness(t)
+	web := h.srv.HTTP("secret-token")
+	ts := httptest.NewServer(web)
+	defer ts.Close()
+
+	for _, auth := range []string{"", "Bearer nope"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+PhonesPath, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("Authorization %q: status %d", auth, resp.StatusCode)
+		}
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+PhonesPath, nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	var doc struct {
+		Phones []struct {
+			ID, Name string
+			Platform string
+		} `json:"phones"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Phones) == 0 || doc.Phones[0].ID == "" || doc.Phones[0].Name == "" {
+		t.Fatalf("phones %+v", doc.Phones)
+	}
 }

@@ -17,3 +17,20 @@ go run ./scripts/release stamp 2026.1128.90
 ```
 
 That writes the version into the checkout's `cmd/pinky/mygo.json` for that build only. It is not committed, and it is not a GitHub Release.
+
+## Older iPhones from Windows
+
+Official already has **Settings › Agents › Remote agents** (off by default, `127.0.0.1:7465`, agent token, optional `tailscale serve --bg 7465`). This branch does not invent a second gateway, and it does not try to install the iPhone helper or attach an iPhone over USB from Windows.
+
+On the Mac that holds the phone (the helper is still installed there, with Xcode or `pinkyctl helper install`):
+
+1. Turn on **Settings › Agents › Remote agents**.
+2. To let another computer on the LAN reach it, also turn on **Allow other computers to connect** (still token-protected; a warning is shown). Prefer **Tailscale** when you can: run the `tailscale serve --bg 7465` command the page shows, and copy the HTTPS tailnet URL. Pinky then stays on this computer only.
+3. Copy the URL and the agent token (`pinky token`, or Show / Copy in that page).
+
+On Windows Pinky (or any other computer):
+
+1. Open **Settings › Agents › Pinky on another computer**, turn on **Use phones on another computer**, paste the URL and token, and click **Connect**. The token is kept in this computer's keychain.
+2. Phones plugged into the Mac appear in the sidebar. Ask Pinky on this computer talks to the Mac over the official MCP Streamable HTTP path. Approvals still appear in Pinky on the Mac (or in the browser, if **Answer approvals in the browser** is on there). The cable stays on the Mac.
+
+Remaining limits: an expired 7-day free-Apple-ID helper signature still needs re-signing on a Mac; a generic app named only “Pinky” is not treated as the helper; exposing the endpoint on the LAN means anyone with the token can ask to use the phones.
