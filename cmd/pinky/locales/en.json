@@ -6818,6 +6818,10 @@
   "@linkPinkyOnOther": {
     "description": "The line under a phone's name, in the sidebar and on the Phone screen, when that phone is held by a Pinky on another computer."
   },
+  "linkPinkyWatchHere": "You can watch this phone's screen here. Approvals stay on the other computer.",
+  "@linkPinkyWatchHere": {
+    "description": "On the Phone screen for a phone held by another Pinky: the live picture is shown here; approvals still appear on the other computer."
+  },
   "linkPinkyPhones": "Phones on that computer",
   "@linkPinkyPhones": {
     "description": "Settings › Agents › Pinky on another computer: the heading of the phones the other Pinky listed."

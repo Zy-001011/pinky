@@ -23,18 +23,19 @@ import (
 type extraDev struct {
 	*demo.Device
 
-	mu       sync.Mutex
-	pin      string
-	entered  []string // PINs entered
-	reached  int      // ReachLock calls
-	runtime  []driver.LogLine
-	screenOn bool
-	wakes    int
-	files    map[string]memFile
-	pushes   int
-	bgs      []*bgDisplay
-	refuse   map[string]bool // apps that will not run on a background display
-	bgErr    error           // OpenBackground fails with it
+	mu             sync.Mutex
+	pin            string
+	entered        []string // PINs entered
+	reached        int      // ReachLock calls
+	runtime        []driver.LogLine
+	runtimeStopped int
+	screenOn       bool
+	wakes          int
+	files          map[string]memFile
+	pushes         int
+	bgs            []*bgDisplay
+	refuse         map[string]bool // apps that will not run on a background display
+	bgErr          error           // OpenBackground fails with it
 	// bgOpening, when set, runs while OpenBackground opens a display, as
 	// the person may touch the phone during the seconds that takes.
 	bgOpening func()
@@ -116,6 +117,13 @@ func (x *extraDev) RuntimeLogs(context.Context, driver.LogQuery) (driver.LogResu
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return driver.LogResult{Lines: append([]driver.LogLine(nil), x.runtime...)}, nil
+}
+
+func (x *extraDev) StopRuntimeLogs() {
+	x.mu.Lock()
+	x.runtimeStopped++
+	x.runtime = nil
+	x.mu.Unlock()
 }
 
 func (x *extraDev) ListFiles(context.Context) ([]driver.FileInfo, error) {

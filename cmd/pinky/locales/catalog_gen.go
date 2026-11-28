@@ -18123,6 +18123,22 @@ func (msgs Messages) LinkPinkyOnOther() string {
 	return Catalog.Format(msgs.locale, "linkPinkyOnOther", nil)
 }
 
+// LinkPinkyWatchHere says "You can watch this phone's screen here. Approvals stay on the other computer."
+// in the language the app shows.
+//
+// On the Phone screen for a phone held by another Pinky: the live picture
+// is shown here; approvals still appear on the other computer.
+func LinkPinkyWatchHere() string { return In(i18n.Locale()).LinkPinkyWatchHere() }
+
+// LinkPinkyWatchHere says "You can watch this phone's screen here. Approvals stay on the other computer."
+// in the language of msgs.
+//
+// On the Phone screen for a phone held by another Pinky: the live picture
+// is shown here; approvals still appear on the other computer.
+func (msgs Messages) LinkPinkyWatchHere() string {
+	return Catalog.Format(msgs.locale, "linkPinkyWatchHere", nil)
+}
+
 // LinkPinkyPhones says "Phones on that computer"
 // in the language the app shows.
 //

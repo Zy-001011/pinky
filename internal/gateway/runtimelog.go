@@ -39,3 +39,20 @@ func (g *Gateway) RuntimeLogs(ctx context.Context, deviceID string, q driver.Log
 	}
 	return res, err
 }
+
+// StopRuntimeLogs ends a phone's runtime log follow when the person
+// closes the window. A driver that only dumps logs on each read is left
+// alone.
+func (g *Gateway) StopRuntimeLogs(deviceID string) {
+	d, err := g.device(deviceID)
+	if err != nil {
+		return
+	}
+	dev := g.driverOf(d)
+	if dev == nil {
+		return
+	}
+	if s, ok := dev.(driver.RuntimeLogStopper); ok {
+		s.StopRuntimeLogs()
+	}
+}

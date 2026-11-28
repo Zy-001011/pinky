@@ -133,7 +133,7 @@ func TestLinkPinkyConnectsAndListsPhones(t *testing.T) {
 	ta.page = pagePhones
 	tt = mg.NewTester(ta.view, 1280, 820)
 	tt.Frame()
-	if !hasText(tt, locales.LinkPinkyOnOther()) || !hasText(tt, locales.LinkPinkyApprovals()) || !hasText(tt, locales.LinkPinkyCableStays()) {
+	if !hasText(tt, locales.LinkPinkyOnOther()) || !hasText(tt, locales.LinkPinkyWatchHere()) || !hasText(tt, locales.PhoneScreenLabel("iPhone 13")) {
 		t.Errorf("the remote phone page: %q", tt.Texts())
 	}
 	if strings.Contains(strings.Join(tt.Texts(), "\n"), locales.LinkPinkyOnOther()) && connectionLine(*ta.device(id)) != "iPhone · "+locales.LinkPinkyOnOther() {

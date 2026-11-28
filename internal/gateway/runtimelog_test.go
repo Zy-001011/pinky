@@ -66,3 +66,19 @@ func TestReachLockDoesNotReadThePIN(t *testing.T) {
 		t.Fatalf("no reach step: %+v", taskSteps(g, s))
 	}
 }
+
+func TestStopRuntimeLogs(t *testing.T) {
+	x := newExtraDev("pixel", "Pixel 9")
+	x.runtime = []driver.LogLine{{Text: "keep me"}}
+	g := newExtraGateway(t, x)
+	if _, err := g.RuntimeLogs(context.Background(), "pixel", driver.LogQuery{Max: 10}); err != nil {
+		t.Fatal(err)
+	}
+	g.StopRuntimeLogs("pixel")
+	x.mu.Lock()
+	n, left := x.runtimeStopped, len(x.runtime)
+	x.mu.Unlock()
+	if n != 1 || left != 0 {
+		t.Fatalf("stopped %d, lines left %d", n, left)
+	}
+}

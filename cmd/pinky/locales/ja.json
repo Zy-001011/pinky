@@ -1023,6 +1023,7 @@
   "linkPinkyPhones": "そのパソコンのスマホ",
   "linkPinkyNoPhones": "その Pinky にはまだスマホが接続されていません。",
   "linkPinkyOnOther": "別のパソコン上",
+  "linkPinkyWatchHere": "このパソコンでスマホの画面を見られます。許可が必要なときは、別のパソコンの Pinky で行います。",
   "linkPinkyApprovals": "許可が必要なときは、もう一方のパソコンの Pinky で許可してください。そちらで「ブラウザで承認に答える」をオンにすれば、Tailscale 経由でこのパソコンからも答えられます。",
   "linkPinkyCableStays": "ケーブルはもう一方のパソコンに残ります。この Pinky は iPhone ヘルパーをインストールせず、USB でスマホを接続しません。",
   "listMany": "{rest} と {last}",

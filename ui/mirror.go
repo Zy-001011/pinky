@@ -18,6 +18,7 @@ import (
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
+	"github.com/DIYgod/pinky/internal/remotepinky"
 	"github.com/DIYgod/pinky/internal/screen"
 	"github.com/DIYgod/pinky/internal/video"
 )
@@ -40,6 +41,7 @@ type mirror struct {
 	state   string       // "connecting", "playing", "failed", "still" (held: no stream, the last picture kept)
 	opening bool         // a try to open the stream is under way
 	err     error
+	remote  remoteInput // input over a stream from another Pinky
 	retry   time.Time
 	used    int
 	closed  bool
@@ -251,6 +253,7 @@ func (m *mirror) open() {
 	m.opening = true
 	m.openedAt, m.firstAt, m.holdDue = time.Now(), time.Time{}, false
 	a, task, software := m.a, m.task, m.stalls > 1
+	remoteURL := strings.TrimSpace(a.settings.RemotePinkyURL)
 	go func() {
 		logf("pinky: mirror %s: opening the stream (gen %d, agent %v)", m.id, gen, m.agent)
 		if m.agent {
@@ -266,10 +269,16 @@ func (m *mirror) open() {
 			} else {
 				err = fmt.Errorf("agent displays: %w", driver.ErrNotFound)
 			}
+		} else if raw, ok := remotepinky.DecodeID(m.id); ok {
+			s, err = a.dialRemoteStream(ctx, remoteURL, raw)
 		} else {
 			s, err = a.api.Stream(ctx, m.id, driver.StreamOptions{})
 		}
 		var p *video.Player
+		var remote remoteInput
+		if ri, ok := s.(remoteInput); ok {
+			remote = ri
+		}
 		if err == nil {
 			p, err = video.NewPlayer(s, video.PlayerOptions{YUV: true, SkipRepeats: true, OnFrame: m.wake,
 				OnWaiting: m.nudge, StallAfter: mirrorStallAfter, Decoder: video.DecoderOptions{Software: software}})
@@ -293,6 +302,7 @@ func (m *mirror) open() {
 				return
 			}
 			m.opening = false
+			m.remote = nil
 			if err != nil {
 				const wait = 3 * time.Second
 				m.state, m.err = "failed", err
@@ -311,7 +321,7 @@ func (m *mirror) open() {
 				m.logFailed(err, wait)
 				return
 			}
-			m.player, m.state = p, "playing"
+			m.player, m.state, m.remote = p, "playing", remote
 			go func() {
 				<-p.Done()
 				a.post(func() {
@@ -997,14 +1007,16 @@ func (a *app) mirrorInput(m *mirror, d gateway.DeviceView, ev mg.InputEvent) boo
 	toDevice := m.toDevice
 	touch := func(act driver.TouchAction, pt screen.Point) {
 		pt = m.toPicture(pt)
-		a.call(id, locales.MirrorCallTouch(), func() error { return a.api.Touch(id, act, pt) })
+		in := a.inputOf(id)
+		a.call(id, locales.MirrorCallTouch(), func() error { return sendRemoteOrAPITouch(a.api, in, id, act, pt) })
 	}
 	key := func(k driver.Key) {
 		name := string(k)
 		if translated() {
 			name = keyName(name)
 		}
-		a.call(id, locales.MirrorCallKey(name), func() error { return a.api.Key(id, k) })
+		in := a.inputOf(id)
+		a.call(id, locales.MirrorCallKey(name), func() error { return sendRemoteOrAPIKey(a.api, in, id, k) })
 	}
 	liftScroll := func() {
 		if m.scrolling {

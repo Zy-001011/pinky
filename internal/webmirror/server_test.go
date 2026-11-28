@@ -337,3 +337,67 @@ func TestProxied(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentTokenPackets(t *testing.T) {
+	st := &fakeStream{ch: make(chan driver.Packet, 8), keys: make(chan struct{}, 8)}
+	src := fakeSource{st: st, in: newInputLog()}
+	s := New(Options{Source: src})
+	s.SetAgentToken("agent-token")
+	hs := httptest.NewServer(http.HandlerFunc(s.ServeWS))
+	t.Cleanup(hs.Close)
+	ws := dialAt(t, hs, WebSocketPath, hs.URL)
+	if err := websocket.JSON.Send(ws, hello{Token: "agent-token", Device: "p1", Format: FormatPackets}); err != nil {
+		t.Fatal(err)
+	}
+	m := receive(t, ws)
+	if m.Type != "devices" || m.Device != "p1" || !m.Control {
+		t.Fatalf("devices %+v, want control of p1", m)
+	}
+	m = receive(t, ws)
+	if m.Type != "config" || m.Width != 640 || m.Height != 360 {
+		t.Fatalf("config %+v", m)
+	}
+	pkt := driver.Packet{Data: annexB([]byte{0x65, 0x01}), KeyFrame: true, PTS: time.Millisecond, Turn: 1}
+	st.ch <- pkt
+	var raw []byte
+	if err := websocket.Message.Receive(ws, &raw); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParsePacket(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.KeyFrame || got.Turn != 1 || string(got.Data) != string(pkt.Data) {
+		t.Fatalf("packet %+v", got)
+	}
+	// Taps are accepted with the agent token even if web-mirror control is off.
+	if err := websocket.JSON.Send(ws, clientMsg{Type: "touch", A: string(driver.TouchDown), X: 0.5, Y: 0.5, Turn: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if calls := src.in.wait(t, 1); len(calls) < 1 {
+		t.Fatalf("no touch passed on: %v", calls)
+	}
+}
+
+func TestAgentTokenRequired(t *testing.T) {
+	s := New(Options{Source: fakeSource{st: &fakeStream{ch: make(chan driver.Packet)}}})
+	s.SetAgentToken("agent-token")
+	hs := httptest.NewServer(http.HandlerFunc(s.ServeWS))
+	t.Cleanup(hs.Close)
+	ws := dialAt(t, hs, WebSocketPath, hs.URL)
+	websocket.JSON.Send(ws, hello{Token: "wrong", Device: "p1", Format: FormatPackets})
+	if m := receive(t, ws); m.Type != "error" || m.Error != "token" {
+		t.Fatalf("got %+v, want the token error", m)
+	}
+}
+
+func dialAt(t *testing.T, hs *httptest.Server, path, origin string) *websocket.Conn {
+	t.Helper()
+	ws, err := websocket.Dial("ws"+strings.TrimPrefix(hs.URL, "http")+path, "", origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ws.Close() })
+	ws.SetDeadline(time.Now().Add(5 * time.Second))
+	return ws
+}

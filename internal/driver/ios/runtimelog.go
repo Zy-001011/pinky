@@ -39,6 +39,9 @@ func (r *runtimeLog) stop() {
 	cancel := r.cancel
 	r.cancel = nil
 	r.listening = false
+	r.lines = nil
+	r.from = time.Time{}
+	r.err = nil
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -126,7 +129,7 @@ func (r *runtimeLog) query(q driver.LogQuery) (driver.LogResult, error) {
 		dropped = len(kept) - most
 		kept = kept[len(kept)-most:]
 	}
-	res := driver.LogResult{Lines: kept, Dropped: dropped, From: r.from, Live: true}
+	res := driver.LogResult{Lines: kept, Dropped: dropped, From: r.from, Live: !r.from.IsZero() || r.listening}
 	if r.err != nil && len(kept) == 0 {
 		return res, r.err
 	}
@@ -205,7 +208,16 @@ func (d *WDADevice) RuntimeLogs(ctx context.Context, q driver.LogQuery) (driver.
 	return res, nil
 }
 
+// StopRuntimeLogs implements driver.RuntimeLogStopper: the syslog follow
+// ends and the kept lines are dropped. The next RuntimeLogs starts again.
+func (d *Device) StopRuntimeLogs() { d.rt.stop() }
+
+// StopRuntimeLogs implements driver.RuntimeLogStopper.
+func (d *WDADevice) StopRuntimeLogs() { d.rt.stop() }
+
 var (
-	_ driver.RuntimeLogger = (*Device)(nil)
-	_ driver.RuntimeLogger = (*WDADevice)(nil)
+	_ driver.RuntimeLogger     = (*Device)(nil)
+	_ driver.RuntimeLogger     = (*WDADevice)(nil)
+	_ driver.RuntimeLogStopper = (*Device)(nil)
+	_ driver.RuntimeLogStopper = (*WDADevice)(nil)
 )

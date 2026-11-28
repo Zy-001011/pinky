@@ -255,6 +255,13 @@ func (a *app) phoneCenter(c *mg.Context, d gateway.DeviceView) {
 		return
 	}
 
+	a.phoneLive(c, d)
+}
+
+// phoneLive is the bezel, the live (or still) picture, and the keys, once
+// the phone is online and not on a setup or paused page.
+func (a *app) phoneLive(c *mg.Context, d gateway.DeviceView) {
+	p := pal(c)
 	t := a.taskOf(d.Info.ID)
 	want, inControl := a.controlFor(d, t)
 
@@ -285,6 +292,8 @@ func (a *app) phoneCenter(c *mg.Context, d gateway.DeviceView) {
 	availW := w - sidebarWidth - rightPanelWidth - 2*stagePad
 	if banner != (controlText{}) {
 		availH -= a.controlBanner(c, d.Info.ID, banner, min(460, availW)) + stageGap
+	} else if remotepinky.IsRemote(d.Info.ID) {
+		availH -= a.remoteBanner(c, d, min(460, availW)) + stageGap
 	} else if rh := a.helperReminder(c, d, min(reminderWidth, availW), availH-phoneFloor-stageGap); rh > 0 {
 		// A reminder that the helper stops working soon takes the
 		// banner's place, and room, of which it leaves the phone its
@@ -405,7 +414,8 @@ func (a *app) phoneKeys(c *mg.Context, d gateway.DeviceView, size float32, off s
 		}
 		if b.Clicked() && off == "" {
 			id := d.Info.ID
-			a.call(id, locales.PhonePressKey(label), func() error { return a.api.Key(id, k) })
+			in := a.inputOf(id)
+			a.call(id, locales.PhonePressKey(label), func() error { return sendRemoteOrAPIKey(a.api, in, id, k) })
 		}
 		b.TextColor(col).Children(func() { mg.Icon(c, ic).FontSize(iconLarge) })
 	}
@@ -509,11 +519,13 @@ func (a *app) moreControls(c *mg.Context, d gateway.DeviceView, m *mirror) {
 			open = false
 			a.openPhoneWindow(id)
 		}
-		if menuItem(c, icCheckup, locales.PhoneCheckup(), mg.Color{}).Clicked() {
-			open = false
-			a.openCheckup(d)
+		if !remotepinky.IsRemote(d.Info.ID) {
+			if menuItem(c, icCheckup, locales.PhoneCheckup(), mg.Color{}).Clicked() {
+				open = false
+				a.openCheckup(d)
+			}
 		}
-		if d.Info.State == driver.StateOnline && d.Status != gateway.DeviceOffline {
+		if !remotepinky.IsRemote(d.Info.ID) && d.Info.State == driver.StateOnline && d.Status != gateway.DeviceOffline {
 			if d.Features.Logs {
 				if menuItem(c, icHistory, locales.PhoneRuntimeLogs(), mg.Color{}).Clicked() {
 					open = false
@@ -523,9 +535,13 @@ func (a *app) moreControls(c *mg.Context, d gateway.DeviceView, m *mirror) {
 				menuItem(c, icHistory, locales.PhoneRuntimeLogs(), p.ink3).Disabled(true).Tooltip(locales.PhoneRuntimeLogsNone())
 			}
 		}
-		a.phoneWiFiMenu(c, d, func() { open = false })
+		if !remotepinky.IsRemote(d.Info.ID) {
+			a.phoneWiFiMenu(c, d, func() { open = false })
+		}
 		menuItem(c, icVideo, locales.PhoneRecordScreen(), p.ink3).Disabled(true).Tooltip(locales.PhoneRecordScreenTooltip())
-		a.rotateMenu(c, d, func() { open = false })
+		if !remotepinky.IsRemote(d.Info.ID) {
+			a.rotateMenu(c, d, func() { open = false })
+		}
 		mg.Box(c).Height(1).Background(p.line).Margin(6, 4)
 		mg.Row(c).Gap(sp3).Padding(sp2, 10).AlignItems(mg.Center).Children(func() {
 			ink := p.ink

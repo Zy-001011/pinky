@@ -237,8 +237,11 @@ func startGateway(c gatewayConfig) (*runningGateway, error) {
 	log.Info("gateway ready", "socket", dirs.Socket(), "data", dataDir, "devices", len(g.Devices()), "fake", c.Fake, "pid", os.Getpid())
 	// Pinky runs again, however it started (quitmark.go).
 	gatewayUp(dirs, c.Fake, log)
-	return &runningGateway{Dirs: dirs, DataDir: dataDir, Policy: pol, G: g, Remote: newRemoteAgents(m, tok, log), MCP: m,
-		Mirror: newWebMirror(g, log), ln: ln, srv: srv, log: log}, nil
+	remote := newRemoteAgents(m, tok, log)
+	mirror := newWebMirror(g, log)
+	remote.AttachMirror(mirror.Server)
+	return &runningGateway{Dirs: dirs, DataDir: dataDir, Policy: pol, G: g, Remote: remote, MCP: m,
+		Mirror: mirror, ln: ln, srv: srv, log: log}, nil
 }
 
 // Serve answers agents and clients on the socket until ctx ends.

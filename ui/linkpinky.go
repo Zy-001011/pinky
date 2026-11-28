@@ -8,6 +8,7 @@ import (
 	mg "github.com/egoist/mygo/ui"
 
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
+	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/remotepinky"
 	"github.com/DIYgod/pinky/internal/secret"
@@ -251,9 +252,14 @@ func (a *app) saveLinkPinky(c *mg.Context) {
 	c.Toast(locales.LinkPinkySaved())
 }
 
-// remotePhoneCenter is the Phone screen for a phone held by another Pinky:
-// no live mirror on this computer, and approvals stay on that computer.
+// remotePhoneCenter is the Phone screen for a phone held by another Pinky.
+// When that phone is online, this window shows its live screen the same
+// way a local phone does; approvals still stay on the other computer.
 func (a *app) remotePhoneCenter(c *mg.Context, d gateway.DeviceView) {
+	if d.Info.State == driver.StateOnline && d.Status != gateway.DeviceOffline && d.Status != gateway.DeviceConnecting {
+		a.phoneLive(c, d)
+		return
+	}
 	p := pal(c)
 	mg.Column(c).AlignItems(mg.Center).Gap(sp3).MaxWidth(420).Children(func() {
 		stateTitle(c, d.Info.Name)
@@ -261,7 +267,24 @@ func (a *app) remotePhoneCenter(c *mg.Context, d gateway.DeviceView) {
 		if d.StatusLine != "" {
 			mg.Text(c, d.StatusLine).FontSize(fsSmall).TextColor(p.ink2).TextAlign(mg.Center)
 		}
+		mg.Text(c, locales.LinkPinkyWatchHere()).FontSize(fsSmall).LineHeight(1.4).TextColor(p.ink2).TextAlign(mg.Center)
 		mg.Text(c, locales.LinkPinkyApprovals()).FontSize(fsSmall).LineHeight(1.4).TextColor(p.ink2).TextAlign(mg.Center)
 		mg.Text(c, locales.LinkPinkyCableStays()).FontSize(fsSmall).LineHeight(1.4).TextColor(p.ink2).TextAlign(mg.Center)
 	})
+}
+
+// remoteBanner is the note above a remote phone's live picture.
+func (a *app) remoteBanner(c *mg.Context, d gateway.DeviceView, width float32) float32 {
+	p := pal(c)
+	line1 := locales.LinkPinkyOnOther()
+	line2 := locales.LinkPinkyWatchHere()
+	_, h1 := c.MeasureText(width, mg.Span{Text: line1, Size: fsBody})
+	_, h2 := c.MeasureText(width, mg.Span{Text: line2, Size: fsSmall})
+	h := h1 + 4 + h2
+	mg.Column(c).Width(width).Height(h).Gap(4).AlignItems(mg.Center).Children(func() {
+		mg.Text(c, line1).FontSize(fsBody).TextColor(p.ink2).TextAlign(mg.Center)
+		mg.Text(c, line2).FontSize(fsSmall).LineHeight(1.4).TextColor(p.ink2).TextAlign(mg.Center)
+	})
+	_ = d
+	return h
 }

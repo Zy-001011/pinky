@@ -1023,6 +1023,7 @@
   "linkPinkyPhones": "那台电脑上的手机",
   "linkPinkyNoPhones": "那台 Pinky 还没有连接手机。",
   "linkPinkyOnOther": "在另一台电脑上",
+  "linkPinkyWatchHere": "你可以在这里查看这台手机的屏幕。需要确认时仍在另一台电脑的 Pinky 上处理。",
   "linkPinkyApprovals": "如果有事项需要你处理，请在另一台电脑的 Pinky 中允许。也可以在那里打开「在浏览器中处理审批」，以便通过 Tailscale 从这台电脑应答。",
   "linkPinkyCableStays": "数据线留在另一台电脑上。这台 Pinky 不会安装 iPhone 辅助应用，也不会通过 USB 连接手机。",
   "listMany": "{rest} 和 {last}",

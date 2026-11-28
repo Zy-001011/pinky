@@ -887,6 +887,13 @@ type RuntimeLogger interface {
 	RuntimeLogs(ctx context.Context, q LogQuery) (LogResult, error)
 }
 
+// RuntimeLogStopper stops a long-lived runtime log follow (an iPhone's
+// syslog_relay) once the person closes the logs window, so the session
+// and its buffer do not stay up for the rest of the run.
+type RuntimeLogStopper interface {
+	StopRuntimeLogs()
+}
+
 // ReachLocker brings a locked phone up to its passcode prompt without
 // typing a passcode, using the same wake and swipe as Unlocker.Unlock.
 // It returns nil when the phone is unlocked without a passcode (it was

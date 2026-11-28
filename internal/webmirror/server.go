@@ -105,6 +105,7 @@ type Server struct {
 	// "" while the person does not allow that. Both in memory only.
 	token        string
 	controlToken string
+	agentToken   string // the Remote agents token, set while that server is on
 	conns        map[*websocket.Conn]*Watcher
 	open         int                 // WebSockets open, said hello or not
 	pressing     map[string]*session // the one session holding a finger down, by phone
@@ -224,6 +225,9 @@ func (s *Server) controlAllowed() bool {
 type Watcher struct {
 	Device  string // the phone it shows
 	Control bool   // it may use the phone
+	// Agent is set when the Remote agents token opened the view, so
+	// control does not need the web-mirror control token.
+	Agent bool
 	// Login is the tailnet login of the person `tailscale serve` named,
 	// "" on this computer or for a tagged device.
 	Login string
@@ -268,6 +272,15 @@ func (s *Server) NewToken() {
 	s.closeConnsLocked(false)
 }
 
+// SetAgentToken lets a hello that carries the Remote agents token watch
+// and use the phone, the same way /mcp already may. The official web
+// mirror on 127.0.0.1:7466 still uses only its own tokens.
+func (s *Server) SetAgentToken(tok string) {
+	s.mu.Lock()
+	s.agentToken = tok
+	s.mu.Unlock()
+}
+
 // newToken returns a random token of 26 base32 letters (130 bits).
 func newToken() string { return rand.Text() }
 
@@ -275,13 +288,16 @@ func newToken() string { return rand.Text() }
 // compared in full, in constant time.
 func (s *Server) roleOf(tok string) (r role, ok bool) {
 	s.mu.Lock()
-	view, ctl := s.token, s.controlToken
+	view, ctl, agent := s.token, s.controlToken, s.agentToken
 	s.mu.Unlock()
 	isView := view != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(view)) == 1
 	isCtl := ctl != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(ctl)) == 1
+	isAgent := agent != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(agent)) == 1
 	switch {
 	case isCtl:
 		return roleControl, true
+	case isAgent:
+		return roleAgent, true
 	case isView:
 		return roleView, true
 	}
@@ -317,6 +333,24 @@ func (s *Server) Handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// ServeWS serves the viewer WebSocket after the caller has authorized the
+// request (the Remote agents bearer token on /mirror/ws). It does not
+// check ownHost, so a LAN address used with Allow other computers works.
+// The official web mirror on Addr still refuses names that are not this
+// computer's.
+func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Tailscale-Funnel-Request") != "" {
+		http.Error(w, "Pinky's web mirror is not for Tailscale Funnel.", http.StatusForbidden)
+		return
+	}
+	if !s.enter() {
+		http.Error(w, "Too many browsers on Pinky's web mirror.", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.leave()
+	websocket.Server{Handshake: s.handshake, Handler: s.serveViewer}.ServeHTTP(w, r)
 }
 
 // ownHost reports whether r names this computer: localhost, a loopback
@@ -441,6 +475,9 @@ func (s *Server) servePage(w http.ResponseWriter, r *http.Request) {
 type hello struct {
 	Token  string `json:"token"`
 	Device string `json:"device"`
+	// Format is FormatPackets when the client wants Annex B packets for
+	// the desktop player; empty is the browser's WebCodecs chunks.
+	Format string `json:"format,omitempty"`
 }
 
 type clientMsg struct {
@@ -533,7 +570,10 @@ func (s *Server) serveViewer(ws *websocket.Conn) {
 			return
 		}
 	}
-	w := &Watcher{Control: rl == roleControl, Login: who}
+	// The agent token already lets /mcp use the phones. A LAN Host looks
+	// proxied, but this is not a tailnet browser page.
+	canControl := rl == roleControl || rl == roleAgent
+	w := &Watcher{Control: canControl, Agent: rl == roleAgent, Login: who}
 	if !s.addConn(ws, w) {
 		return
 	}
@@ -542,7 +582,7 @@ func (s *Server) serveViewer(ws *websocket.Conn) {
 	defer s.log.Info("web mirror: a browser left", "role", rl, "from", r.RemoteAddr, "tailscale_user", who)
 
 	devs, id := s.devices(h.Device)
-	if err := send(ws, serverMsg{Type: "devices", Devices: devs, Device: id, Control: rl == roleControl}); err != nil {
+	if err := send(ws, serverMsg{Type: "devices", Devices: devs, Device: id, Control: canControl}); err != nil {
 		return
 	}
 	if id == "" {
@@ -561,7 +601,7 @@ func (s *Server) serveViewer(ws *websocket.Conn) {
 	}
 	defer st.Close()
 	var ss *session
-	if rl == roleControl {
+	if canControl {
 		ss = newSession(s, id)
 		defer ss.close()
 	}
@@ -581,7 +621,7 @@ func (s *Server) serveViewer(ws *websocket.Conn) {
 				default:
 				}
 			case "touch", "key":
-				if ss == nil || !s.controlAllowed() {
+				if ss == nil || (rl != roleAgent && !s.controlAllowed()) {
 					return // a page that may only watch, or control was turned off
 				}
 				if m.Type == "key" {
@@ -592,7 +632,11 @@ func (s *Server) serveViewer(ws *websocket.Conn) {
 			}
 		}
 	}()
-	err = s.pump(ctx, ws, st, keyFrames, id, ss)
+	if h.Format == FormatPackets {
+		err = s.pumpPackets(ctx, ws, st, keyFrames, id, ss)
+	} else {
+		err = s.pump(ctx, ws, st, keyFrames, id, ss)
+	}
 	if err == nil {
 		send(ws, serverMsg{Type: "ended"})
 	}
@@ -679,6 +723,70 @@ func (s *Server) pump(ctx context.Context, ws *websocket.Conn, st driver.Stream,
 	}
 }
 
+// pumpPackets is pump for a desktop client that asked for FormatPackets:
+// each picture is the phone's Annex B packet, not a WebCodecs chunk.
+func (s *Server) pumpPackets(ctx context.Context, ws *websocket.Conn, st driver.Stream, keyFrames <-chan struct{}, device string, ss *session) error {
+	needKey := true
+	var lag lagMeter
+	var status string
+	var tick <-chan time.Time
+	if ss != nil {
+		t := time.NewTicker(statusEvery)
+		defer t.Stop()
+		tick = t.C
+	}
+	if w, h := st.Size(); w > 0 && h > 0 {
+		if ss != nil {
+			ss.setSize(w, h)
+		}
+		if err := send(ws, serverMsg{Type: "config", Codec: string(st.Codec()), Width: w, Height: h}); err != nil {
+			return err
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick:
+			if now := s.status(device); now != status {
+				status = now
+				if err := send(ws, serverMsg{Type: "state", Status: now}); err != nil {
+					return err
+				}
+			}
+		case <-keyFrames:
+			needKey = true
+			requestKeyFrame(st)
+		case p, ok := <-st.Packets():
+			if !ok {
+				return nil
+			}
+			if p.Config && ss != nil {
+				if w, h := st.Size(); w > 0 && h > 0 {
+					ss.setSize(w, h)
+				}
+			}
+			behind := lag.behind(p.PTS, time.Now()) > maxLag
+			if !p.Config && (needKey || behind) {
+				if !p.KeyFrame || behind {
+					if !needKey {
+						requestKeyFrame(st)
+					}
+					needKey = true
+					if !p.KeyFrame {
+						continue
+					}
+				}
+				needKey = false
+			}
+			ws.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err := websocket.Message.Send(ws, packetMessage(p)); err != nil {
+				return err
+			}
+		}
+	}
+}
+
 // lagMeter tells how far behind the phone the pictures are: by how much a
 // picture's arrival here, less its time on the phone, exceeds the least
 // that difference has been. Pictures queued for a slow browser arrive here
@@ -731,7 +839,7 @@ func (s *Server) devices(want string) ([]deviceInfo, string) {
 func (s *Server) addConn(ws *websocket.Conn, w *Watcher) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped || (w.Control && s.controlToken == "") {
+	if s.stopped || (w.Control && !w.Agent && s.controlToken == "") {
 		return false
 	}
 	s.conns[ws] = w

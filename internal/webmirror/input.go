@@ -34,13 +34,18 @@ type role int
 const (
 	roleView role = iota
 	roleControl
+	roleAgent // the Remote agents token, which already may use the phones
 )
 
 func (r role) String() string {
-	if r == roleControl {
+	switch r {
+	case roleControl:
 		return "control"
+	case roleAgent:
+		return "agent"
+	default:
+		return "view"
 	}
-	return "view"
 }
 
 // Input limits.

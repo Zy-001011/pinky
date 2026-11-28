@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 
+	"time"
+
 	"github.com/Eyevinn/mp4ff/avc"
 	"github.com/Eyevinn/mp4ff/hevc"
 
@@ -172,6 +174,7 @@ func joinNALs(sets ...[][]byte) []byte {
 const (
 	flagKey      = 1
 	turnShift    = 1
+	flagConfig   = 8 // bit 3: a codec configuration packet (packets format)
 	frameHeader  = 9 // flags, then the presentation time in microseconds
 	maxTurnValue = 3
 )
@@ -190,4 +193,44 @@ func frameMessage(p driver.Packet, chunk []byte) []byte {
 	binary.BigEndian.PutUint64(b[1:9], uint64(p.PTS.Microseconds()))
 	copy(b[frameHeader:], chunk)
 	return b
+}
+
+// FormatPackets is a hello.Format value: the desktop player wants the
+// phone's Annex B packets, not WebCodecs chunks.
+const FormatPackets = "packets"
+
+// packetMessage is the binary WebSocket message of one driver.Packet in
+// packets format: the same 9-byte header as frameMessage, then the Annex B
+// payload (p.Data), with flagConfig when p.Config is set.
+func packetMessage(p driver.Packet) []byte {
+	b := make([]byte, frameHeader+len(p.Data))
+	var f byte
+	if p.KeyFrame {
+		f |= flagKey
+	}
+	if p.Config {
+		f |= flagConfig
+	}
+	f |= byte(p.Turn&maxTurnValue) << turnShift
+	b[0] = f
+	binary.BigEndian.PutUint64(b[1:9], uint64(p.PTS.Microseconds()))
+	copy(b[frameHeader:], p.Data)
+	return b
+}
+
+// ParsePacket turns a packets-format binary message back into a Packet.
+func ParsePacket(b []byte) (driver.Packet, error) {
+	if len(b) < frameHeader {
+		return driver.Packet{}, fmt.Errorf("webmirror: short packet")
+	}
+	f := b[0]
+	data := make([]byte, len(b)-frameHeader)
+	copy(data, b[frameHeader:])
+	return driver.Packet{
+		Data:     data,
+		PTS:      time.Duration(binary.BigEndian.Uint64(b[1:9])) * time.Microsecond,
+		Config:   f&flagConfig != 0,
+		KeyFrame: f&flagKey != 0,
+		Turn:     int(f>>turnShift) & maxTurnValue,
+	}, nil
 }

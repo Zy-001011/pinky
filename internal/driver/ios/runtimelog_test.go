@@ -43,3 +43,22 @@ func TestRuntimeLogQuery(t *testing.T) {
 		t.Fatalf("level %+v", res.Lines)
 	}
 }
+
+func TestRuntimeLogStopDropsLines(t *testing.T) {
+	var r runtimeLog
+	r.listening = true
+	r.lines = make([]driver.LogLine, runtimeLogCap)
+	for i := range r.lines {
+		r.lines[i].Text = "line"
+	}
+	stopped := false
+	r.cancel = func() { stopped = true }
+	r.stop()
+	if r.listening || r.lines != nil || r.cancel != nil || !stopped {
+		t.Fatalf("after stop: listening=%v lines=%d cancel=%v stopped=%v", r.listening, len(r.lines), r.cancel != nil, stopped)
+	}
+	res, err := r.query(driver.LogQuery{Max: 10})
+	if err != nil || len(res.Lines) != 0 || res.Live {
+		t.Fatalf("query after stop: %+v %v", res, err)
+	}
+}

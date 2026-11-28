@@ -25,6 +25,10 @@ type runtimeLogger interface {
 	RuntimeLogs(ctx context.Context, deviceID string, q driver.LogQuery) (driver.LogResult, error)
 }
 
+type runtimeLogStopper interface {
+	StopRuntimeLogs(deviceID string)
+}
+
 // logsState is the Runtime logs dialog.
 type logsState struct {
 	open     bool
@@ -113,9 +117,25 @@ func formatLogLine(l driver.LogLine) string {
 
 // logsDialog is Runtime logs for the selected phone: refresh, filter and
 // save. It asks again every few seconds while it is open.
+func (a *app) closeLogs() {
+	st := &a.logs
+	if st.id == "" && !st.open {
+		return
+	}
+	if st.id != "" {
+		if s, ok := a.api.(runtimeLogStopper); ok {
+			s.StopRuntimeLogs(st.id)
+		}
+	}
+	a.logs = logsState{}
+}
+
 func (a *app) logsDialog(c *mg.Context) {
 	st := &a.logs
 	if !st.open {
+		if st.id != "" {
+			a.closeLogs()
+		}
 		return
 	}
 	if !st.loading && !st.fetched.IsZero() && time.Since(st.fetched) >= logsRefresh {

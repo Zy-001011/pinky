@@ -248,3 +248,25 @@ func TestHTTPPhones(t *testing.T) {
 		t.Fatalf("phones %+v", doc.Phones)
 	}
 }
+
+func TestHTTPMirrorNeedsToken(t *testing.T) {
+	h := newHarness(t)
+	web := h.srv.HTTP("secret-token")
+	ts := httptest.NewServer(web)
+	defer ts.Close()
+
+	for _, auth := range []string{"", "Bearer nope"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+MirrorWSPath, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("Authorization %q: status %d", auth, resp.StatusCode)
+		}
+	}
+}
