@@ -27,11 +27,15 @@ import (
 // would cut the person's session and stream for nothing.
 //
 // The move is the same reconnect as a change in Settings › Phones
-// (SetConnection), but nothing is saved: the phone goes back to the
-// person's choice when the task ends (switchBackAfter later, so tasks in a
-// row stay on the helper), when the person changes the setting, or when
-// Pinky restarts. A connection the person chose by hand is kept: tasks ask
-// in vain, and are told so.
+// (SetConnection), but nothing is saved: a later task can still move it,
+// and a connection the person chose by hand is kept (tasks ask in vain,
+// and are told so). After the task ends, a phone that is still open stays
+// on the connection that was working (switchBackAfter later, so tasks in a
+// row stay on the helper). Going back to Automatic by closing the live
+// session (Device.Close) stops the helper runner and can leave the phone
+// offline when CoreDevice does not come back. The person's Settings choice
+// is still applied if they change it, or if the phone is already offline
+// when the grace ends.
 
 // Ways a task may run on, as the provider names them.
 const (
@@ -433,9 +437,13 @@ func (g *Gateway) mayMove(l *lease) string {
 	return ""
 }
 
-// switchBackLater puts a phone a task moved to another connection back on
-// the person's choice, switchBackAfter after its task ended, unless a task
-// uses it by then. The caller holds g.mu.
+// switchBackLater finishes a temporary task connection, switchBackAfter
+// after its task ended, unless a task uses the phone by then. A phone that
+// is still open stays that way: switchTo("") would mark it offline and
+// close the live driver, which stops a helper runner Pinky started
+// (WDADevice.Close). The provider's unsaved task way is cleared so
+// Settings still shows Automatic. If the phone is already offline, it is
+// moved back to the person's choice the usual way. The caller holds g.mu.
 func (g *Gateway) switchBackLater(d *device) {
 	if d.taskWay == "" || d.removed {
 		return
@@ -450,7 +458,20 @@ func (g *Gateway) switchBackLater(d *device) {
 			return
 		}
 		cc, ok := d.provider.(driver.ConnectionChooser)
+		live := d.online && d.dev != nil
+		waiting := !live && (d.opening || waitsForStep(d.info.State) || time.Now().Before(d.moving))
 		d.switchBack = nil
+		if live || waiting {
+			// Leave the provider on the way that is open, or that is still
+			// coming up (the passcode before the helper starts). Clearing
+			// it to Automatic would make the next listing describe the
+			// phone as CoreDevice while the helper session is still live
+			// or starting, and must not close that session either.
+			forgetTaskWay(d)
+			g.mu.Unlock()
+			g.log.Info("task connection: kept the live session after the task", "device", d.id, "waiting", waiting)
+			return
+		}
 		g.mu.Unlock()
 		if !ok {
 			return

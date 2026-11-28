@@ -137,6 +137,30 @@ func backendOf(g *Gateway) string {
 
 func shortSwitchBack(t *testing.T) { setSwitchBack(t, 50*time.Millisecond) }
 
+// phoneOnline reports whether the test iPhone is still open.
+func phoneOnline(g *Gateway) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	d := g.devices["iphone"]
+	return d != nil && d.online && d.dev != nil
+}
+
+// waitKeptHelper waits past switchBackAfter and checks the phone stayed on
+// the helper, still open, instead of being torn down to go back to CoreDevice.
+func waitKeptHelper(t *testing.T, g *Gateway) {
+	t.Helper()
+	deadline := time.Now().Add(switchBackAfter + 250*time.Millisecond)
+	for time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if b := backendOf(g); b != wayHelper {
+		t.Fatalf("backend %q after the task, want the helper still", b)
+	}
+	if !phoneOnline(g) {
+		t.Fatal("the phone went offline after the task ended")
+	}
+}
+
 // setSwitchBack sets switchBackAfter for the test; set it before the
 // gateway starts.
 func setSwitchBack(t *testing.T, d time.Duration) {
@@ -217,9 +241,15 @@ func TestConnectAsksForTheHelper(t *testing.T) {
 		t.Fatal("the task's connection was taken for the person's choice")
 	}
 	mustStatus(t, s.Release(context.Background(), ReleaseRequest{}), StatusSettled)
-	waitUntil(t, "the phone back on CoreDevice", func() bool { return backendOf(g) == wayCoreDevice })
-	if way, _ := p.state(); way != "" {
-		t.Fatalf("provider way %q after the task", way)
+	waitKeptHelper(t, g)
+	if way, _ := p.state(); way != wayHelper {
+		t.Fatalf("provider way %q after the task, want the helper still", way)
+	}
+	g.mu.Lock()
+	_, saved = g.chosen["iphone"]
+	g.mu.Unlock()
+	if saved {
+		t.Fatal("the task's connection was taken for the person's choice")
 	}
 }
 
@@ -239,7 +269,7 @@ func TestLaunchCameraMovesToTheHelper(t *testing.T) {
 		t.Fatalf("backend %q after launching the Camera", b)
 	}
 	mustStatus(t, s.Release(context.Background(), ReleaseRequest{}), StatusSettled)
-	waitUntil(t, "the phone back on CoreDevice", func() bool { return backendOf(g) == wayCoreDevice })
+	waitKeptHelper(t, g)
 }
 
 func TestLaunchMovesToTheHelper(t *testing.T) {
@@ -265,7 +295,7 @@ func TestLaunchMovesToTheHelper(t *testing.T) {
 	// The next task within switchBackAfter keeps it; the phone goes back
 	// once no task holds it.
 	mustStatus(t, s.Release(context.Background(), ReleaseRequest{}), StatusSettled)
-	waitUntil(t, "the phone back on CoreDevice", func() bool { return backendOf(g) == wayCoreDevice })
+	waitKeptHelper(t, g)
 }
 
 func TestAppListMovesNothing(t *testing.T) {
@@ -618,4 +648,37 @@ func TestLaunchWaitsForThePasscode(t *testing.T) {
 		}
 	}
 	mustStatus(t, launchAllowed(g, s, "招商银行"), StatusSettled)
+}
+
+// TestReleaseKeepsTheHelper: ending a task that moved the phone to the
+// helper must not close the live session (which stops the runner) or
+// reopen the phone over CoreDevice.
+func TestReleaseKeepsTheHelper(t *testing.T) {
+	shortSwitchBack(t)
+	p, _ := newTwoWayPhone()
+	g := twoWayGateway(t, p)
+	s, _ := connect(t, g, "Balances")
+	mustStatus(t, s.Connect(context.Background(), ConnectRequest{Task: "Balances", Connection: "helper"}), StatusSettled)
+	if b := backendOf(g); b != wayHelper {
+		t.Fatalf("backend %q during the task", b)
+	}
+	_, opens := p.state()
+	n := len(opens)
+	mustStatus(t, s.Release(context.Background(), ReleaseRequest{}), StatusSettled)
+	s.Close()
+	waitKeptHelper(t, g)
+	if way, opens := p.state(); way != wayHelper {
+		t.Fatalf("provider way %q after the task, want the helper still", way)
+	} else if len(opens) != n {
+		t.Fatalf("the phone was opened again after the task: %v", opens)
+	}
+	var found bool
+	for _, d := range g.Devices() {
+		if d.Info.ID == "iphone" && d.Status != DeviceOffline {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the phone was forgotten or shown offline after the session ended")
+	}
 }

@@ -86,7 +86,7 @@ func TestPutBackOnTheHelper(t *testing.T) {
 	s, _ := connect(t, g, "Test the landscape layout")
 	mustStatus(t, s.Device(ctx, DeviceRequest{Rotation: driver.RotationLandscape}), StatusSettled)
 	mustStatus(t, s.Release(ctx, ReleaseRequest{}), StatusSettled)
-	waitUntil(t, "the phone back on CoreDevice", func() bool { return backendOf(g) == wayCoreDevice })
+	waitKeptHelper(t, g)
 	// Read it through the helper again: portrait, as before the task.
 	s2, _ := connect(t, g, "Look")
 	res := s2.Device(ctx, DeviceRequest{Rotation: driver.RotationPortrait})
@@ -144,9 +144,9 @@ func TestPersonRotatesThroughTheHelper(t *testing.T) {
 	if v, err := g.DeviceSwitch(ctx, "iphone", driver.SwitchRotation); err != nil || v != driver.RotationLandscape {
 		t.Fatalf("read on the helper: %q, %v", v, err)
 	}
-	waitUntil(t, "the phone back on CoreDevice", func() bool { return backendOf(g) == wayCoreDevice })
+	waitKeptHelper(t, g)
 	if !rotateFeature(g) {
-		t.Fatal("Rotate gone after going back")
+		t.Fatal("Rotate gone after staying on the helper")
 	}
 	if err := g.SetConnection("iphone", wayCoreDevice); err != nil {
 		t.Fatal(err)
@@ -209,7 +209,7 @@ func TestPersonPinchesThroughTheHelper(t *testing.T) {
 	if b := backendOf(g); b != wayHelper {
 		t.Fatalf("went back to %q while the person used it", b)
 	}
-	waitUntil(t, "the phone back on CoreDevice", func() bool { return backendOf(g) == wayCoreDevice })
+	waitKeptHelper(t, g)
 }
 
 // Without the helper the person's pinch is refused, as before.
@@ -297,15 +297,16 @@ func TestPersonRotateWaitsForThePasscode(t *testing.T) {
 		strings.Contains(err.Error(), "phone_handoff") {
 		t.Fatalf("turn with the passcode asked: %v", err)
 	}
-	// The person enters it: the phone comes up on the helper, then goes
-	// back, with no task to keep it there.
+	// The person enters it: the phone comes up on the helper and stays
+	// there, with no task to tear the session down.
 	p.mu.Lock()
 	p.passcode = false
 	p.mu.Unlock()
-	waitUntil(t, "the phone back on CoreDevice", func() bool {
+	waitUntil(t, "the phone online on the helper", func() bool {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		d := g.devices["iphone"]
-		return d.online && d.info.Backend == wayCoreDevice && d.taskWay == ""
+		return d.online && d.dev != nil && d.info.Backend == wayHelper
 	})
+	waitKeptHelper(t, g)
 }
