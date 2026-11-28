@@ -67,6 +67,7 @@
   "addPhoneDone": "完成",
   "addPhoneFound": "已找到 {name}",
   "addPhoneFoundIOS": "已找到 {name} · iOS {version}",
+  "addPhoneIPhoneAfterHelper": "Pinky 已装在这台 iPhone 上。请保持连接并信任这台电脑，直到这里识别到它。",
   "addPhoneIPhoneAnother": "要添加另一部 iPhone，把它插上即可。",
   "addPhoneIPhoneDetail": "Pinky 会替你完成 iPhone 的准备工作。每一步都会说明要在 iPhone 上做什么。",
   "addPhoneIPhoneDevModeWiFiNote": "在“隐私与安全性”里没看到“开发者模式”？请把 {name} 插上一次线：Pinky 只能通过线缆让这个开关显示出来。",

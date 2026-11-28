@@ -2109,6 +2109,24 @@ func (msgs Messages) AddPhoneFoundIOS(name string, version string) string {
 	return Catalog.Format(msgs.locale, "addPhoneFoundIOS", map[string]any{"name": name, "version": version})
 }
 
+// AddPhoneIPhoneAfterHelper says "Pinky is on the iPhone. Keep it plugged in and trusted until this computer sees it."
+// in the language the app shows.
+//
+// Add phone › iPhone: under "Looking for your iPhone…" after Install
+// Pinky on the iPhone from the older path finished, while Pinky has not
+// listed the phone yet.
+func AddPhoneIPhoneAfterHelper() string { return In(i18n.Locale()).AddPhoneIPhoneAfterHelper() }
+
+// AddPhoneIPhoneAfterHelper says "Pinky is on the iPhone. Keep it plugged in and trusted until this computer sees it."
+// in the language of msgs.
+//
+// Add phone › iPhone: under "Looking for your iPhone…" after Install
+// Pinky on the iPhone from the older path finished, while Pinky has not
+// listed the phone yet.
+func (msgs Messages) AddPhoneIPhoneAfterHelper() string {
+	return Catalog.Format(msgs.locale, "addPhoneIPhoneAfterHelper", nil)
+}
+
 // AddPhoneIPhoneAnother says "To add another iPhone, plug it in."
 // in the language the app shows.
 //

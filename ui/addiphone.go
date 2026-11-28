@@ -100,6 +100,14 @@ func (s *addState) iphoneFollowed(a *app) (d *gateway.DeviceView, already bool) 
 			return d, true
 		}
 	}
+	// A phone already in the list that does not answer: show it on the
+	// plug-in step instead of keeping "Looking for your iPhone…".
+	for i := range a.devices {
+		d := &a.devices[i]
+		if d.Info.Platform == driver.IOS && d.Info.State == driver.StateOffline && !foundOnWiFi(*d) {
+			return d, false
+		}
+	}
 	return nil, false
 }
 
@@ -199,6 +207,9 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 				return
 			}
 			guideWaiting(c, locales.AddPhoneLookingIPhone())
+			if s.afterHelper {
+				guideNote(c, locales.AddPhoneIPhoneAfterHelper())
+			}
 			// usbmuxd on Linux starts when an iPhone is plugged in; say
 			// how to start it if nothing shows up for a while.
 			if host.Missing == "usbmuxd_stopped" && time.Since(s.since) > 8*time.Second {

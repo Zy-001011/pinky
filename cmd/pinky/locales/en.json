@@ -726,6 +726,10 @@
       }
     }
   },
+  "addPhoneIPhoneAfterHelper": "Pinky is on the iPhone. Keep it plugged in and trusted until this computer sees it.",
+  "@addPhoneIPhoneAfterHelper": {
+    "description": "Add phone › iPhone: under \"Looking for your iPhone…\" after Install Pinky on the iPhone from the older path finished, while Pinky has not listed the phone yet."
+  },
   "addPhoneIPhoneAnother": "To add another iPhone, plug it in.",
   "@addPhoneIPhoneAnother": {
     "description": "Add phone › iPhone: a note under the ready line when the steps show an iPhone that was connected and ready already, before any other was plugged in."

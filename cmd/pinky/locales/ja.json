@@ -67,6 +67,7 @@
   "addPhoneDone": "完了",
   "addPhoneFound": "{name} が見つかりました",
   "addPhoneFoundIOS": "{name} が見つかりました · iOS {version}",
+  "addPhoneIPhoneAfterHelper": "Pinky は iPhone に入っています。このパソコンが見つけるまで、接続したまま信頼した状態を保ってください。",
   "addPhoneIPhoneAnother": "ケーブルで接続することで、別の端末を追加することが可能です。",
   "addPhoneIPhoneDetail": "下の手順の通りに進めてください。途中、iPhone での操作を依頼する場合があります。",
   "addPhoneIPhoneDevModeWiFiNote": "「プライバシーとセキュリティ」に「デベロッパモード」がない場合は、{name} を一度ケーブルで接続してください。Pinky がこのスイッチを表示させられるのは、ケーブル接続時だけです。",

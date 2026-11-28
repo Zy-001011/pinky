@@ -159,3 +159,61 @@ func TestLinkPinkyOffByDefault(t *testing.T) {
 		t.Fatalf("defaults %+v", s)
 	}
 }
+
+// TestLinkPinkySaveWhenSecretsUnset is the running app's case: Options.Secrets
+// is left nil and the token goes to the system keychain, not into Settings.
+func TestLinkPinkySaveWhenSecretsUnset(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	store := &secret.Memory{}
+	systemStore = func() secret.Store { return store }
+	t.Cleanup(func() { systemStore = secret.System })
+	ta.opt.Secrets = nil
+
+	ta.sync()
+	ta.page, ta.set.sec = pageSettings, secAgents
+	tt := mg.NewTester(ta.view, 1280, 1600)
+	tt.Frame()
+	if err := tt.Click(locales.LinkPinkyToggle()); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	ta.link.editingURL, ta.link.url = true, "http://172.16.10.6:7465/mcp"
+	tt.Frame()
+	if err := tt.Click(locales.SettingsSave()); err != nil {
+		t.Fatal(err)
+	}
+	ta.link.token = "tok-from-mac"
+	tt.Frame()
+	if err := tt.Click(locales.LinkPinkyConnect()); err != nil {
+		t.Fatal(err)
+	}
+	if ta.link.err == locales.LinkPinkyNoSecrets() {
+		t.Fatal("treated a nil Options.Secrets as no keychain")
+	}
+	if ta.link.err != "" {
+		t.Fatalf("connect: %s", ta.link.err)
+	}
+	got, err := secret.Get(context.Background(), store, secret.RemotePinkyTokenAccount)
+	if err != nil || got != "tok-from-mac" {
+		t.Fatalf("token in the system store: %q, %v", got, err)
+	}
+}
+
+// TestLinkPinkySaveNeedsAKeychain says so only when the store cannot keep
+// secrets, not when Options.Secrets is merely unset.
+func TestLinkPinkySaveNeedsAKeychain(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.opt.Secrets = unsupportedStore{}
+	ta.settings.RemotePinky = true
+	ta.settings.RemotePinkyURL = "http://172.16.10.6:7465/mcp"
+	ta.link.token = "tok-from-mac"
+	ta.page, ta.set.sec = pageSettings, secAgents
+	tt := mg.NewTester(ta.view, 1280, 1600)
+	tt.Frame()
+	if err := tt.Click(locales.LinkPinkyConnect()); err != nil {
+		t.Fatal(err)
+	}
+	if ta.link.err != locales.LinkPinkyNoSecrets() {
+		t.Fatalf("err %q, want %q", ta.link.err, locales.LinkPinkyNoSecrets())
+	}
+}

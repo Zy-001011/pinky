@@ -33,4 +33,8 @@ On Windows Pinky (or any other computer):
 1. Open **Settings › Agents › Pinky on another computer**, turn on **Use phones on another computer**, paste the URL and token, and click **Connect**. The token is kept in this computer's keychain.
 2. Phones plugged into the Mac appear in the sidebar. Ask Pinky on this computer talks to the Mac over the official MCP Streamable HTTP path. Approvals still appear in Pinky on the Mac (or in the browser, if **Answer approvals in the browser** is on there). The cable stays on the Mac.
 
+The running app leaves Options.Secrets unset, which means the system keychain (Windows Credential Manager on Windows). Connect now saves the token there, as Unlock and Ask Pinky's API keys already do, and only shows the keychain error when that store cannot keep secrets.
+
+The older-iPhone path follows an iPhone already in the list (not only one that appeared after Add phone opened), so a helper already on that phone is the install target. After install, the regular steps focus that phone. A listed iPhone that does not answer is shown on the plug-in step instead of leaving “Looking for your iPhone…”. If the computer still does not list the phone at all (no USB trust, cable, or Apple Mobile Device Service), that is the same official limit as before.
+
 Remaining limits: an expired 7-day free-Apple-ID helper signature still needs re-signing on a Mac; a generic app named only “Pinky” is not treated as the helper; exposing the endpoint on the LAN means anyone with the token can ask to use the phones.

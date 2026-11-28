@@ -58,8 +58,8 @@ func (a *app) pollRemotePinky(c *mg.Context) {
 	if url == "" || remotepinky.CheckURL(url) != "" {
 		return
 	}
-	store := a.opt.Secrets
-	if store == nil {
+	store := a.secrets()
+	if !secret.Supported(store) {
 		return
 	}
 	l.busy = true
@@ -237,8 +237,8 @@ func (a *app) saveLinkPinky(c *mg.Context) {
 		l.err = locales.LinkPinkyURLInvalid()
 		return
 	}
-	store := a.opt.Secrets
-	if store == nil {
+	store := a.secrets()
+	if !secret.Supported(store) {
 		l.err = locales.LinkPinkyNoSecrets()
 		return
 	}

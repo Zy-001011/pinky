@@ -24,12 +24,13 @@ type addState struct {
 
 	// The iPhone steps (addiphone.go): when they began, and what the
 	// computer lacks for iPhones, asked every 2 s.
-	since    time.Time
-	focus    string // the iPhone the Phone screen sent the person here for
-	host     driver.HostCheck
-	hostAt   time.Time
-	hostBusy bool
-	dl       diskDownload // the developer disk image from the mirror
+	since       time.Time
+	focus       string // the iPhone the Phone screen sent the person here for
+	afterHelper bool   // the older path just installed Pinky on the iPhone
+	host        driver.HostCheck
+	hostAt      time.Time
+	hostBusy    bool
+	dl          diskDownload // the developer disk image from the mirror
 }
 
 func (s *addState) reset(a *app) {
@@ -369,7 +370,11 @@ func (a *app) pairConnectForm(c *mg.Context) {
 func (a *app) addIPhone(c *mg.Context) {
 	p := pal(c)
 	s := &a.add
-	d := s.fresh(a, driver.IOS)
+	// The regular steps already follow an iPhone that was listed
+	// before Add phone opened (iphoneFollowed). The older path used
+	// only fresh phones, so a helper already on a listed iPhone was
+	// missed and install went to "the iPhone Xcode finds".
+	d := s.iphone(a)
 	if !s.old {
 		a.addIPhoneSteps(c)
 		return
@@ -415,7 +420,13 @@ func (a *app) addIPhone(c *mg.Context) {
 		if d != nil && a.helper.runs[""] == nil {
 			id, name = d.Info.ID, d.Info.Name
 		}
-		done := func() { s.old, s.oldPick = false, "" }
+		done := func() {
+			if id != "" {
+				s.focus = id
+			}
+			s.afterHelper = true
+			s.old, s.oldPick = false, ""
+		}
 		if !a.helperInstall(c, id, name, helperOpt{note: true, done: done}) {
 			mg.Text(c, locales.AddPhoneOlderHelperHow()).FontSize(fsSmall).LineHeight(1.4).TextColor(p.ink2)
 			mg.Row(c).Children(func() {

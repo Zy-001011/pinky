@@ -52,11 +52,16 @@ type pinState struct {
 // the app's language.
 const notAvailableHere = "Unlocking from this computer is not available on this system."
 
+// systemStore is the keychain when Options.Secrets is unset, as the
+// running app leaves it. Tests point it at a Memory store so they do
+// not write to this computer's keychain.
+var systemStore = secret.System
+
 func (a *app) secrets() secret.Store {
 	if a.opt.Secrets != nil {
 		return a.opt.Secrets
 	}
-	return secret.System()
+	return systemStore()
 }
 
 // keychainSupported reports whether a store can keep PINs, without asking
