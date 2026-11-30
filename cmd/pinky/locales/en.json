@@ -9602,7 +9602,7 @@
   "@settingsAutoEnter": {
     "description": "Settings › Safety, under Unlock from this computer, and again on each phone in Settings › Phones: the switch, off by default, that lets Pinky type the phone's saved passcode when it unlocks the phone by itself. The passcode stays in the system keychain. Clicking Unlock still types it."
   },
-  "settingsAutoEnterDesc": "When Pinky unlocks a phone by itself, it types that phone's saved passcode into the lock screen. The passcode stays in the system keychain and is never shown to an agent. Off unless you turn it on. Clicking the unlock button still types it.",
+  "settingsAutoEnterDesc": "When you click the Unlock button, Pinky types this phone's saved passcode after the keychain asks you to confirm. The passcode stays in the system keychain and is never shown to an agent. Pinky does not type it just because the screen turned off or the phone locked. Off unless you turn it on.",
   "@settingsAutoEnterDesc": {
     "description": "Settings › Safety: the line under Enter the saved passcode automatically. The unlock button is platformUnlockMac, platformUnlockWindows or platformUnlockOther."
   },
@@ -9618,7 +9618,7 @@
   "@settingsAutoUnlock": {
     "description": "Settings › Safety, under Unlock from this computer, and again on each phone in Settings › Phones: the switch, off by default, that unlocks a locked phone Pinky already knows how to unlock, without waiting for a click or a handoff that only asks for the lock. It still asks before it uses a saved passcode. This is separate from Unlock without asking, which lasts a set time for an agent's work."
   },
-  "settingsAutoUnlockDesc": "When a phone locks, Pinky unlocks it without waiting for you to click the unlock button or to answer a handoff that only asks for the lock. That is separate from Unlock without asking, which lasts a few hours for an agent's work after you confirm once. Pinky still asks you to confirm before it uses a saved passcode. Off unless you turn it on. It does nothing while Unlock from this computer is off.",
+  "settingsAutoUnlockDesc": "Pinky does not unlock the phone or ask for a password when the screen turns off or the phone locks, even if a passcode is saved and this switch is on. Leave the screen off. Unlock it yourself when you need the phone, with the Unlock button, or use Unlock without asking for an agent's work. Off unless you turn it on.",
   "@settingsAutoUnlockDesc": {
     "description": "Settings › Safety: the line under Unlock automatically. Unlock from this computer is the switch above it. Unlock without asking is unlockWindowTitle. The unlock button is platformUnlockMac, platformUnlockWindows or platformUnlockOther."
   },

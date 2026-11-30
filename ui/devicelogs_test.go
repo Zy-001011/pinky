@@ -204,7 +204,66 @@ func TestAutoUnlockStaysOffUntilAsked(t *testing.T) {
 	}
 }
 
+func TestLockDoesNotUnlockOrPrompt(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	store := ta.opt.Secrets.(*secret.Memory)
+	var confirms int
+	store.Confirm = func(string) error { confirms++; return nil }
+	if err := store.Save(secret.PINAccount("pixel-9"), "2468"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "the keychain", func() bool { return ta.pin.ready && ta.pin.saved["pixel-9"] })
+	ta.settings.UnlockFromComputer = true
+	ta.settings.AutoUnlock = true
+	ta.settings.AutoEnterPassword = true
+	if err := ta.api.SetLocked("pixel-9", true); err != nil {
+		t.Fatal(err)
+	}
+	ta.sync()
+	ta.considerAutoUnlock()
+	ta.waitFor(t, "the lock", func() bool {
+		d := ta.device("pixel-9")
+		return d != nil && d.Status == gateway.DeviceLocked
+	})
+	if ta.api.UnlockCount("pixel-9") != 0 || ta.api.ReachCount("pixel-9") != 0 || confirms != 0 {
+		t.Fatalf("lock triggered Unlock %d ReachLock %d confirm %d", ta.api.UnlockCount("pixel-9"), ta.api.ReachCount("pixel-9"), confirms)
+	}
+	if pin, err := store.Reveal(t.Context(), secret.PINAccount("pixel-9"), "test"); err != nil || pin != "2468" {
+		t.Fatalf("keychain %q %v", pin, err)
+	}
+}
 
+func TestScreenOffDoesNotUnlockOrPrompt(t *testing.T) {
+	ta := newTestApp(t, fakeapi.Companion)
+	store := ta.opt.Secrets.(*secret.Memory)
+	var confirms int
+	store.Confirm = func(string) error { confirms++; return nil }
+	ta.waitFor(t, "the phone", func() bool { return len(ta.devices) > 0 && ta.devices[0].Status == gateway.DeviceIdle })
+	id := ta.devices[0].Info.ID
+	if err := store.Save(secret.PINAccount(id), "2468"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "the keychain", func() bool { return ta.pin.ready && ta.pin.saved[id] })
+	ta.settings.UnlockFromComputer = true
+	ta.settings.AutoUnlock = true
+	ta.settings.AutoEnterPassword = true
+	if err := ta.api.SetScreenOff(id, true); err != nil {
+		t.Fatal(err)
+	}
+	ta.sync()
+	ta.considerAutoUnlock()
+	ta.waitFor(t, "the screen to be off", func() bool {
+		d := ta.device(id)
+		return d != nil && d.ScreenOff
+	})
+	if ta.api.UnlockCount(id) != 0 || ta.api.ReachCount(id) != 0 || confirms != 0 {
+		t.Fatalf("screen-off triggered Unlock %d ReachLock %d confirm %d", ta.api.UnlockCount(id), ta.api.ReachCount(id), confirms)
+	}
+	d := ta.device(id)
+	if d == nil || !d.ScreenOff {
+		t.Fatal("the screen was turned back on")
+	}
+}
 
 func TestPhoneAutoUnlockOverridesSafety(t *testing.T) {
 	s := DefaultSettings()

@@ -48,9 +48,9 @@ Remaining limits: an expired 7-day free-Apple-ID helper signature still needs re
 
 - **T-5 keep the phone after a task.** Official `switchBackLater` moved a phone back to Automatic/CoreDevice `switchBackAfter` (30 s) after a task that had used the helper, by `switchTo("")` → `setOffline` → `Device.Close`. `WDADevice.Close` stops the helper runner Pinky started. That looks like an intermittent disconnect after Ask Pinky / MCP ends, especially when CoreDevice does not come back (older iPhones, a slow reopen). A phone that is still open, or still coming up (passcode before the helper starts), now stays on the working connection. The person's Settings choice still wins if they change it. Expected remaining disconnects: unplugging the cable, a lost trust prompt, helper signature expiry (7-day free Apple ID), Pause/Remove in the UI, a failed USB/usbmux listing, or the phone itself going away on Wi-Fi.
 
-## 2026-11-30 (T-6, T-7)
+## 2026-11-30 (T-6, T-7, T-8)
 
 - **T-6 official updates.** Official `DIYgod/pinky` moved from `v2026.1128.2` (`8f524065`) to `v2026.1130.1` (`d1a8ddbe`, also `upstream/main`) with Unlock without asking 12/24 hour lengths, holding automatic updates while that window is on, Windows Claude Desktop `.mcpb` open, traffic body decode, and app notes on first screen. A dry-run merge conflicts only in `docs/notes/client.md`. Official was not merged into this branch; see the session report.
 
 - **T-7 log pane and remote logs.** The Tasks pane has a Logs tab. Hiding the view (switching back to Tasks) does not stop the follow or drop the buffer (the 2000-line cap still applies). The follow stops when logs are turned off or the phone goes away. **Copy** copies the full filtered buffer. Windows reads Android logcat locally; a Mac reads an iPhone's syslog; Windows can read that iPhone log through the Mac's Remote agents endpoint at `GET /logs?device=`, with the same agent token as `/mcp`, `/phones` and `/mirror/ws`. `GET /phones` now reports whether a phone has logs.
-
+- **T-8 no unlock on screen-off.** Pinky no longer calls Unlock or ReachLock, and no longer opens the system's credential prompt, just because the phone locked or its screen went off, even if a PIN is saved and the automatic switches are on. Official Unlock without asking for agent steps is unchanged.

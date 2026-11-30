@@ -176,14 +176,12 @@ type Settings struct {
 	BlockedApps        []BlockedApp
 	ReadOnly           bool
 	UnlockFromComputer bool
-	// AutoUnlock, when UnlockFromComputer is also on, unlocks a locked
-	// phone Pinky already knows how to unlock, without waiting for the
-	// person to click Unlock or to answer a handoff that only asks for
-	// the lock. Off by default. A saved passcode is used only when
-	// AutoEnterPassword is on for that phone, and only after the keychain
-	// asks the person to confirm. PhoneUnlock overrides either switch for
-	// one phone; a nil pointer follows the switch here. This is separate
-	// from Unlock without asking, which lasts a set time for an agent's work.
+	// AutoUnlock and AutoEnterPassword stay off unless the person turns
+	// them on. They no longer unlock or prompt just because the phone
+	// locked or its screen went off, even if a PIN is saved.
+	// PhoneUnlock overrides either switch for one phone; a nil pointer
+	// follows the switch here. Official Unlock without asking, which
+	// lasts a set time for an agent's work, is separate.
 	AutoUnlock        bool
 	AutoEnterPassword bool
 	PhoneUnlock       map[string]PhoneUnlockPref `json:",omitempty"`

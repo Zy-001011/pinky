@@ -441,41 +441,25 @@ type reachLocker interface {
 	ReachLock(deviceID string) error
 }
 
-// considerAutoUnlock unlocks a locked phone by itself when the person
-// turned that on. It tries once per lock. Typing the saved passcode
-// needs the separate switch, and still goes through Unlock, which asks
-// the keychain before it reads the passcode. Agents never see it. An
-// official Unlock without asking window already covers agent steps, so
-// a phone with one open is left to that path.
+// considerAutoUnlock used to unlock a locked phone by itself when the
+// person turned that on. A phone whose screen turns off is often locked,
+// and that path opened the system's credential dialog (Windows
+// Credential Manager / Windows Hello) and unlocked the phone again.
+// Pinky no longer unlocks or prompts just because the screen went off
+// or the phone locked, even if a PIN is saved and the automatic
+// switches are on. The person unlocks it when they need it, with the
+// Unlock button, or with official Unlock without asking for an agent's
+// work. The switches stay off unless the person turns them on; they no
+// longer start that automatic path.
 func (a *app) considerAutoUnlock() {
-	if !a.settings.UnlockFromComputer || !a.pin.ready || !a.pin.supported {
-		return
-	}
 	if a.pin.autoTried == nil {
-		a.pin.autoTried = map[string]bool{}
+		return
 	}
 	for _, d := range a.devices {
 		id := d.Info.ID
-		if windowOn(d) {
-			continue
-		}
-		locked := d.Status == gateway.DeviceLocked || a.unlocks[id]
-		if !locked {
+		if d.Status != gateway.DeviceLocked && !a.unlocks[id] && !d.ScreenOff {
 			delete(a.pin.autoTried, id)
-			continue
 		}
-		if !d.Features.Unlock || !a.settings.autoUnlockOn(id) {
-			continue
-		}
-		if a.pin.unlocking[id] || a.pin.wrong[id] || a.pin.autoTried[id] {
-			continue
-		}
-		a.pin.autoTried[id] = true
-		if a.settings.phoneAutoEnter(id) && a.pin.saved[id] {
-			a.unlock(id)
-			continue
-		}
-		a.reachLock(id)
 	}
 }
 
