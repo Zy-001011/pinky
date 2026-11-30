@@ -82,3 +82,56 @@ func TestStopRuntimeLogs(t *testing.T) {
 		t.Fatalf("stopped %d, lines left %d", n, left)
 	}
 }
+
+func TestAppRuntimeLogsOnlyTheSelectedApp(t *testing.T) {
+	x := newExtraDev("pixel", "Pixel 9")
+	x.appLogs = map[string][]driver.LogLine{
+		"com.dinely.app": {
+			{Time: time.Unix(1_700_000_000, 0), PID: 10, Level: driver.LevelInfo, Tag: "Dinely", Text: "opened the menu"},
+			{Time: time.Unix(1_700_000_001, 0), PID: 10, Level: driver.LevelInfo, Tag: "chromium", Text: `[INFO:CONSOLE(1)] "cart ready"`},
+		},
+		"com.chatter.app": {
+			{Time: time.Unix(1_700_000_002, 0), PID: 20, Level: driver.LevelInfo, Tag: "Chatter", Text: "other app must not appear"},
+		},
+	}
+	g := newExtraGateway(t, x)
+	res, err := g.AppRuntimeLogs(context.Background(), "pixel", driver.LogQuery{App: driver.App{ID: "com.dinely.app"}, Max: 2000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Lines) != 1 || res.Lines[0].Text != "opened the menu" {
+		t.Fatalf("native lines %+v", res.Lines)
+	}
+	for _, l := range res.Lines {
+		if l.Text == "other app must not appear" {
+			t.Fatal("the other app's line was included")
+		}
+	}
+	front, err := g.AppRuntimeLogs(context.Background(), "pixel", driver.LogQuery{
+		App: driver.App{ID: "com.dinely.app"}, Source: driver.LogSourceFrontend, Max: 2000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(front.Lines) != 1 || !strings.Contains(front.Lines[0].Text, "cart ready") {
+		t.Fatalf("frontend %+v", front.Lines)
+	}
+}
+
+func TestAppRuntimeLogsRedacts(t *testing.T) {
+	x := newExtraDev("pixel", "Pixel 9")
+	x.appLogs = map[string][]driver.LogLine{
+		"com.dinely.app": {{
+			Time: time.Unix(1_700_000_000, 0), PID: 12, Level: driver.LevelInfo,
+			Tag: "App", Text: "sign-in password=s3cret-value",
+		}},
+	}
+	g := newExtraGateway(t, x)
+	res, err := g.AppRuntimeLogs(context.Background(), "pixel", driver.LogQuery{App: driver.App{ID: "com.dinely.app"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Lines) != 1 || strings.Contains(res.Lines[0].Text, "s3cret") || !strings.Contains(res.Lines[0].Text, "[redacted]") {
+		t.Fatalf("line %+v", res.Lines)
+	}
+}

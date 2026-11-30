@@ -787,3 +787,6 @@ var (
 	_ driver.AppLogger   = (*WDADevice)(nil)
 	_ driver.LogListener = (*WDADevice)(nil)
 )
+
+// ForegroundApper is in foreground_app.go.
+var _ driver.ForegroundApper = (*Device)(nil)

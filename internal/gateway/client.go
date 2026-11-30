@@ -88,7 +88,9 @@ func backgroundWorks(dev driver.Device) bool {
 func featuresOf(dev driver.Device) Features {
 	var f Features
 	_, f.Unlock = dev.(driver.Unlocker)
-	_, f.Logs = dev.(driver.RuntimeLogger)
+	_, hasAppLogs := dev.(driver.AppLogger)
+	_, hasRuntimeLogs := dev.(driver.RuntimeLogger)
+	f.Logs = hasAppLogs || hasRuntimeLogs
 	f.Background = backgroundWorks(dev)
 	_, f.Files = dev.(driver.Files)
 	_, f.Companion = dev.(driver.CompanionInstaller)

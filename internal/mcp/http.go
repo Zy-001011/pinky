@@ -99,6 +99,10 @@ func (h *HTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveLogs(w, r)
 		return
 	}
+	if p := path.Clean(r.URL.Path); p == AppsPath || p == AppsPath+"/" {
+		h.serveApps(w, r)
+		return
+	}
 	if p := path.Clean(r.URL.Path); h.mirror != nil && (p == MirrorWSPath || p == MirrorWSPath+"/") {
 		h.mirror.ServeWS(w, r)
 		return

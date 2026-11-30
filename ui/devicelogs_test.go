@@ -15,15 +15,23 @@ import (
 	"github.com/DIYgod/pinky/ui/fakeapi"
 )
 
-func TestAndroidLogsShowInTheTasksPane(t *testing.T) {
-	ta := newTestApp(t, fakeapi.OnePhone)
-	ta.sync()
+func openPixelLogs(t *testing.T, ta *testApp) *mg.Tester {
+	t.Helper()
 	ta.sel = "pixel-9"
-	tt := mg.NewTester(ta.view, 1280, 820)
+	tt := mg.NewTester(ta.view, 1280, 1020)
 	if err := tt.Click("Logs"); err != nil {
 		t.Fatalf("no Logs tab: %v: %q", err, tt.Texts())
 	}
-	ta.waitFor(t, "the log lines", func() bool { return len(ta.logs.lines) == 2 && !ta.logs.loading })
+	ta.waitFor(t, "the default app log", func() bool {
+		return ta.logs.appID == "com.dinely.app" && !ta.logs.loading && len(ta.logs.lines) >= 3
+	})
+	return tt
+}
+
+func TestAndroidLogsShowInTheTasksPane(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	if hasText(tt, "s3cret-value") {
 		t.Fatalf("the password is on screen: %q", tt.Texts())
@@ -42,7 +50,7 @@ func TestLogViewHideThenShowKeepsLines(t *testing.T) {
 	if err := tt.Click("Logs"); err != nil {
 		t.Fatal(err)
 	}
-	ta.waitFor(t, "the first lines", func() bool { return len(ta.logs.lines) == 2 && !ta.logs.loading })
+	ta.waitFor(t, "the first lines", func() bool { return ta.logs.appID == "com.dinely.app" && !ta.logs.loading && len(ta.logs.lines) >= 3 })
 	if ta.api.LogStopCount("pixel-9") != 0 {
 		t.Fatal("opening logs stopped the follow")
 	}
@@ -62,7 +70,7 @@ func TestLogViewHideThenShowKeepsLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	ta.fetchLogs()
-	ta.waitFor(t, "the hidden line", func() bool { return !ta.logs.loading && len(ta.logs.lines) == 3 })
+	ta.waitFor(t, "the hidden line", func() bool { return !ta.logs.loading && hasLogText(ta.logs.lines, "arrived while hidden") })
 	if ta.api.LogStopCount("pixel-9") != 0 {
 		t.Fatalf("switching to Tasks stopped the follow: %d", ta.api.LogStopCount("pixel-9"))
 	}
@@ -138,10 +146,10 @@ func TestRuntimeLogsFilterAndSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if err := tt.Click("Runtime logs"); err != nil {
-		t.Fatalf("no runtime logs: %v: %q", err, tt.Texts())
+	if err := tt.Click("App logs"); err != nil {
+		t.Fatalf("no app logs: %v: %q", err, tt.Texts())
 	}
-	ta.waitFor(t, "the log lines", func() bool { return len(ta.logs.lines) == 2 && !ta.logs.loading && ta.logs.show })
+	ta.waitFor(t, "the log lines", func() bool { return ta.logs.appID == "com.dinely.app" && !ta.logs.loading && ta.logs.show && len(ta.logs.lines) >= 3 })
 	tt.Frame()
 	if hasText(tt, "s3cret-value") {
 		t.Fatalf("the password is on screen: %q", tt.Texts())
@@ -288,5 +296,91 @@ func TestPhoneAutoUnlockOverridesSafety(t *testing.T) {
 	s.clearPhoneAutoUnlock("pixel")
 	if !s.autoUnlockOn("pixel") {
 		t.Fatal("clearing the phone's choice did not follow Safety")
+	}
+}
+
+func hasLogText(lines []driver.LogLine, text string) bool {
+	for _, l := range lines {
+		if strings.Contains(l.Text, text) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestLogsShowOnlyTheSelectedApp(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	tt := openPixelLogs(t, ta)
+	tt.Frame()
+	if hasText(tt, "message from the other app") {
+		t.Fatalf("the other app's line is on screen: %q", tt.Texts())
+	}
+	mustHave(t, tt, "phone is ready")
+	ta.selectLogApp("com.chatter.app", "Chatter", 0, false)
+	ta.fetchLogs()
+	ta.waitFor(t, "Chatter's log", func() bool {
+		return ta.logs.appID == "com.chatter.app" && !ta.logs.loading && hasLogText(ta.logs.lines, "message from the other app")
+	})
+	tt.Frame()
+	mustHave(t, tt, "message from the other app")
+	if hasText(tt, "phone is ready") || hasText(tt, "cart ready") {
+		t.Fatalf("Dinely's lines stayed after switching app: %q", tt.Texts())
+	}
+}
+
+func TestLogsDefaultToNative(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	tt := openPixelLogs(t, ta)
+	tt.Frame()
+	if ta.logs.source.Normalize() != driver.LogSourceNative {
+		t.Fatalf("source %q, want native", ta.logs.source)
+	}
+	mustHave(t, tt, "Native", "phone is ready", "[redacted]")
+	if hasText(tt, "cart ready") {
+		t.Fatalf("a frontend line is on screen while native is selected: %q", tt.Texts())
+	}
+	shown := ta.logs.shown()
+	for _, l := range shown {
+		if strings.Contains(l.Text, "cart ready") {
+			t.Fatalf("shown includes frontend: %+v", shown)
+		}
+	}
+}
+
+func TestLogsSwitchFrontendAndNative(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	tt := openPixelLogs(t, ta)
+	tt.Frame()
+	before := append([]driver.LogLine(nil), ta.logs.lines...)
+	if err := tt.Click("Frontend"); err != nil {
+		t.Fatalf("no Frontend button: %v: %q", err, tt.Texts())
+	}
+	tt.Frame()
+	if ta.logs.source.Normalize() != driver.LogSourceFrontend {
+		t.Fatalf("source %q after Frontend", ta.logs.source)
+	}
+	mustHave(t, tt, "cart ready")
+	if hasText(tt, "phone is ready") {
+		t.Fatalf("native lines stayed on Frontend: %q", tt.Texts())
+	}
+	if len(ta.logs.lines) != len(before) {
+		t.Fatalf("switching source reloaded the buffer: %d then %d", len(before), len(ta.logs.lines))
+	}
+	if err := tt.Click("Native"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if ta.logs.source.Normalize() != driver.LogSourceNative {
+		t.Fatalf("source %q after Native", ta.logs.source)
+	}
+	mustHave(t, tt, "phone is ready", "[redacted]")
+	if hasText(tt, "cart ready") {
+		t.Fatalf("frontend line stayed on Native: %q", tt.Texts())
+	}
+	if len(ta.logs.lines) != len(before) {
+		t.Fatalf("switching back reloaded the buffer: %d then %d", len(before), len(ta.logs.lines))
 	}
 }

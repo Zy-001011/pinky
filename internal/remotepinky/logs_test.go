@@ -11,10 +11,11 @@ import (
 )
 
 func TestLogsRequiresTheAgentToken(t *testing.T) {
-	var gotAuth, gotDevice, gotMethod string
+	var gotAuth, gotDevice, gotMethod, gotApp string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotDevice = r.URL.Query().Get("device")
+		gotApp = r.URL.Query().Get("app")
 		gotMethod = r.Method
 		if r.Header.Get("Authorization") != "Bearer secret-token" {
 			http.Error(w, "no", http.StatusUnauthorized)
@@ -31,18 +32,18 @@ func TestLogsRequiresTheAgentToken(t *testing.T) {
 	}))
 	t.Cleanup(ts.Close)
 	ctx := context.Background()
-	if _, err := Logs(ctx, ts.URL, "", "iphone", nil); err == nil {
+	if _, err := Logs(ctx, ts.URL, "", "iphone", LogQuery{}, nil); err == nil {
 		t.Fatal("logs without a token succeeded")
 	}
-	if _, err := Logs(ctx, ts.URL, "nope", "iphone", nil); err == nil {
+	if _, err := Logs(ctx, ts.URL, "nope", "iphone", LogQuery{}, nil); err == nil {
 		t.Fatal("logs with the wrong token succeeded")
 	}
-	res, err := Logs(ctx, ts.URL, "secret-token", "iphone", nil)
+	res, err := Logs(ctx, ts.URL, "secret-token", "iphone", LogQuery{App: "com.dinely.app"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotAuth != "Bearer secret-token" || gotDevice != "iphone" || gotMethod != http.MethodGet {
-		t.Fatalf("request auth=%q device=%q method=%q", gotAuth, gotDevice, gotMethod)
+	if gotAuth != "Bearer secret-token" || gotDevice != "iphone" || gotApp != "com.dinely.app" || gotMethod != http.MethodGet {
+		t.Fatalf("request auth=%q device=%q app=%q method=%q", gotAuth, gotDevice, gotApp, gotMethod)
 	}
 	if !res.Live || len(res.Lines) != 1 || res.Lines[0].Text != "syslog line from the iPhone" {
 		t.Fatalf("log %+v", res)
@@ -52,5 +53,25 @@ func TestLogsRequiresTheAgentToken(t *testing.T) {
 	}
 	if gotMethod != http.MethodDelete || gotDevice != "iphone" {
 		t.Fatalf("stop method=%q device=%q", gotMethod, gotDevice)
+	}
+}
+
+func TestLogsPassesFrontendSource(t *testing.T) {
+	var gotSource, gotApp string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSource = r.URL.Query().Get("source")
+		gotApp = r.URL.Query().Get("app")
+		json.NewEncoder(w).Encode(driver.LogResult{Lines: []driver.LogLine{{Tag: "chromium", Text: `[INFO:CONSOLE(1)] "hi"`}}})
+	}))
+	t.Cleanup(ts.Close)
+	res, err := Logs(context.Background(), ts.URL, "secret-token", "iphone", LogQuery{App: "com.dinely.app", Source: driver.LogSourceFrontend}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSource != "frontend" || gotApp != "com.dinely.app" {
+		t.Fatalf("source=%q app=%q", gotSource, gotApp)
+	}
+	if len(res.Lines) != 1 {
+		t.Fatalf("lines %+v", res.Lines)
 	}
 }

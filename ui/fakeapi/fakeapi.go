@@ -191,6 +191,9 @@ type device struct {
 	unlockUntil   time.Time
 	unlockRefused bool
 	logs          []driver.LogLine
+	appLogs       map[string][]driver.LogLine
+	front         driver.App
+	frontPID      int
 	logsErr       error
 	reached       int // ReachLock calls
 	unlocked      int // Unlock calls
@@ -661,6 +664,44 @@ func defaultRuntimeLogs() []driver.LogLine {
 	}
 }
 
+const defaultLogAppID = "com.dinely.app"
+
+func defaultLogApp() driver.App {
+	return driver.App{ID: defaultLogAppID, Name: "Dinely"}
+}
+
+func defaultFrontendLog() driver.LogLine {
+	return driver.LogLine{
+		Time: time.Unix(1_700_000_003, 0), PID: 100, Level: driver.LevelInfo,
+		Tag: "chromium", Text: `[INFO:CONSOLE(1)] "cart ready"`,
+	}
+}
+
+func defaultOtherAppLogs() []driver.LogLine {
+	return []driver.LogLine{{
+		Time: time.Unix(1_700_000_004, 0), PID: 500, Level: driver.LevelInfo,
+		Tag: "Chatter", Text: "message from the other app",
+	}}
+}
+
+func defaultAppLogMap() map[string][]driver.LogLine {
+	dinely := append(defaultRuntimeLogs(), defaultFrontendLog())
+	return map[string][]driver.LogLine{
+		defaultLogAppID:  dinely,
+		"com.chatter.app": defaultOtherAppLogs(),
+	}
+}
+
+func (d *device) ensureAppLogs() {
+	if d.appLogs == nil {
+		d.appLogs = defaultAppLogMap()
+	}
+	if d.front.ID == "" {
+		d.front = defaultLogApp()
+		d.frontPID = 100
+	}
+}
+
 // AppendRuntimeLog adds a line to the phone's runtime log, seeding the
 // usual two scripted lines first when none were set.
 func (a *API) AppendRuntimeLog(deviceID string, line driver.LogLine) error {
@@ -674,6 +715,12 @@ func (a *API) AppendRuntimeLog(deviceID string, line driver.LogLine) error {
 		d.logs = defaultRuntimeLogs()
 	}
 	d.logs = append(d.logs, line)
+	d.ensureAppLogs()
+	appID := d.front.ID
+	if appID == "" {
+		appID = defaultLogAppID
+	}
+	d.appLogs[appID] = append(d.appLogs[appID], line)
 	return nil
 }
 
@@ -685,6 +732,86 @@ func (a *API) StopRuntimeLogs(deviceID string) {
 	if d := a.device(deviceID); d != nil {
 		d.logStopped++
 	}
+}
+
+// AppRuntimeLogs is one app's process log for the person. Source is not
+// applied here: the pane filters native vs frontend from the same buffer.
+func (a *API) AppRuntimeLogs(_ context.Context, deviceID string, q driver.LogQuery) (driver.LogResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return driver.LogResult{}, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.logsErr != nil {
+		return driver.LogResult{}, d.logsErr
+	}
+	d.ensureAppLogs()
+	lines := d.appLogs[q.App.ID]
+	if q.App.ID == "" {
+		return driver.LogResult{}, fmt.Errorf("fakeapi: no app")
+	}
+	var kept []driver.LogLine
+	for _, l := range lines {
+		if q.Keep(l) {
+			kept = append(kept, l)
+		}
+	}
+	return driver.LogResult{Lines: kept, Live: d.info.Platform == driver.IOS}, nil
+}
+
+// DeviceApps lists the scripted apps on one phone, for the log pane.
+func (a *API) DeviceApps(_ context.Context, deviceID string) ([]gateway.InstalledApp, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return nil, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.ensureAppLogs()
+	return []gateway.InstalledApp{
+		{ID: defaultLogAppID, Name: "Dinely", Phone: d.info.Name},
+		{ID: "com.chatter.app", Name: "Chatter", Phone: d.info.Name},
+	}, nil
+}
+
+// ForegroundApp is the app in front on a fake phone, Dinely by default.
+func (a *API) ForegroundApp(_ context.Context, deviceID string) (gateway.FrontApp, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return gateway.FrontApp{}, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.ensureAppLogs()
+	return gateway.FrontApp{App: d.front, PID: d.frontPID}, nil
+}
+
+// SetForegroundApp is for tests that change the app in front.
+func (a *API) SetForegroundApp(deviceID string, app driver.App, pid int) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.ensureAppLogs()
+	d.front = app
+	d.frontPID = pid
+	return nil
+}
+
+// AppendAppLog adds a line to one app's log, seeding the defaults first.
+func (a *API) AppendAppLog(deviceID, appID string, line driver.LogLine) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.ensureAppLogs()
+	d.appLogs[appID] = append(d.appLogs[appID], line)
+	return nil
 }
 
 // LogStopCount is how many times StopRuntimeLogs ran for a phone, for tests.

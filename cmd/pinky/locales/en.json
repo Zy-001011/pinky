@@ -8392,9 +8392,9 @@
   "@phoneRotateUpsideDown": {
     "description": "A button of the Rotate row, as its tooltip: the phone turned upside down."
   },
-  "phoneRuntimeLogs": "Runtime logs",
+  "phoneRuntimeLogs": "App logs",
   "@phoneRuntimeLogs": {
-    "description": "Item of ⋯ under the mirror: opens the phone's recent runtime log. Also the name of that dialog."
+    "description": "Item of ⋯ under the mirror: opens the selected app's log in the Tasks pane."
   },
   "phoneRuntimeLogsCopy": "Copy",
   "@phoneRuntimeLogsCopy": {
@@ -8460,7 +8460,7 @@
   "@phoneRuntimeLogsLevelWarn": {
     "description": "Runtime logs: the button that shows warnings and more severe lines."
   },
-  "phoneRuntimeLogsLive": "This iPhone keeps no older log Pinky can read. These lines are from since you turned logs on. New lines keep arriving while logs are on, even if you switch back to Tasks. A Simulator's logs stay on the Mac.",
+  "phoneRuntimeLogsLive": "This iPhone keeps no older log Pinky can read. These lines are from the selected app, since you turned logs on. New lines keep arriving while logs are on, even if you switch back to Tasks. A Simulator's logs stay on the Mac.",
   "@phoneRuntimeLogsLive": {
     "description": "The line under the log pane when the phone is an iPhone. Tasks is the other tab in the same pane."
   },
@@ -8468,7 +8468,7 @@
   "@phoneRuntimeLogsLoading": {
     "description": "Runtime logs: shown while the first read has not come back."
   },
-  "phoneRuntimeLogsNone": "Runtime logs aren't available for this phone.",
+  "phoneRuntimeLogsNone": "App logs aren't available for this phone.",
   "@phoneRuntimeLogsNone": {
     "description": "The tooltip of the disabled Runtime logs item, and the dialog when this Pinky cannot read a phone's runtime log."
   },
@@ -8500,7 +8500,7 @@
       }
     }
   },
-  "phoneRuntimeLogsTitle": "Runtime logs · {phone}",
+  "phoneRuntimeLogsTitle": "App logs · {phone}",
   "@phoneRuntimeLogsTitle": {
     "description": "The title of the Runtime logs dialog. phone is the phone's name.",
     "placeholders": {
@@ -8510,7 +8510,7 @@
       }
     }
   },
-  "phoneRuntimeLogsUnsupported": "Pinky can't read this phone's runtime log. {detail}",
+  "phoneRuntimeLogsUnsupported": "Pinky can't read this app's log. {detail}",
   "@phoneRuntimeLogsUnsupported": {
     "description": "Runtime logs: the driver could not read the log. detail is the driver's reason, in English.",
     "placeholders": {
@@ -8518,6 +8518,66 @@
         "type": "String",
         "example": "a Simulator's logs are on the Mac"
       }
+    }
+  },
+    "phoneRuntimeLogsNative": "Native",
+  "@phoneRuntimeLogsNative": {
+    "description": "The log pane button for the selected app's native process log (Java/Kotlin, ObjC/Swift, logcat or os_log). This is the default."
+  },
+  "phoneRuntimeLogsFrontend": "Frontend",
+  "@phoneRuntimeLogsFrontend": {
+    "description": "The log pane button for the selected app's WebView / JavaScript console lines, when they already appear in that app's process log."
+  },
+  "phoneRuntimeLogsSelectApp": "Select app",
+  "@phoneRuntimeLogsSelectApp": {
+    "description": "The log pane control that picks which app's logs are shown."
+  },
+  "phoneRuntimeLogsFollow": "Follow current",
+  "@phoneRuntimeLogsFollow": {
+    "description": "The log pane button that keeps the selector on the app in front."
+  },
+  "phoneRuntimeLogsPause": "Pause",
+  "@phoneRuntimeLogsPause": {
+    "description": "The log pane button that stops appending new lines until Resume."
+  },
+  "phoneRuntimeLogsResume": "Resume",
+  "@phoneRuntimeLogsResume": {
+    "description": "The log pane button that starts appending new lines again after Pause."
+  },
+  "phoneRuntimeLogsClear": "Clear",
+  "@phoneRuntimeLogsClear": {
+    "description": "The log pane button that empties the buffer. New lines still arrive after this moment."
+  },
+  "phoneRuntimeLogsNoApp": "Select an app to see its logs.",
+  "@phoneRuntimeLogsNoApp": {
+    "description": "The empty log pane when no app has been chosen yet and the app in front is not known."
+  },
+  "phoneRuntimeLogsFrontendEmpty": "No WebView / JavaScript console lines from this app yet. On Android they appear as Chromium CONSOLE or CordovaLog lines in the app's logcat (the app usually has to be running, and the WebView inspectable). On an iPhone, console.log often goes only to Safari Web Inspector, which Pinky does not attach; only JavaScript that the app writes into its own process log is shown.",
+  "@phoneRuntimeLogsFrontendEmpty": {
+    "description": "The empty log pane on Frontend when the selected app has process logs but none of them are WebView / JS console lines."
+  },
+  "phoneRuntimeLogsAppMeta": "{app} · {id}",
+  "@phoneRuntimeLogsAppMeta": {
+    "description": "The line under the log pane naming the selected app and its package or bundle id, when no pid is known.",
+    "placeholders": {
+      "app": {"type": "String", "example": "Dinely"},
+      "id": {"type": "String", "example": "com.dinely.app"}
+    }
+  },
+  "phoneRuntimeLogsAppMetaPid": "{app} · {id} · pid {pid}",
+  "@phoneRuntimeLogsAppMetaPid": {
+    "description": "The line under the log pane naming the selected app, its package or bundle id, and the current process id.",
+    "placeholders": {
+      "app": {"type": "String", "example": "Dinely"},
+      "id": {"type": "String", "example": "com.dinely.app"},
+      "pid": {"type": "int", "example": "1234"}
+    }
+  },
+  "phoneRuntimeLogsCurrent": "{app} (current)",
+  "@phoneRuntimeLogsCurrent": {
+    "description": "The Select app option for the app currently in front.",
+    "placeholders": {
+      "app": {"type": "String", "example": "Dinely"}
     }
   },
   "phoneScreenLabel": "{phone} screen",

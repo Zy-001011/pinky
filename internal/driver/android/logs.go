@@ -608,7 +608,8 @@ func packageUIDs(out string) map[string]int {
 }
 
 var (
-	_ driver.AppLogger     = (*Device)(nil)
-	_ driver.RuntimeLogger = (*Device)(nil)
+	_ driver.AppLogger       = (*Device)(nil)
+	_ driver.RuntimeLogger   = (*Device)(nil)
+	_ driver.ForegroundApper = (*Device)(nil)
 	_ driver.ReachLocker   = (*Device)(nil)
 )

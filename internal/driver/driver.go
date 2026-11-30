@@ -765,6 +765,13 @@ type AppLogger interface {
 	DevBuild(ctx context.Context, app App) (bool, error)
 }
 
+// ForegroundApper names the app currently in front, for the person's log
+// pane to default its selector. pid is 0 when the driver cannot tell.
+// A driver that cannot name the app returns a zero App and a nil error.
+type ForegroundApper interface {
+	ForegroundApp(ctx context.Context) (app App, pid int, err error)
+}
+
 // LogListener is an AppLogger that only has the lines it collected since
 // it was first asked for an app (an iPhone keeps no history a computer can
 // read back). StopAppLogs stops collecting and forgets the lines; the
@@ -833,6 +840,10 @@ type LogQuery struct {
 	// Level keeps lines of this level or more severe; empty keeps all.
 	Level LogLevel
 	Max   int // at most this many lines or reports; 0 means no limit
+	// Source is for the person's app-log pane: native (default) or
+	// frontend (WebView / JS console lines of the same app). AppLogs
+	// itself returns the app's process log; the gateway filters Source.
+	Source LogSource
 }
 
 // Keep reports whether a line passes the query's filter and level.

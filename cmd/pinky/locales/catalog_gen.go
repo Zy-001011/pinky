@@ -22225,18 +22225,18 @@ func (msgs Messages) PhoneRotateUpsideDown() string {
 	return Catalog.Format(msgs.locale, "phoneRotateUpsideDown", nil)
 }
 
-// PhoneRuntimeLogs says "Runtime logs"
+// PhoneRuntimeLogs says "App logs"
 // in the language the app shows.
 //
-// Item of ⋯ under the mirror: opens the phone's recent runtime log. Also
-// the name of that dialog.
+// Item of ⋯ under the mirror: opens the selected app's log in the Tasks
+// pane.
 func PhoneRuntimeLogs() string { return In(i18n.Locale()).PhoneRuntimeLogs() }
 
-// PhoneRuntimeLogs says "Runtime logs"
+// PhoneRuntimeLogs says "App logs"
 // in the language of msgs.
 //
-// Item of ⋯ under the mirror: opens the phone's recent runtime log. Also
-// the name of that dialog.
+// Item of ⋯ under the mirror: opens the selected app's log in the Tasks
+// pane.
 func (msgs Messages) PhoneRuntimeLogs() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogs", nil)
 }
@@ -22409,14 +22409,14 @@ func (msgs Messages) PhoneRuntimeLogsLevelWarn() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLevelWarn", nil)
 }
 
-// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from since you turned logs on. New lines keep arriving…"
+// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from the selected app, since you turned logs on. New l…"
 // in the language the app shows.
 //
 // The line under the log pane when the phone is an iPhone. Tasks is the
 // other tab in the same pane.
 func PhoneRuntimeLogsLive() string { return In(i18n.Locale()).PhoneRuntimeLogsLive() }
 
-// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from since you turned logs on. New lines keep arriving…"
+// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from the selected app, since you turned logs on. New l…"
 // in the language of msgs.
 //
 // The line under the log pane when the phone is an iPhone. Tasks is the
@@ -22439,14 +22439,14 @@ func (msgs Messages) PhoneRuntimeLogsLoading() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLoading", nil)
 }
 
-// PhoneRuntimeLogsNone says "Runtime logs aren't available for this phone."
+// PhoneRuntimeLogsNone says "App logs aren't available for this phone."
 // in the language the app shows.
 //
 // The tooltip of the disabled Runtime logs item, and the dialog when this
 // Pinky cannot read a phone's runtime log.
 func PhoneRuntimeLogsNone() string { return In(i18n.Locale()).PhoneRuntimeLogsNone() }
 
-// PhoneRuntimeLogsNone says "Runtime logs aren't available for this phone."
+// PhoneRuntimeLogsNone says "App logs aren't available for this phone."
 // in the language of msgs.
 //
 // The tooltip of the disabled Runtime logs item, and the dialog when this
@@ -22515,7 +22515,7 @@ func (msgs Messages) PhoneRuntimeLogsSaveFailed(reason string) string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsSaveFailed", map[string]any{"reason": reason})
 }
 
-// PhoneRuntimeLogsTitle says "Runtime logs · {phone}"
+// PhoneRuntimeLogsTitle says "App logs · {phone}"
 // in the language the app shows.
 //
 // The title of the Runtime logs dialog. phone is the phone's name.
@@ -22523,7 +22523,7 @@ func PhoneRuntimeLogsTitle(phone string) string {
 	return In(i18n.Locale()).PhoneRuntimeLogsTitle(phone)
 }
 
-// PhoneRuntimeLogsTitle says "Runtime logs · {phone}"
+// PhoneRuntimeLogsTitle says "App logs · {phone}"
 // in the language of msgs.
 //
 // The title of the Runtime logs dialog. phone is the phone's name.
@@ -22531,7 +22531,7 @@ func (msgs Messages) PhoneRuntimeLogsTitle(phone string) string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsTitle", map[string]any{"phone": phone})
 }
 
-// PhoneRuntimeLogsUnsupported says "Pinky can't read this phone's runtime log. {detail}"
+// PhoneRuntimeLogsUnsupported says "Pinky can't read this app's log. {detail}"
 // in the language the app shows.
 //
 // Runtime logs: the driver could not read the log. detail is the driver's
@@ -22540,13 +22540,201 @@ func PhoneRuntimeLogsUnsupported(detail string) string {
 	return In(i18n.Locale()).PhoneRuntimeLogsUnsupported(detail)
 }
 
-// PhoneRuntimeLogsUnsupported says "Pinky can't read this phone's runtime log. {detail}"
+// PhoneRuntimeLogsUnsupported says "Pinky can't read this app's log. {detail}"
 // in the language of msgs.
 //
 // Runtime logs: the driver could not read the log. detail is the driver's
 // reason, in English.
 func (msgs Messages) PhoneRuntimeLogsUnsupported(detail string) string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsUnsupported", map[string]any{"detail": detail})
+}
+
+// PhoneRuntimeLogsNative says "Native"
+// in the language the app shows.
+//
+// The log pane button for the selected app's native process log
+// (Java/Kotlin, ObjC/Swift, logcat or os_log). This is the default.
+func PhoneRuntimeLogsNative() string { return In(i18n.Locale()).PhoneRuntimeLogsNative() }
+
+// PhoneRuntimeLogsNative says "Native"
+// in the language of msgs.
+//
+// The log pane button for the selected app's native process log
+// (Java/Kotlin, ObjC/Swift, logcat or os_log). This is the default.
+func (msgs Messages) PhoneRuntimeLogsNative() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsNative", nil)
+}
+
+// PhoneRuntimeLogsFrontend says "Frontend"
+// in the language the app shows.
+//
+// The log pane button for the selected app's WebView / JavaScript console
+// lines, when they already appear in that app's process log.
+func PhoneRuntimeLogsFrontend() string { return In(i18n.Locale()).PhoneRuntimeLogsFrontend() }
+
+// PhoneRuntimeLogsFrontend says "Frontend"
+// in the language of msgs.
+//
+// The log pane button for the selected app's WebView / JavaScript console
+// lines, when they already appear in that app's process log.
+func (msgs Messages) PhoneRuntimeLogsFrontend() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFrontend", nil)
+}
+
+// PhoneRuntimeLogsSelectApp says "Select app"
+// in the language the app shows.
+//
+// The log pane control that picks which app's logs are shown.
+func PhoneRuntimeLogsSelectApp() string { return In(i18n.Locale()).PhoneRuntimeLogsSelectApp() }
+
+// PhoneRuntimeLogsSelectApp says "Select app"
+// in the language of msgs.
+//
+// The log pane control that picks which app's logs are shown.
+func (msgs Messages) PhoneRuntimeLogsSelectApp() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsSelectApp", nil)
+}
+
+// PhoneRuntimeLogsFollow says "Follow current"
+// in the language the app shows.
+//
+// The log pane button that keeps the selector on the app in front.
+func PhoneRuntimeLogsFollow() string { return In(i18n.Locale()).PhoneRuntimeLogsFollow() }
+
+// PhoneRuntimeLogsFollow says "Follow current"
+// in the language of msgs.
+//
+// The log pane button that keeps the selector on the app in front.
+func (msgs Messages) PhoneRuntimeLogsFollow() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFollow", nil)
+}
+
+// PhoneRuntimeLogsPause says "Pause"
+// in the language the app shows.
+//
+// The log pane button that stops appending new lines until Resume.
+func PhoneRuntimeLogsPause() string { return In(i18n.Locale()).PhoneRuntimeLogsPause() }
+
+// PhoneRuntimeLogsPause says "Pause"
+// in the language of msgs.
+//
+// The log pane button that stops appending new lines until Resume.
+func (msgs Messages) PhoneRuntimeLogsPause() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsPause", nil)
+}
+
+// PhoneRuntimeLogsResume says "Resume"
+// in the language the app shows.
+//
+// The log pane button that starts appending new lines again after Pause.
+func PhoneRuntimeLogsResume() string { return In(i18n.Locale()).PhoneRuntimeLogsResume() }
+
+// PhoneRuntimeLogsResume says "Resume"
+// in the language of msgs.
+//
+// The log pane button that starts appending new lines again after Pause.
+func (msgs Messages) PhoneRuntimeLogsResume() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsResume", nil)
+}
+
+// PhoneRuntimeLogsClear says "Clear"
+// in the language the app shows.
+//
+// The log pane button that empties the buffer. New lines still arrive after
+// this moment.
+func PhoneRuntimeLogsClear() string { return In(i18n.Locale()).PhoneRuntimeLogsClear() }
+
+// PhoneRuntimeLogsClear says "Clear"
+// in the language of msgs.
+//
+// The log pane button that empties the buffer. New lines still arrive after
+// this moment.
+func (msgs Messages) PhoneRuntimeLogsClear() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsClear", nil)
+}
+
+// PhoneRuntimeLogsNoApp says "Select an app to see its logs."
+// in the language the app shows.
+//
+// The empty log pane when no app has been chosen yet and the app in front
+// is not known.
+func PhoneRuntimeLogsNoApp() string { return In(i18n.Locale()).PhoneRuntimeLogsNoApp() }
+
+// PhoneRuntimeLogsNoApp says "Select an app to see its logs."
+// in the language of msgs.
+//
+// The empty log pane when no app has been chosen yet and the app in front
+// is not known.
+func (msgs Messages) PhoneRuntimeLogsNoApp() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsNoApp", nil)
+}
+
+// PhoneRuntimeLogsFrontendEmpty says "No WebView / JavaScript console lines from this app yet. On Android they appear as Chromium CONSOLE or CordovaLog lin…"
+// in the language the app shows.
+//
+// The empty log pane on Frontend when the selected app has process logs but
+// none of them are WebView / JS console lines.
+func PhoneRuntimeLogsFrontendEmpty() string { return In(i18n.Locale()).PhoneRuntimeLogsFrontendEmpty() }
+
+// PhoneRuntimeLogsFrontendEmpty says "No WebView / JavaScript console lines from this app yet. On Android they appear as Chromium CONSOLE or CordovaLog lin…"
+// in the language of msgs.
+//
+// The empty log pane on Frontend when the selected app has process logs but
+// none of them are WebView / JS console lines.
+func (msgs Messages) PhoneRuntimeLogsFrontendEmpty() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFrontendEmpty", nil)
+}
+
+// PhoneRuntimeLogsAppMeta says "{app} · {id}"
+// in the language the app shows.
+//
+// The line under the log pane naming the selected app and its package or
+// bundle id, when no pid is known.
+func PhoneRuntimeLogsAppMeta(app string, id string) string {
+	return In(i18n.Locale()).PhoneRuntimeLogsAppMeta(app, id)
+}
+
+// PhoneRuntimeLogsAppMeta says "{app} · {id}"
+// in the language of msgs.
+//
+// The line under the log pane naming the selected app and its package or
+// bundle id, when no pid is known.
+func (msgs Messages) PhoneRuntimeLogsAppMeta(app string, id string) string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsAppMeta", map[string]any{"app": app, "id": id})
+}
+
+// PhoneRuntimeLogsAppMetaPid says "{app} · {id} · pid {pid}"
+// in the language the app shows.
+//
+// The line under the log pane naming the selected app, its package or
+// bundle id, and the current process id.
+func PhoneRuntimeLogsAppMetaPid(app string, id string, pid int) string {
+	return In(i18n.Locale()).PhoneRuntimeLogsAppMetaPid(app, id, pid)
+}
+
+// PhoneRuntimeLogsAppMetaPid says "{app} · {id} · pid {pid}"
+// in the language of msgs.
+//
+// The line under the log pane naming the selected app, its package or
+// bundle id, and the current process id.
+func (msgs Messages) PhoneRuntimeLogsAppMetaPid(app string, id string, pid int) string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsAppMetaPid", map[string]any{"app": app, "id": id, "pid": pid})
+}
+
+// PhoneRuntimeLogsCurrent says "{app} (current)"
+// in the language the app shows.
+//
+// The Select app option for the app currently in front.
+func PhoneRuntimeLogsCurrent(app string) string {
+	return In(i18n.Locale()).PhoneRuntimeLogsCurrent(app)
+}
+
+// PhoneRuntimeLogsCurrent says "{app} (current)"
+// in the language of msgs.
+//
+// The Select app option for the app currently in front.
+func (msgs Messages) PhoneRuntimeLogsCurrent(app string) string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsCurrent", map[string]any{"app": app})
 }
 
 // PhoneScreenLabel says "{phone} screen"

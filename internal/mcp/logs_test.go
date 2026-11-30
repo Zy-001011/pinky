@@ -22,6 +22,27 @@ type logDev struct {
 }
 
 func (d *logDev) RuntimeLogs(_ context.Context, q driver.LogQuery) (driver.LogResult, error) {
+	return d.appLines(q)
+}
+
+func (d *logDev) AppLogs(_ context.Context, q driver.LogQuery) (driver.LogResult, error) {
+	if q.App.ID == "" {
+		return driver.LogResult{}, driver.ErrNotFound
+	}
+	return d.appLines(q)
+}
+
+func (d *logDev) AppCrashes(context.Context, driver.LogQuery) ([]driver.CrashReport, error) {
+	return nil, nil
+}
+
+func (d *logDev) DevBuild(context.Context, driver.App) (bool, error) { return false, nil }
+
+func (d *logDev) ForegroundApp(context.Context) (driver.App, int, error) {
+	return driver.App{ID: "com.dinely.app", Name: "Dinely"}, 42, nil
+}
+
+func (d *logDev) appLines(q driver.LogQuery) (driver.LogResult, error) {
 	var kept []driver.LogLine
 	for _, l := range d.lines {
 		if q.Keep(l) {

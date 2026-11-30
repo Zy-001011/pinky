@@ -29,6 +29,9 @@ type extraDev struct {
 	reached        int      // ReachLock calls
 	runtime        []driver.LogLine
 	runtimeStopped int
+	appLogs        map[string][]driver.LogLine
+	front          driver.App
+	frontPID       int
 	screenOn       bool
 	wakes          int
 	files          map[string]memFile
@@ -124,6 +127,33 @@ func (x *extraDev) StopRuntimeLogs() {
 	x.runtimeStopped++
 	x.runtime = nil
 	x.mu.Unlock()
+}
+
+func (x *extraDev) AppLogs(_ context.Context, q driver.LogQuery) (driver.LogResult, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	var lines []driver.LogLine
+	if x.appLogs != nil {
+		lines = append([]driver.LogLine(nil), x.appLogs[q.App.ID]...)
+	}
+	var kept []driver.LogLine
+	for _, l := range lines {
+		if q.Keep(l) {
+			kept = append(kept, l)
+		}
+	}
+	return driver.LogResult{Lines: kept}, nil
+}
+
+func (x *extraDev) AppCrashes(context.Context, driver.LogQuery) ([]driver.CrashReport, error) {
+	return nil, nil
+}
+
+
+func (x *extraDev) ForegroundApp(context.Context) (driver.App, int, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.front, x.frontPID, nil
 }
 
 func (x *extraDev) ListFiles(context.Context) ([]driver.FileInfo, error) {
