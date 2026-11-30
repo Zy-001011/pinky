@@ -18,6 +18,10 @@ const LogsPath = "/logs"
 // computer, so another Pinky can keep collecting without a running task.
 const CapturePath = "/logs/capture"
 
+// FilePath is today's log file for one app and source, so another
+// Pinky can open a local copy. Every request needs the agent token.
+const FilePath = "/logs/file"
+
 // AppsPath lists one phone's apps and the app in front, for the log
 // pane on another Pinky.
 const AppsPath = "/apps"
@@ -142,4 +146,46 @@ func (h *HTTP) serveLogCapture(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "POST, DELETE")
 		http.Error(w, "Pinky starts a capture with POST and stops it with DELETE.", http.StatusMethodNotAllowed)
 	}
+}
+
+func (h *HTTP) serveLogFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "Pinky reads a log file with GET.", http.StatusMethodNotAllowed)
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("device"))
+	if id == "" {
+		http.Error(w, "Pinky needs a device query (?device=).", http.StatusBadRequest)
+		return
+	}
+	appID := strings.TrimSpace(r.URL.Query().Get("app"))
+	src := driver.LogSource(strings.TrimSpace(r.URL.Query().Get("source"))).Normalize()
+	if appID == "" {
+		fg, err := h.s.g.ForegroundApp(r.Context(), id)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		appID = fg.App.ID
+	}
+	if appID == "" {
+		http.Error(w, "Pinky needs an app query (?app=), or an app in front.", http.StatusBadRequest)
+		return
+	}
+	data, path, err := h.s.g.ReadAppLogFile(r.Context(), id, driver.App{ID: appID}, src)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	name := path[strings.LastIndexAny(path, `/\`)+1:]
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if name != "" {
+		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	}
+	if len(data) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Write(data)
 }

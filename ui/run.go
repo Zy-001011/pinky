@@ -615,6 +615,7 @@ type app struct {
 	awayAwakeOn bool
 	exportTo    func() (string, error) // where exports go; tests replace it
 	reveal      func(path string)      // shows an exported file; tests replace it
+	openPath    func(path string)      // opens a file in the default viewer; tests replace it
 	// openDialog is the system's open dialog (mygo.Dialog.Open) when nil;
 	// tests replace it.
 	openDialog func(mygo.OpenDialogOptions) ([]string, error)
@@ -665,6 +666,7 @@ func newApp(api gateway.API, opt Options) *app {
 		callQueue:  map[string]chan func(){},
 		mediaCache: map[string]*mediaEntry{}, previews: map[string]bool{},
 		awake: keepAwake, awayAwake: keepAwakeAway, exportTo: exportFolder, reveal: revealFile,
+		openPath: func(path string) { _ = mygo.Shell.OpenPath(path) },
 	}
 	a.pin = pinState{saved: map[string]bool{}, asked: map[string]bool{}, unlocking: map[string]bool{}, later: map[string]bool{},
 		wrong: map[string]bool{}, autoTried: map[string]bool{}}

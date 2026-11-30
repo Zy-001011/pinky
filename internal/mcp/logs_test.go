@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -186,5 +187,42 @@ func TestHTTPLogsStopNeedsToken(t *testing.T) {
 	}
 	if dev.stopped != 1 {
 		t.Fatalf("stopped %d", dev.stopped)
+	}
+}
+
+func TestHTTPLogFileReturnsTodaysFile(t *testing.T) {
+	ts, _ := newLogServer(t)
+	req, err := http.NewRequest(http.MethodGet, ts.URL+FilePath+"?device=iphone&app=com.dinely.app", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "syslog line from the iPhone") {
+		t.Fatalf("file %q", body)
+	}
+}
+
+func TestHTTPLogFileNeedsToken(t *testing.T) {
+	ts, _ := newLogServer(t)
+	req, err := http.NewRequest(http.MethodGet, ts.URL+FilePath+"?device=iphone", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status %d", resp.StatusCode)
 	}
 }

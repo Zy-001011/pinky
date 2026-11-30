@@ -106,3 +106,37 @@ func TestSanitize(t *testing.T) {
 		t.Fatal("package id changed")
 	}
 }
+
+func TestTwoAppsHaveSeparateFiles(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), DirName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := s.Append("pixel-9", "com.dinely.app", driver.LogSourceNative, []driver.LogLine{{
+		Time: now, PID: 1, Level: driver.LevelInfo, Tag: "Dinely", Text: "dinely only",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append("pixel-9", "com.chatter.app", driver.LogSourceNative, []driver.LogLine{{
+		Time: now, PID: 2, Level: driver.LevelInfo, Tag: "Chatter", Text: "chatter only",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	dinely := s.AppDir("pixel-9", "com.dinely.app")
+	chatter := s.AppDir("pixel-9", "com.chatter.app")
+	if dinely == chatter {
+		t.Fatalf("apps share a folder: %s", dinely)
+	}
+	if s.File("pixel-9", "com.dinely.app", driver.LogSourceNative, now) == s.File("pixel-9", "com.chatter.app", driver.LogSourceNative, now) {
+		t.Fatal("apps share a native file")
+	}
+	got, _, err := s.Read("pixel-9", "com.dinely.app", driver.LogSourceNative, time.Time{}, 0)
+	if err != nil || len(got) != 1 || got[0].Text != "dinely only" {
+		t.Fatalf("dinely %+v %v", got, err)
+	}
+	got, _, err = s.Read("pixel-9", "com.chatter.app", driver.LogSourceNative, time.Time{}, 0)
+	if err != nil || len(got) != 1 || got[0].Text != "chatter only" {
+		t.Fatalf("chatter %+v %v", got, err)
+	}
+}

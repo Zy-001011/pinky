@@ -62,3 +62,7 @@ Remaining limits: an expired 7-day free-Apple-ID helper signature still needs re
 ## 2026-11-30 (file-backed app logs, real frontend consoles)
 
 - The Logs tab writes each app's native and frontend lines to files under Pinky's data directory (`app-logs/`), keeps them for 3 days, and tails the files. Collection no longer depends on a running task; ending `phone_logs` does not stop the person's follow. Copy, Save, Clear and Pause are gone; Open folder remains. Frontend attaches Android WebView CDP (`webview_devtools_remote_*`) and iOS Safari Web Inspector when the device allows it, with a clear empty state when it does not. Remote agents add `POST`/`DELETE /logs/capture`. Official was not merged.
+
+## 2026-11-30 (open the log files, no live list)
+
+- The Logs tab no longer tails or lists lines. Collection is unchanged: each app has its own folder under `app-logs/<device>/<app>/`, with daily `native-YYYY-MM-DD.log` and `frontend-YYYY-MM-DD.log`, kept 3 days, independent of a running task. The pane keeps Select app, Follow current, Native (default) and Frontend, plus **Open file** and **Open folder**. Open file opens today's file in the default viewer; if that file is missing it reveals the app's folder instead. On a remote client, Open file fetches `GET /logs/file` and opens a local copy; Open folder explains that the originals stay on the computer that holds the phone. Hiding the tab does not stop capture or delete files. Official `v2026.1130.1` was not merged. The Chinese operation manual is `docs/操作手册.md`.

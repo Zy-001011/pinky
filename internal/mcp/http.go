@@ -99,6 +99,10 @@ func (h *HTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveLogCapture(w, r)
 		return
 	}
+	if p := path.Clean(r.URL.Path); p == FilePath || p == FilePath+"/" {
+		h.serveLogFile(w, r)
+		return
+	}
 	if p := path.Clean(r.URL.Path); p == LogsPath || p == LogsPath+"/" {
 		h.serveLogs(w, r)
 		return

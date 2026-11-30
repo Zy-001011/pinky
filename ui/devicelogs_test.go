@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,10 +22,22 @@ func openPixelLogs(t *testing.T, ta *testApp) *mg.Tester {
 	if err := tt.Click("Logs"); err != nil {
 		t.Fatalf("no Logs tab: %v: %q", err, tt.Texts())
 	}
-	ta.waitFor(t, "the default app log", func() bool {
-		return ta.logs.appID == "com.dinely.app" && !ta.logs.loading && len(ta.logs.lines) >= 2
+	ta.waitFor(t, "the default app", func() bool {
+		return ta.logs.appID == "com.dinely.app" && ta.logs.show && ta.logs.enabled
 	})
 	return tt
+}
+
+func mustNotHaveLiveLogList(t *testing.T, tt *mg.Tester) {
+	t.Helper()
+	for _, label := range []string{"Copy", "Save", "Clear", "Pause", "Filter"} {
+		if err := tt.Click(label); err == nil {
+			t.Fatalf("the %s button is still there: %q", label, tt.Texts())
+		}
+	}
+	if hasText(tt, "phone is ready") || hasText(tt, "cart ready") || hasText(tt, "message from the other app") {
+		t.Fatalf("the live log list is still on screen: %q", tt.Texts())
+	}
 }
 
 func TestAndroidLogsShowInTheTasksPane(t *testing.T) {
@@ -31,16 +45,14 @@ func TestAndroidLogsShowInTheTasksPane(t *testing.T) {
 	ta.sync()
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
-	if hasText(tt, "s3cret-value") {
-		t.Fatalf("the password is on screen: %q", tt.Texts())
-	}
-	mustHave(t, tt, "Logs", "phone is ready", "[redacted]")
+	mustHave(t, tt, "Logs", "Native", "Frontend", "Open file", "Open folder")
+	mustNotHaveLiveLogList(t, tt)
 	if ta.devices[0].Info.Platform != driver.Android {
 		t.Fatalf("this test needs the Android phone, got %s", ta.devices[0].Info.Platform)
 	}
 }
 
-func TestLogViewHideThenShowKeepsLines(t *testing.T) {
+func TestLogViewHideDoesNotStopCaptureOrDeleteFiles(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
 	ta.sel = "pixel-9"
@@ -48,9 +60,20 @@ func TestLogViewHideThenShowKeepsLines(t *testing.T) {
 	if err := tt.Click("Logs"); err != nil {
 		t.Fatal(err)
 	}
-	ta.waitFor(t, "the first lines", func() bool { return ta.logs.appID == "com.dinely.app" && !ta.logs.loading && len(ta.logs.lines) >= 2 })
-	if ta.api.LogStopCount("pixel-9") != 0 {
+	ta.waitFor(t, "the default app", func() bool {
+		return ta.logs.appID == "com.dinely.app" && ta.logs.show && ta.logs.enabled
+	})
+	if ta.api.AppLogCaptureStopCount() != 0 {
 		t.Fatal("opening logs stopped the follow")
+	}
+	dir := ta.api.AppLogDir("pixel-9", "com.dinely.app")
+	path := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceNative)
+	if dir == "" || path == "" {
+		t.Fatal("no log file for Dinely")
+	}
+	// Seed lines should already be in today's file.
+	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "phone is ready") {
+		t.Fatalf("Dinely's file missing seed lines: %v %q", err, data)
 	}
 	if err := tt.Click("Tasks"); err != nil {
 		t.Fatal(err)
@@ -59,86 +82,113 @@ func TestLogViewHideThenShowKeepsLines(t *testing.T) {
 	if !ta.logs.enabled || ta.logs.show {
 		t.Fatalf("hiding the view stopped collecting or left the log pane up: enabled=%v show=%v", ta.logs.enabled, ta.logs.show)
 	}
-	if hasText(tt, "phone is ready") {
-		t.Fatalf("the log stayed on the Tasks tab: %q", tt.Texts())
+	if hasText(tt, "Open file") {
+		t.Fatalf("the log pane stayed on the Tasks tab: %q", tt.Texts())
 	}
 	if err := ta.api.AppendRuntimeLog("pixel-9", driver.LogLine{
 		Time: time.Unix(1_700_000_002, 0), PID: 300, Level: driver.LevelInfo, Tag: "Pinky", Text: "arrived while hidden",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ta.fetchLogs()
-	ta.waitFor(t, "the hidden line", func() bool { return !ta.logs.loading && hasLogText(ta.logs.lines, "arrived while hidden") })
-	if ta.api.LogStopCount("pixel-9") != 0 {
-		t.Fatalf("switching to Tasks stopped the follow: %d", ta.api.LogStopCount("pixel-9"))
+	// Collection is independent of the pane: the next Start/collect path may
+	// have already written, but PersonAppLogs / a second open of Logs must
+	// not have stopped capture or deleted the file.
+	if ta.api.AppLogCaptureStopCount() != 0 {
+		t.Fatalf("switching to Tasks stopped the follow: %d", ta.api.AppLogCaptureStopCount())
 	}
 	if err := tt.Click("Logs"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	mustHave(t, tt, "phone is ready", "[redacted]", "arrived while hidden")
-	if ta.api.LogStopCount("pixel-9") != 0 {
-		t.Fatalf("showing the view again restarted the follow by stopping it: %d", ta.api.LogStopCount("pixel-9"))
+	mustHave(t, tt, "Open file", "Open folder")
+	mustNotHaveLiveLogList(t, tt)
+	if ta.api.AppLogCaptureStopCount() != 0 {
+		t.Fatalf("showing the view again stopped the follow: %d", ta.api.AppLogCaptureStopCount())
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("hiding the tab deleted the file: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "phone is ready") {
+		t.Fatalf("hiding the tab wiped the file: %v %q", err, data)
 	}
 }
 
-func TestCopySaveClearButtonsAreGone(t *testing.T) {
+func TestCopySaveClearFilterPauseButtonsAreGone(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
-	for _, label := range []string{"Copy", "Save", "Clear", "Pause"} {
-		if err := tt.Click(label); err == nil {
-			t.Fatalf("the %s button is still there: %q", label, tt.Texts())
-		}
+	mustNotHaveLiveLogList(t, tt)
+	if err := tt.Click("Open file"); err != nil {
+		t.Fatalf("no Open file: %v: %q", err, tt.Texts())
 	}
 	if err := tt.Click("Open folder"); err != nil {
 		t.Fatalf("no Open folder: %v: %q", err, tt.Texts())
 	}
-	tt.Frame()
 }
 
-func TestLogsLoadFromTheFileAfterTheViewIsCleared(t *testing.T) {
+func TestOpenLogFileOpensTodaysFile(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
+	var opened, revealed []string
+	ta.openPath = func(p string) { opened = append(opened, p) }
+	ta.reveal = func(p string) { revealed = append(revealed, p) }
 	tt := openPixelLogs(t, ta)
-	if !hasLogText(ta.logs.lines, "phone is ready") {
-		t.Fatalf("missing seed lines: %+v", ta.logs.lines)
+	tt.Frame()
+	want := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceNative)
+	if want == "" {
+		t.Fatal("no native file path")
 	}
+	if err := tt.Click("Open file"); err != nil {
+		t.Fatalf("Open file: %v: %q", err, tt.Texts())
+	}
+	if len(opened) != 1 || opened[0] != want {
+		t.Fatalf("opened %v, want %s", opened, want)
+	}
+	data, err := os.ReadFile(want)
+	if err != nil || !strings.Contains(string(data), "phone is ready") {
+		t.Fatalf("file %v %q", err, data)
+	}
+	if filepath.Base(want)[:7] != "native-" || filepath.Ext(want) != ".log" {
+		t.Fatalf("name %s", want)
+	}
+}
+
+func TestOpenLogFileWhenMissingRevealsFolder(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	var opened, revealed []string
+	ta.openPath = func(p string) { opened = append(opened, p) }
+	ta.reveal = func(p string) { revealed = append(revealed, p) }
+	tt := openPixelLogs(t, ta)
+	tt.Frame()
+	path := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceFrontend)
 	dir := ta.api.AppLogDir("pixel-9", "com.dinely.app")
-	if dir == "" {
-		t.Fatal("no log folder")
+	if path == "" || dir == "" {
+		t.Fatal("no frontend path")
 	}
-	ta.logs.lines = nil
-	ta.logs.fetched = time.Time{}
-	ta.fetchLogs()
-	ta.waitFor(t, "lines from the file", func() bool {
-		return !ta.logs.loading && hasLogText(ta.logs.lines, "phone is ready")
-	})
+	_ = os.Remove(path)
+	if err := tt.Click("Frontend"); err != nil {
+		t.Fatal(err)
+	}
 	tt.Frame()
-	mustHave(t, tt, "phone is ready", "[redacted]")
+	if err := tt.Click("Open file"); err != nil {
+		t.Fatal(err)
+	}
+	if len(opened) != 0 {
+		t.Fatalf("opened a missing file: %v", opened)
+	}
+	if len(revealed) != 1 || revealed[0] != dir {
+		t.Fatalf("revealed %v, want %s", revealed, dir)
+	}
 }
 
-func TestFrontendUnavailableShowsAReason(t *testing.T) {
+func TestOpenFileAndOpenFolderButtons(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
-	tt := openPixelLogs(t, ta)
-	// Dinely's seed data includes a console line; Chatter has none, so the
-	// empty state can show the attach reason.
-	ta.selectLogApp("com.chatter.app", "Chatter", 0, false)
-	ta.api.SetFrontendStatus("pixel-9", driver.FrontendStatus{Reason: driver.FrontendNeedDebugging})
-	ta.logs.source = driver.LogSourceFrontend
-	ta.fetchLogs()
-	ta.waitFor(t, "the frontend reason", func() bool {
-		return ta.logs.appID == "com.chatter.app" && !ta.logs.loading && ta.logs.source.Normalize() == driver.LogSourceFrontend && len(ta.logs.shown()) == 0 && ta.logs.frontSt.Reason == driver.FrontendNeedDebugging
-	})
-	tt.Frame()
-	mustHave(t, tt, "WebView.setWebContentsDebuggingEnabled")
-}
-
-func TestRuntimeLogsFilterAndFolder(t *testing.T) {
-	ta := newTestApp(t, fakeapi.OnePhone)
-	ta.sync()
+	var opened, revealed []string
+	ta.openPath = func(p string) { opened = append(opened, p) }
+	ta.reveal = func(p string) { revealed = append(revealed, p) }
 	ta.sel = "pixel-9"
 	tt := mg.NewTester(ta.view, 1280, 820)
 	if err := tt.Click("More phone controls"); err != nil {
@@ -148,33 +198,18 @@ func TestRuntimeLogsFilterAndFolder(t *testing.T) {
 	if err := tt.Click("App logs"); err != nil {
 		t.Fatalf("no app logs: %v: %q", err, tt.Texts())
 	}
-	ta.waitFor(t, "the log lines", func() bool {
-		return ta.logs.appID == "com.dinely.app" && !ta.logs.loading && ta.logs.show && len(ta.logs.lines) >= 2
+	ta.waitFor(t, "the log pane", func() bool {
+		return ta.logs.appID == "com.dinely.app" && ta.logs.show && ta.logs.enabled
 	})
 	tt.Frame()
-	if hasText(tt, "s3cret-value") {
-		t.Fatalf("the password is on screen: %q", tt.Texts())
-	}
-	mustHave(t, tt, "Logs", "phone is ready", "[redacted]")
-	if err := tt.Click("Filter"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if err := tt.Click("Errors"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if hasText(tt, "phone is ready") {
-		t.Fatalf("info line stayed: %q", tt.Texts())
-	}
-	if !hasText(tt, "[redacted]") {
-		t.Fatalf("error line gone: %q", tt.Texts())
-	}
+	mustHave(t, tt, "Logs", "Open file", "Open folder", "Native")
+	mustNotHaveLiveLogList(t, tt)
 	if err := tt.Click("Open folder"); err != nil {
 		t.Fatalf("no Open folder: %v: %q", err, tt.Texts())
 	}
-	if ta.api.AppLogDir("pixel-9", "com.dinely.app") == "" {
-		t.Fatal("no log folder")
+	dir := ta.api.AppLogDir("pixel-9", "com.dinely.app")
+	if dir == "" || len(revealed) != 1 || revealed[0] != dir {
+		t.Fatalf("revealed %v, dir %s", revealed, dir)
 	}
 }
 
@@ -283,81 +318,108 @@ func TestPhoneAutoUnlockOverridesSafety(t *testing.T) {
 	}
 }
 
-func hasLogText(lines []driver.LogLine, text string) bool {
-	for _, l := range lines {
-		if strings.Contains(l.Text, text) {
-			return true
-		}
-	}
-	return false
-}
-
-func TestLogsShowOnlyTheSelectedApp(t *testing.T) {
+func TestLogsKeepASeparateFilePerApp(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
+	var opened []string
+	ta.openPath = func(p string) { opened = append(opened, p) }
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
-	if hasText(tt, "message from the other app") {
-		t.Fatalf("the other app's line is on screen: %q", tt.Texts())
+	dinely := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceNative)
+	chatter := ta.api.AppLogFile("pixel-9", "com.chatter.app", driver.LogSourceNative)
+	if dinely == "" || chatter == "" || dinely == chatter {
+		t.Fatalf("per-app files mixed: %q %q", dinely, chatter)
 	}
-	mustHave(t, tt, "phone is ready")
+	if filepath.Dir(dinely) == filepath.Dir(chatter) {
+		t.Fatalf("apps share a folder: %s", filepath.Dir(dinely))
+	}
+	ddata, err := os.ReadFile(dinely)
+	if err != nil || !strings.Contains(string(ddata), "phone is ready") {
+		t.Fatalf("Dinely file %v %q", err, ddata)
+	}
+	if strings.Contains(string(ddata), "message from the other app") {
+		t.Fatalf("Chatter's line is in Dinely's file: %q", ddata)
+	}
 	ta.selectLogApp("com.chatter.app", "Chatter", 0, false)
-	ta.fetchLogs()
-	ta.waitFor(t, "Chatter's log", func() bool {
-		return ta.logs.appID == "com.chatter.app" && !ta.logs.loading && hasLogText(ta.logs.lines, "message from the other app")
-	})
 	tt.Frame()
-	mustHave(t, tt, "message from the other app")
-	if hasText(tt, "phone is ready") || hasText(tt, "cart ready") {
-		t.Fatalf("Dinely's lines stayed after switching app: %q", tt.Texts())
+	if err := tt.Click("Open file"); err != nil {
+		t.Fatal(err)
+	}
+	if len(opened) != 1 || opened[0] != chatter {
+		t.Fatalf("opened %v, want %s", opened, chatter)
+	}
+	cdata, err := os.ReadFile(chatter)
+	if err != nil || !strings.Contains(string(cdata), "message from the other app") {
+		t.Fatalf("Chatter file %v %q", err, cdata)
+	}
+	if strings.Contains(string(cdata), "phone is ready") || strings.Contains(string(cdata), "cart ready") {
+		t.Fatalf("Dinely's lines are in Chatter's file: %q", cdata)
 	}
 }
 
 func TestLogsDefaultToNative(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
+	var opened []string
+	ta.openPath = func(p string) { opened = append(opened, p) }
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	if ta.logs.source.Normalize() != driver.LogSourceNative {
 		t.Fatalf("source %q, want native", ta.logs.source)
 	}
-	mustHave(t, tt, "Native", "phone is ready", "[redacted]")
-	if hasText(tt, "cart ready") {
-		t.Fatalf("a frontend line is on screen while native is selected: %q", tt.Texts())
+	mustHave(t, tt, "Native", "Open file")
+	mustNotHaveLiveLogList(t, tt)
+	if err := tt.Click("Open file"); err != nil {
+		t.Fatal(err)
 	}
-	shown := ta.logs.shown()
-	for _, l := range shown {
-		if strings.Contains(l.Text, "cart ready") {
-			t.Fatalf("shown includes frontend: %+v", shown)
-		}
+	if len(opened) != 1 || !strings.HasPrefix(filepath.Base(opened[0]), "native-") {
+		t.Fatalf("opened %v", opened)
 	}
 }
 
 func TestLogsSwitchFrontendAndNative(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
+	var opened []string
+	ta.openPath = func(p string) { opened = append(opened, p) }
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	if err := tt.Click("Frontend"); err != nil {
 		t.Fatalf("no Frontend button: %v: %q", err, tt.Texts())
 	}
-	ta.waitFor(t, "frontend lines", func() bool {
-		return ta.logs.source.Normalize() == driver.LogSourceFrontend && !ta.logs.loading && hasLogText(ta.logs.lines, "cart ready")
-	})
 	tt.Frame()
-	mustHave(t, tt, "cart ready")
-	if hasText(tt, "phone is ready") {
-		t.Fatalf("native lines stayed on Frontend: %q", tt.Texts())
+	if ta.logs.source.Normalize() != driver.LogSourceFrontend {
+		t.Fatalf("source %q", ta.logs.source)
+	}
+	if err := tt.Click("Open file"); err != nil {
+		t.Fatal(err)
+	}
+	if len(opened) != 1 || !strings.HasPrefix(filepath.Base(opened[0]), "frontend-") {
+		t.Fatalf("frontend opened %v", opened)
+	}
+	front := opened[0]
+	data, err := os.ReadFile(front)
+	if err != nil || !strings.Contains(string(data), "cart ready") {
+		t.Fatalf("frontend file %v %q", err, data)
+	}
+	if strings.Contains(string(data), "phone is ready") {
+		t.Fatalf("native line in frontend file: %q", data)
 	}
 	if err := tt.Click("Native"); err != nil {
 		t.Fatal(err)
 	}
-	ta.waitFor(t, "native lines", func() bool {
-		return ta.logs.source.Normalize() == driver.LogSourceNative && !ta.logs.loading && hasLogText(ta.logs.lines, "phone is ready")
-	})
 	tt.Frame()
-	mustHave(t, tt, "phone is ready", "[redacted]")
-	if hasText(tt, "cart ready") {
-		t.Fatalf("frontend line stayed on Native: %q", tt.Texts())
+	if err := tt.Click("Open file"); err != nil {
+		t.Fatal(err)
+	}
+	if len(opened) != 2 || !strings.HasPrefix(filepath.Base(opened[1]), "native-") {
+		t.Fatalf("native opened %v", opened)
+	}
+	ndata, err := os.ReadFile(opened[1])
+	if err != nil || !strings.Contains(string(ndata), "phone is ready") {
+		t.Fatalf("native file %v %q", err, ndata)
+	}
+	if strings.Contains(string(ndata), "cart ready") {
+		t.Fatalf("frontend line in native file: %q", ndata)
 	}
 }

@@ -2256,5 +2256,8 @@
   "phoneRuntimeLogsFrontendNeedWebInspector": "このiPhoneではWebインスペクタがオフです。「設定 > Safari > 詳細 > Webインスペクタ」をオンにしてから、スマホを再接続してください。",
   "phoneRuntimeLogsFrontendNeedInspectable": "このアプリには検査可能なWebViewがありません。iOS 16.4以降では、アプリがWKWebView.isInspectableを設定するか、Xcodeから入れた開発用ビルドである必要があります。",
   "phoneRuntimeLogsFrontendNoWebView": "このアプリは起動していないか、Pinkyが接続できるWebViewがありません。",
-  "phoneRuntimeLogsFrontendUnsupported": "このスマホではフロントエンドのログを利用できません。"
+  "phoneRuntimeLogsFrontendUnsupported": "このスマホではフロントエンドのログを利用できません。",
+  "phoneRuntimeLogsOpenFile": "ログファイルを開く",
+  "phoneRuntimeLogsNoFileYet": "今日のログファイルはまだありません。代わりにアプリのフォルダを開きました。",
+  "phoneRuntimeLogsOpenedLocalCopy": "ローカルのコピーを開きました。元のファイルは、スマホを接続しているコンピュータにあります。"
 }

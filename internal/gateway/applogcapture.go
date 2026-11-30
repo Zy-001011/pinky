@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -399,3 +400,40 @@ func viewMax(max int) int {
 }
 
 var errNoApp = fmt.Errorf("app logs: no app")
+
+// AppLogFile is today's file for one app and source on this computer.
+func (g *Gateway) AppLogFile(deviceID, appID string, source driver.LogSource) string {
+	if g.appLogs == nil || deviceID == "" || appID == "" {
+		return ""
+	}
+	return g.appLogs.File(deviceID, appID, source, time.Now())
+}
+
+// ReadAppLogFile returns the bytes of today's file for one app and
+// source, after ensuring a file-backed follow is running. A missing
+// file is not an error: data is nil and the path is still returned so
+// the caller can open the folder instead.
+func (g *Gateway) ReadAppLogFile(ctx context.Context, deviceID string, app driver.App, source driver.LogSource) (data []byte, path string, err error) {
+	if app.ID == "" {
+		return nil, "", errNoApp
+	}
+	if g.appLogs == nil {
+		return nil, "", fmt.Errorf("app logs: no data directory")
+	}
+	_ = g.EnsureAppLogCapture(ctx, deviceID, app)
+	if c := g.captureOf(deviceID); c != nil {
+		g.collectOnce(c)
+	}
+	path = g.AppLogFile(deviceID, app.ID, source)
+	if path == "" {
+		return nil, "", errNoApp
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, path, nil
+		}
+		return nil, path, err
+	}
+	return data, path, nil
+}

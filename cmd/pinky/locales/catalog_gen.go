@@ -37070,3 +37070,53 @@ func PhoneRuntimeLogsFrontendUnsupported() string {
 func (msgs Messages) PhoneRuntimeLogsFrontendUnsupported() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFrontendUnsupported", nil)
 }
+
+// PhoneRuntimeLogsOpenFile says "Open file"
+// in the language the app shows.
+//
+// The log pane button that opens today's log file for the selected app and
+// source in the default viewer.
+func PhoneRuntimeLogsOpenFile() string { return In(i18n.Locale()).PhoneRuntimeLogsOpenFile() }
+
+// PhoneRuntimeLogsOpenFile says "Open file"
+// in the language of msgs.
+//
+// The log pane button that opens today's log file for the selected app and
+// source in the default viewer.
+func (msgs Messages) PhoneRuntimeLogsOpenFile() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsOpenFile", nil)
+}
+
+// PhoneRuntimeLogsNoFileYet says "Today's log file is not there yet. Pinky opened the app's folder instead."
+// in the language the app shows.
+//
+// Toast when Open file is pressed but today's native or frontend file has
+// not been written yet.
+func PhoneRuntimeLogsNoFileYet() string { return In(i18n.Locale()).PhoneRuntimeLogsNoFileYet() }
+
+// PhoneRuntimeLogsNoFileYet says "Today's log file is not there yet. Pinky opened the app's folder instead."
+// in the language of msgs.
+//
+// Toast when Open file is pressed but today's native or frontend file has
+// not been written yet.
+func (msgs Messages) PhoneRuntimeLogsNoFileYet() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsNoFileYet", nil)
+}
+
+// PhoneRuntimeLogsOpenedLocalCopy says "Opened a local copy. The original file is on the computer that holds the phone."
+// in the language the app shows.
+//
+// Toast after Open file downloads today's log from another Pinky and opens
+// the local copy.
+func PhoneRuntimeLogsOpenedLocalCopy() string {
+	return In(i18n.Locale()).PhoneRuntimeLogsOpenedLocalCopy()
+}
+
+// PhoneRuntimeLogsOpenedLocalCopy says "Opened a local copy. The original file is on the computer that holds the phone."
+// in the language of msgs.
+//
+// Toast after Open file downloads today's log from another Pinky and opens
+// the local copy.
+func (msgs Messages) PhoneRuntimeLogsOpenedLocalCopy() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsOpenedLocalCopy", nil)
+}

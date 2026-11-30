@@ -68,6 +68,7 @@ func testHooks(t *testing.T, a *app) {
 	dir := t.TempDir()
 	a.exportTo = func() (string, error) { return dir, nil }
 	a.reveal = func(string) {}
+	a.openPath = func(string) {}
 }
 
 // sync reads the fake's views, as the event loop would, and runs what was

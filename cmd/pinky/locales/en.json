@@ -13497,5 +13497,17 @@
   "phoneRuntimeLogsFrontendUnsupported": "Frontend logs are not available on this phone.",
   "@phoneRuntimeLogsFrontendUnsupported": {
     "description": "Empty Frontend pane when the phone's driver has no real JS console source (for example a Simulator)."
+  },
+  "phoneRuntimeLogsOpenFile": "Open file",
+  "@phoneRuntimeLogsOpenFile": {
+    "description": "The log pane button that opens today's log file for the selected app and source in the default viewer."
+  },
+  "phoneRuntimeLogsNoFileYet": "Today's log file is not there yet. Pinky opened the app's folder instead.",
+  "@phoneRuntimeLogsNoFileYet": {
+    "description": "Toast when Open file is pressed but today's native or frontend file has not been written yet."
+  },
+  "phoneRuntimeLogsOpenedLocalCopy": "Opened a local copy. The original file is on the computer that holds the phone.",
+  "@phoneRuntimeLogsOpenedLocalCopy": {
+    "description": "Toast after Open file downloads today's log from another Pinky and opens the local copy."
   }
 }

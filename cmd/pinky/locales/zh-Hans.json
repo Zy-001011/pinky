@@ -2250,11 +2250,14 @@
   "wiFiTitle": "Wi-Fi 连接",
   "wiFiUse": "改用 Wi-Fi 连接…",
   "wiFiUseAgain": "重新启用 Wi-Fi 连接",
-  "phoneRuntimeLogsOpenFolder": "打开文件夹",
+  "phoneRuntimeLogsOpenFolder": "打开所在文件夹",
   "phoneRuntimeLogsStoredRemote": "这些日志会在持有这台手机的电脑上保留 3 天。",
   "phoneRuntimeLogsFrontendNeedDebugging": "没有可检查的 WebView。请使用调试版应用，或在应用中调用 WebView.setWebContentsDebuggingEnabled(true)，然后打开 WebView。",
   "phoneRuntimeLogsFrontendNeedWebInspector": "这台 iPhone 未打开网页检查器。请到“设置 > Safari > 高级 > 网页检查器”打开它，然后重新连接手机。",
   "phoneRuntimeLogsFrontendNeedInspectable": "此应用没有可检查的 WebView。在 iOS 16.4 及更高版本，应用需要设置 WKWebView.isInspectable，或使用 Xcode 安装的开发版。",
   "phoneRuntimeLogsFrontendNoWebView": "此应用未在运行，或没有 Pinky 可以连接的 WebView。",
-  "phoneRuntimeLogsFrontendUnsupported": "这台手机不支持前端日志。"
+  "phoneRuntimeLogsFrontendUnsupported": "这台手机不支持前端日志。",
+  "phoneRuntimeLogsOpenFile": "打开日志文件",
+  "phoneRuntimeLogsNoFileYet": "今天的日志文件还不存在，已打开该应用的文件夹。",
+  "phoneRuntimeLogsOpenedLocalCopy": "已打开本地副本。原始文件在连接手机的那台电脑上。"
 }

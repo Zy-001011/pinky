@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
@@ -253,4 +254,70 @@ func captureReq(ctx context.Context, mcpURL, token, deviceID string, q CaptureQu
 		return fmt.Errorf("remotepinky: %s", res.Status)
 	}
 	return nil
+}
+
+// FetchFile downloads today's log file for one app from the other Pinky,
+// at GET /logs/file?device=&app=&source=. A nil body with no error means
+// the file is not there yet (HTTP 204).
+func FetchFile(ctx context.Context, mcpURL, token, deviceID string, q LogQuery, client *http.Client) (name string, data []byte, err error) {
+	origin, err := Origin(mcpURL)
+	if err != nil {
+		return "", nil, err
+	}
+	if token == "" {
+		return "", nil, fmt.Errorf("remotepinky: no agent token")
+	}
+	if deviceID == "" {
+		return "", nil, fmt.Errorf("remotepinky: no device")
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	u, err := url.Parse(origin + mcp.FilePath)
+	if err != nil {
+		return "", nil, err
+	}
+	vals := url.Values{"device": {deviceID}}
+	if q.App != "" {
+		vals.Set("app", q.App)
+	}
+	if q.Source.Normalize() == driver.LogSourceFrontend {
+		vals.Set("source", string(driver.LogSourceFrontend))
+	}
+	u.RawQuery = vals.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := client.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if res.StatusCode == http.StatusNoContent {
+		return filenameOf(res, q), nil, nil
+	}
+	if res.StatusCode != http.StatusOK {
+		msg := string(body)
+		if msg == "" {
+			msg = res.Status
+		}
+		return "", nil, fmt.Errorf("remotepinky: %s", msg)
+	}
+	return filenameOf(res, q), body, nil
+}
+
+func filenameOf(res *http.Response, q LogQuery) string {
+	d := res.Header.Get("Content-Disposition")
+	const prefix = `filename="`
+	if i := strings.Index(d, prefix); i >= 0 {
+		rest := d[i+len(prefix):]
+		if j := strings.Index(rest, `"`); j >= 0 {
+			return rest[:j]
+		}
+	}
+	src := q.Source.Normalize().String()
+	return src + ".log"
 }

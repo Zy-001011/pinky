@@ -859,6 +859,24 @@ func (a *API) AppLogDir(deviceID, appID string) string {
 	return a.logStore.AppDir(deviceID, appID)
 }
 
+// AppLogFile is today's file for one app and source.
+func (a *API) AppLogFile(deviceID, appID string, source driver.LogSource) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.logStore == nil || deviceID == "" || appID == "" {
+		return ""
+	}
+	return a.logStore.File(deviceID, appID, source, time.Now())
+}
+
+// AppLogCaptureStopCount is how many times the person's file-backed
+// follow was stopped, for tests.
+func (a *API) AppLogCaptureStopCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.capStopped
+}
+
 // PersonAppLogs reads the persisted lines for the pane.
 func (a *API) PersonAppLogs(_ context.Context, deviceID string, q driver.LogQuery) (gateway.AppLogView, error) {
 	a.mu.Lock()
