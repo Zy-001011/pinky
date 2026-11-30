@@ -1290,11 +1290,11 @@
   "phoneRuntimeLogsResume": "再開",
   "phoneRuntimeLogsClear": "消去",
   "phoneRuntimeLogsNoApp": "ログを見るアプリを選択してください。",
-  "phoneRuntimeLogsFrontendEmpty": "このアプリの WebView / JavaScript コンソール行はまだありません。Android では、そのアプリの logcat にある Chromium CONSOLE または CordovaLog 行として出ます（通常はアプリが動いていて、WebView を検査できる必要があります）。iPhone では console.log は Safari の Web インスペクタにしか届かないことが多く、Pinky はそれに接続しません。アプリが自分のプロセスログに書いた JavaScript だけがここに出ます。",
+  "phoneRuntimeLogsFrontendEmpty": "JavaScriptコンソールのログはまだありません。Pinkyは、検査可能なWebViewにAndroidではChrome DevTools、iPhoneではSafariのWebインスペクタで接続します。",
   "phoneRuntimeLogsAppMeta": "{app} · {id}",
   "phoneRuntimeLogsAppMetaPid": "{app} · {id} · pid {pid}",
   "phoneRuntimeLogsCurrent": "{app}（前面）",
-    "phoneScreenLabel": "{phone} の画面",
+  "phoneScreenLabel": "{phone} の画面",
   "phoneScreenshotFailed": "スクリーンショットを保存できませんでした：{reason}",
   "phoneScreenshotName": "{phone} {date} {clock}",
   "phoneScreenshotSaved": "“{file}” を保存しました",
@@ -2249,5 +2249,12 @@
   "wiFiStoppedDesc": "{name} の Wi-Fi 接続が停止しました。スマホを再起動するとこうなります。一度ケーブルで接続し、「Wi-Fi 接続を再開」を選んでください。",
   "wiFiTitle": "Wi-Fi 接続",
   "wiFiUse": "Wi-Fi 接続に切り替え…",
-  "wiFiUseAgain": "Wi-Fi 接続を再開"
+  "wiFiUseAgain": "Wi-Fi 接続を再開",
+  "phoneRuntimeLogsOpenFolder": "フォルダを開く",
+  "phoneRuntimeLogsStoredRemote": "これらのログは、スマホを接続しているコンピュータに3日間保存されます。",
+  "phoneRuntimeLogsFrontendNeedDebugging": "検査可能なWebViewがありません。デバッグビルドを使うか、アプリでWebView.setWebContentsDebuggingEnabled(true)を呼び出したうえで、WebViewを開いてください。",
+  "phoneRuntimeLogsFrontendNeedWebInspector": "このiPhoneではWebインスペクタがオフです。「設定 > Safari > 詳細 > Webインスペクタ」をオンにしてから、スマホを再接続してください。",
+  "phoneRuntimeLogsFrontendNeedInspectable": "このアプリには検査可能なWebViewがありません。iOS 16.4以降では、アプリがWKWebView.isInspectableを設定するか、Xcodeから入れた開発用ビルドである必要があります。",
+  "phoneRuntimeLogsFrontendNoWebView": "このアプリは起動していないか、Pinkyが接続できるWebViewがありません。",
+  "phoneRuntimeLogsFrontendUnsupported": "このスマホではフロントエンドのログを利用できません。"
 }

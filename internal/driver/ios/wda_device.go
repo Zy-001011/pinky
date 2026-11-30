@@ -1272,7 +1272,13 @@ func (d *WDADevice) Close() error {
 	d.closeOnce.Do(func() {
 		d.trees.close()
 		d.idle.close()
-		d.StopAppLogs()
+		d.logs.stopAll()
+		d.procMu.Lock()
+		if d.procSvc != nil {
+			d.procSvc.Close()
+			d.procSvc = nil
+		}
+		d.procMu.Unlock()
 		d.rt.stop()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		d.c.deleteSession(ctx)

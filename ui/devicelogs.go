@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,14 +16,25 @@ import (
 	"github.com/DIYgod/pinky/internal/secret"
 )
 
-// A phone's app log, for the person: one selected app's process lines
-// (native by default, or that app's WebView / JS console), including a
-// phone held by another Pinky over Remote agents. Agents do not get this
-// view. Values that look like passwords or tokens are hidden before a
-// line is shown, copied or saved.
+// A phone's app log, for the person: one selected app's native process
+// lines (the default) or its WebView / JS console, including a phone
+// held by another Pinky over Remote agents. Lines are written to files
+// in Pinky's data folder as they arrive and kept for three days; the
+// pane tails those files. Agents do not get this view. Values that look
+// like passwords or tokens are hidden before a line is written.
 
 type appRuntimeLogger interface {
 	AppRuntimeLogs(ctx context.Context, deviceID string, q driver.LogQuery) (driver.LogResult, error)
+}
+
+type personAppLogger interface {
+	PersonAppLogs(ctx context.Context, deviceID string, q driver.LogQuery) (gateway.AppLogView, error)
+}
+
+type appLogCapturer interface {
+	StartAppLogCapture(ctx context.Context, deviceID string, app driver.App, follow bool) error
+	StopAppLogCapture(deviceID string)
+	AppLogDir(deviceID, appID string) string
 }
 
 type deviceAppLister interface {
@@ -33,10 +43,6 @@ type deviceAppLister interface {
 
 type foregroundAppReader interface {
 	ForegroundApp(ctx context.Context, deviceID string) (gateway.FrontApp, error)
-}
-
-type runtimeLogStopper interface {
-	StopRuntimeLogs(deviceID string)
 }
 
 // logsState is the log pane that shares the Tasks area. enabled means
@@ -57,8 +63,6 @@ type logsState struct {
 	appName    string
 	pid        int
 	follow     bool // follow the app in front; off once the person picks one
-	paused     bool
-	since      time.Time // after Clear, only newer lines
 	apps       []gateway.InstalledApp
 	frontID    string
 	frontName  string
@@ -69,6 +73,8 @@ type logsState struct {
 	fetched    time.Time
 	err        string
 	emptyHint  string
+	frontSt    driver.FrontendStatus
+	dir        string
 	seq        int
 }
 
@@ -124,8 +130,8 @@ func (a *app) startLogs(d gateway.DeviceView) {
 		id:         d.Info.ID,
 		name:       d.Info.Name,
 		platform:   d.Info.Platform,
-		live:       d.Info.Platform == driver.IOS,
 	}
+	a.startLogCapture(d.Info.ID, driver.App{}, true)
 	a.refreshLogContext()
 	a.fetchLogs()
 }
@@ -145,15 +151,30 @@ func (a *app) stopLogFollow(id string) {
 		return
 	}
 	if remote, ok := remotepinky.DecodeID(id); ok {
-		go a.stopRemoteLogs(remote)
+		go a.stopRemoteCapture(remote)
 		return
 	}
-	if s, ok := a.api.(runtimeLogStopper); ok {
-		s.StopRuntimeLogs(id)
+	if c, ok := a.api.(appLogCapturer); ok {
+		c.StopAppLogCapture(id)
 	}
 }
 
-func (a *app) stopRemoteLogs(remoteID string) {
+func (a *app) startLogCapture(id string, app driver.App, follow bool) {
+	if id == "" {
+		return
+	}
+	if remote, ok := remotepinky.DecodeID(id); ok {
+		go a.startRemoteCapture(remote, app, follow)
+		return
+	}
+	if c, ok := a.api.(appLogCapturer); ok {
+		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
+		defer cancel()
+		_ = c.StartAppLogCapture(ctx, id, app, follow)
+	}
+}
+
+func (a *app) startRemoteCapture(remoteID string, app driver.App, follow bool) {
 	store := a.secrets()
 	if !secret.Supported(store) {
 		return
@@ -164,7 +185,21 @@ func (a *app) stopRemoteLogs(remoteID string) {
 	if err != nil || token == "" {
 		return
 	}
-	_ = remotepinky.StopLogs(ctx, a.settings.RemotePinkyURL, token, remoteID, nil)
+	_ = remotepinky.StartCapture(ctx, a.settings.RemotePinkyURL, token, remoteID, remotepinky.CaptureQuery{App: app.ID, Follow: follow}, nil)
+}
+
+func (a *app) stopRemoteCapture(remoteID string) {
+	store := a.secrets()
+	if !secret.Supported(store) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
+	defer cancel()
+	token, err := secret.Get(ctx, store, secret.RemotePinkyTokenAccount)
+	if err != nil || token == "" {
+		return
+	}
+	_ = remotepinky.StopCapture(ctx, a.settings.RemotePinkyURL, token, remoteID, nil)
 }
 
 // openLogs is the ⋯ menu entry: it opens the log pane, not a dialog.
@@ -174,7 +209,7 @@ func (a *app) openLogs(d gateway.DeviceView) {
 
 func (a *app) fetchLogs() {
 	st := &a.logs
-	if !st.enabled || st.id == "" || st.paused {
+	if !st.enabled || st.id == "" {
 		return
 	}
 	if st.appID == "" {
@@ -182,16 +217,18 @@ func (a *app) fetchLogs() {
 		st.loading = false
 		return
 	}
-	st.loading = true
-	st.err = ""
-	st.emptyHint = ""
+	first := len(st.lines) == 0 && st.err == ""
+	if first {
+		st.loading = true
+	}
 	st.seq++
 	seq := st.seq
-	id, appID, since := st.id, st.appID, st.since
+	id, appID, source, name, follow := st.id, st.appID, st.source, st.appName, st.follow
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
 		defer cancel()
-		res, err := a.readLogs(ctx, id, appID, since)
+		a.startLogCapture(id, driver.App{ID: appID, Name: name}, follow)
+		view, err := a.readLogView(ctx, id, appID, source)
 		a.post(func() {
 			if !a.logs.enabled || a.logs.id != id || a.logs.appID != appID || a.logs.seq != seq {
 				return
@@ -199,18 +236,24 @@ func (a *app) fetchLogs() {
 			a.logs.loading = false
 			a.logs.fetched = time.Now()
 			if err != nil {
+				// Keep the lines already on screen; the files are the
+				// source of truth and a failed poll must not wipe them.
 				a.logs.err = locales.PhoneRuntimeLogsUnsupported(err.Error())
 				return
 			}
-			for i := range res.Lines {
-				res.Lines[i].Text = driver.RedactLogText(res.Lines[i].Text)
-				res.Lines[i].Tag = driver.RedactLogText(res.Lines[i].Tag)
+			a.logs.err = ""
+			for i := range view.Lines {
+				view.Lines[i].Text = driver.RedactLogText(view.Lines[i].Text)
+				view.Lines[i].Tag = driver.RedactLogText(view.Lines[i].Tag)
 			}
-			a.logs.lines = res.Lines
-			a.logs.dropped = res.Dropped
-			a.logs.live = res.Live || a.logs.platform == driver.IOS
+			a.logs.lines = view.Lines
+			a.logs.dropped = view.Dropped
+			a.logs.frontSt = view.Frontend
+			if view.Dir != "" {
+				a.logs.dir = view.Dir
+			}
 			if a.logs.pid == 0 {
-				a.logs.pid = lastLogPID(res.Lines)
+				a.logs.pid = lastLogPID(view.Lines)
 			}
 		})
 	}()
@@ -225,24 +268,28 @@ func lastLogPID(lines []driver.LogLine) int {
 	return 0
 }
 
-func (a *app) readLogs(ctx context.Context, id, appID string, since time.Time) (driver.LogResult, error) {
-	q := driver.LogQuery{App: driver.App{ID: appID, Name: a.logs.appName}, Since: since, Max: 2000}
+func (a *app) readLogView(ctx context.Context, id, appID string, source driver.LogSource) (gateway.AppLogView, error) {
+	q := driver.LogQuery{App: driver.App{ID: appID, Name: a.logs.appName}, Max: 5000, Source: source}
 	if remote, ok := remotepinky.DecodeID(id); ok {
 		store := a.secrets()
 		if !secret.Supported(store) {
-			return driver.LogResult{}, fmt.Errorf("%s", locales.PhoneRuntimeLogsNone())
+			return gateway.AppLogView{}, fmt.Errorf("%s", locales.PhoneRuntimeLogsNone())
 		}
 		token, err := secret.Get(ctx, store, secret.RemotePinkyTokenAccount)
 		if err != nil {
-			return driver.LogResult{}, err
+			return gateway.AppLogView{}, err
 		}
-		return remotepinky.Logs(ctx, a.settings.RemotePinkyURL, token, remote, remotepinky.LogQuery{App: appID}, nil)
+		return remotepinky.LogView(ctx, a.settings.RemotePinkyURL, token, remote, remotepinky.LogQuery{App: appID, Source: source}, nil)
+	}
+	if lg, ok := a.api.(personAppLogger); ok {
+		return lg.PersonAppLogs(ctx, id, q)
 	}
 	lg, ok := a.api.(appRuntimeLogger)
 	if !ok {
-		return driver.LogResult{}, fmt.Errorf("%s", locales.PhoneRuntimeLogsNone())
+		return gateway.AppLogView{}, fmt.Errorf("%s", locales.PhoneRuntimeLogsNone())
 	}
-	return lg.AppRuntimeLogs(ctx, id, q)
+	res, err := lg.AppRuntimeLogs(ctx, id, q)
+	return gateway.AppLogView{LogResult: res}, err
 }
 
 func (a *app) refreshLogContext() {
@@ -333,10 +380,11 @@ func (a *app) selectLogApp(id, name string, pid int, follow bool) {
 	if !same {
 		a.logs.lines = nil
 		a.logs.dropped = 0
-		a.logs.since = time.Time{}
 		a.logs.fetched = time.Time{}
 		a.logs.err = ""
 		a.logs.emptyHint = ""
+		a.logs.dir = ""
+		a.logs.frontSt = driver.FrontendStatus{}
 	}
 }
 
@@ -378,7 +426,7 @@ func formatLogLines(lines []driver.LogLine) string {
 // Tasks tab is showing.
 func (a *app) maybeRefreshLogs() {
 	st := &a.logs
-	if !st.enabled || st.loading || st.id == "" || st.paused {
+	if !st.enabled || st.loading || st.id == "" {
 		return
 	}
 	if st.fetched.IsZero() && st.appID == "" {
@@ -413,39 +461,15 @@ func (a *app) syncLogsToSelection() {
 	a.stopLogs()
 }
 
-// closeLogs kept the old dialog's name for callers that turn the feature
-// off. The pane is not a dialog.
 func (a *app) closeLogs() { a.stopLogs() }
 
 func (a *app) logsDialog(c *mg.Context) {
 	// Runtime logs live in the Tasks pane now.
 }
 
-func (a *app) copyShownLogs(c *mg.Context) {
-	lines := a.logs.shown()
-	if len(lines) == 0 {
-		a.toasts = append(a.toasts, locales.PhoneRuntimeLogsEmpty())
-		return
-	}
-	c.WriteClipboard(formatLogLines(lines))
-	a.toasts = append(a.toasts, locales.PhoneRuntimeLogsCopied())
-}
-
-func (a *app) clearShownLogs() {
-	st := &a.logs
-	st.lines = nil
-	st.dropped = 0
-	st.since = time.Now()
-	st.err = ""
-	st.emptyHint = ""
-}
-
 func (a *app) logsPanel(c *mg.Context) {
 	st := &a.logs
 	p := pal(c)
-	if st.live {
-		mg.Text(c, locales.PhoneRuntimeLogsLive()).FontSize(fsSmall).TextColor(p.ink2).LineHeight(1.4)
-	}
 	a.logsAppControls(c)
 	mg.Row(c).Gap(8).AlignItems(mg.Center).Wrap().Children(func() {
 		native := btnOpt{small: true}
@@ -456,10 +480,16 @@ func (a *app) logsPanel(c *mg.Context) {
 			front.kind = btnPrimary
 		}
 		if button(c.Key("log-source-native"), locales.PhoneRuntimeLogsNative(), native).Clicked() {
-			st.source = driver.LogSourceNative
+			if st.source.Normalize() != driver.LogSourceNative {
+				st.source = driver.LogSourceNative
+				a.fetchLogs()
+			}
 		}
 		if button(c.Key("log-source-frontend"), locales.PhoneRuntimeLogsFrontend(), front).Clicked() {
-			st.source = driver.LogSourceFrontend
+			if st.source.Normalize() != driver.LogSourceFrontend {
+				st.source = driver.LogSourceFrontend
+				a.fetchLogs()
+			}
 		}
 	})
 	mg.Row(c).Gap(8).AlignItems(mg.Center).Wrap().Children(func() {
@@ -469,22 +499,10 @@ func (a *app) logsPanel(c *mg.Context) {
 		}
 		if button(c.Key("log-follow"), locales.PhoneRuntimeLogsFollow(), follow).Clicked() {
 			st.follow = !st.follow
+			a.startLogCapture(st.id, driver.App{ID: st.appID, Name: st.appName}, st.follow)
 			if st.follow {
 				a.refreshLogContext()
 			}
-		}
-		pauseLabel := locales.PhoneRuntimeLogsPause()
-		if st.paused {
-			pauseLabel = locales.PhoneRuntimeLogsResume()
-		}
-		if button(c.Key("log-pause"), pauseLabel, btnOpt{small: true}).Clicked() {
-			st.paused = !st.paused
-			if !st.paused {
-				a.fetchLogs()
-			}
-		}
-		if button(c.Key("log-clear"), locales.PhoneRuntimeLogsClear(), btnOpt{small: true}).Clicked() {
-			a.clearShownLogs()
 		}
 		opt := btnOpt{small: true}
 		if st.filterOpen {
@@ -493,11 +511,8 @@ func (a *app) logsPanel(c *mg.Context) {
 		if button(c.Key("log-filter-toggle"), locales.PhoneRuntimeLogsFilter(), opt).Clicked() {
 			st.filterOpen = !st.filterOpen
 		}
-		if button(c.Key("log-copy"), locales.PhoneRuntimeLogsCopy(), btnOpt{small: true}).Clicked() {
-			a.copyShownLogs(c)
-		}
-		if button(c.Key("log-save"), locales.PhoneRuntimeLogsSave(), btnOpt{small: true}).Clicked() {
-			a.saveLogs(st.shown())
+		if button(c.Key("log-open-folder"), locales.PhoneRuntimeLogsOpenFolder(), btnOpt{small: true}).Clicked() {
+			a.openLogFolder()
 		}
 	})
 	if st.filterOpen {
@@ -534,7 +549,7 @@ func (a *app) logsPanel(c *mg.Context) {
 		body = locales.PhoneRuntimeLogsNoApp()
 	}
 	if st.source.Normalize() == driver.LogSourceFrontend && len(lines) == 0 && st.appID != "" && !st.loading && st.err == "" {
-		body = locales.PhoneRuntimeLogsFrontendEmpty()
+		body = frontendEmptyText(st.frontSt)
 	}
 	if st.loading && len(st.lines) == 0 && st.err == "" {
 		body = locales.PhoneRuntimeLogsLoading()
@@ -551,7 +566,7 @@ func (a *app) logsPanel(c *mg.Context) {
 	if st.err != "" {
 		mg.Text(c, st.err).FontSize(fsSmall).TextColor(p.red).Role(mg.RoleStatus)
 	}
-	if st.loading {
+	if st.loading && len(st.lines) == 0 {
 		spinner(c)
 	}
 }
@@ -633,48 +648,42 @@ func (st *logsState) appMeta() string {
 	return locales.PhoneRuntimeLogsAppMeta(name, st.appID)
 }
 
-// saveLogs writes the lines the pane is showing, already filtered, to
-// the Desktop (or the home folder). The text has had secrets that look
-// like passwords or tokens hidden.
-func (a *app) saveLogs(lines []driver.LogLine) {
+func frontendEmptyText(st driver.FrontendStatus) string {
+	switch st.Reason {
+	case driver.FrontendNeedDebugging:
+		return locales.PhoneRuntimeLogsFrontendNeedDebugging()
+	case driver.FrontendNeedWebInspector:
+		return locales.PhoneRuntimeLogsFrontendNeedWebInspector()
+	case driver.FrontendNeedInspectable:
+		return locales.PhoneRuntimeLogsFrontendNeedInspectable()
+	case driver.FrontendNoWebView:
+		return locales.PhoneRuntimeLogsFrontendNoWebView()
+	case driver.FrontendUnsupported:
+		return locales.PhoneRuntimeLogsFrontendUnsupported()
+	}
+	return locales.PhoneRuntimeLogsFrontendEmpty()
+}
+
+func (a *app) openLogFolder() {
 	st := &a.logs
-	if len(lines) == 0 {
+	if remotepinky.IsRemote(st.id) {
+		a.toasts = append(a.toasts, locales.PhoneRuntimeLogsStoredRemote())
+		return
+	}
+	dir := st.dir
+	if dir == "" {
+		if c, ok := a.api.(appLogCapturer); ok && st.id != "" && st.appID != "" {
+			dir = c.AppLogDir(st.id, st.appID)
+		}
+	}
+	if dir == "" {
 		a.toasts = append(a.toasts, locales.PhoneRuntimeLogsEmpty())
 		return
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "# Pinky app log\n# %s\n# %s %s\n# %s\n", st.name, nonEmpty(st.appName, st.appID), st.appID, time.Now().Format(time.RFC3339))
-	for _, l := range lines {
-		b.WriteString(formatLogLine(l))
-		b.WriteByte('\n')
+	_ = os.MkdirAll(dir, 0o700)
+	if a.reveal != nil {
+		a.reveal(dir)
+		return
 	}
-	text := b.String()
-	name := st.name
-	if st.appName != "" {
-		name = st.name + " " + st.appName
-	}
-	go func() {
-		dir, err := a.exportTo()
-		if err != nil || dir == "" {
-			reason := ""
-			if err != nil {
-				reason = err.Error()
-			}
-			a.post(func() { a.toasts = append(a.toasts, locales.PhoneRuntimeLogsSaveFailed(reason)) })
-			return
-		}
-		now := time.Now()
-		path := filepath.Join(dir, locales.PhoneRuntimeLogsFile(name, now.Format("2006-01-02"), now.Format("15.04.05"))+".log")
-		err = os.WriteFile(path, []byte(text), 0o644)
-		a.post(func() {
-			if err != nil {
-				a.toasts = append(a.toasts, locales.PhoneRuntimeLogsSaveFailed(err.Error()))
-				return
-			}
-			a.toasts = append(a.toasts, locales.PhoneRuntimeLogsSaved(filepath.Base(path)))
-			if a.reveal != nil {
-				a.reveal(path)
-			}
-		})
-	}()
+	a.toasts = append(a.toasts, dir)
 }

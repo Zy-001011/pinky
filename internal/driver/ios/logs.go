@@ -23,8 +23,10 @@ import (
 // An iPhone keeps no log history a computer can read back, short of an
 // archive of the whole system, so Pinky listens: the first AppLogs call
 // for an app starts a follower that streams the log of each of the app's
-// processes from os_trace_relay, asked for that process alone, until the
-// task ends (StopAppLogs). Other processes' lines never leave the phone.
+// processes from os_trace_relay, asked for that process alone. The
+// person's file-backed collector holds its own follow, so ending a task
+// (StopAppLogs) does not drop it. Other processes' lines never leave the
+// phone.
 // Crash reports come from crashreportcopymobile: the .ips files named
 // after the app's executable whose header names the app's bundle id, cut
 // down to their main parts.
@@ -517,10 +519,15 @@ func (f *appFollower) stop() {
 	f.wg.Wait()
 }
 
-// appLogs holds a phone's followers, one per app read in the task.
+// appLogs holds a phone's followers, one per app. A person's follow
+// (the Tasks pane) and an agent's phone_logs follow can share a
+// stream. StopAppLogs only ends the agent's hold, so ending a task
+// does not drop the person's collection or its file.
 type appLogs struct {
 	mu        sync.Mutex
 	followers map[string]*appFollower // by bundle id
+	person    map[string]int
+	agent     map[string]bool
 }
 
 // follower returns the app's follower, starting one in dir when there is
@@ -556,12 +563,98 @@ func (a *appLogs) launched(id string, pid int) {
 	f.poke()
 }
 
-// stopAll stops every follower (driver.LogListener).
+// stopAll stops every follower (the phone is closing).
 func (a *appLogs) stopAll() {
 	a.mu.Lock()
 	fs := a.followers
 	a.followers = nil
+	a.person, a.agent = nil, nil
 	a.mu.Unlock()
+	stopFollowers(fs)
+}
+
+// HoldPersonLogs implements driver.PersonLogRefs.
+func (a *appLogs) holdPerson(appID string) {
+	if appID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.person == nil {
+		a.person = map[string]int{}
+	}
+	a.person[appID]++
+}
+
+func (a *appLogs) releasePerson(appID string) {
+	if appID == "" {
+		return
+	}
+	a.mu.Lock()
+	var stop *appFollower
+	if a.person != nil {
+		n := a.person[appID] - 1
+		if n <= 0 {
+			delete(a.person, appID)
+		} else {
+			a.person[appID] = n
+		}
+	}
+	if (a.person == nil || a.person[appID] <= 0) && !a.agent[appID] {
+		if f := a.followers[appID]; f != nil {
+			delete(a.followers, appID)
+			stop = f
+		}
+	}
+	a.mu.Unlock()
+	if stop != nil {
+		stop.stop()
+	}
+}
+
+func (a *appLogs) hasPerson() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, n := range a.person {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *appLogs) holdAgent(appID string) {
+	if appID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.agent == nil {
+		a.agent = map[string]bool{}
+	}
+	a.agent[appID] = true
+}
+
+// stopAgents implements StopAppLogs: drop the task's holds and stop
+// followers the person is not also reading.
+func (a *appLogs) stopAgents() {
+	a.mu.Lock()
+	a.agent = nil
+	left := map[string]*appFollower{}
+	stop := map[string]*appFollower{}
+	for id, f := range a.followers {
+		if a.person[id] > 0 {
+			left[id] = f
+			continue
+		}
+		stop[id] = f
+	}
+	a.followers = left
+	a.mu.Unlock()
+	stopFollowers(stop)
+}
+
+func stopFollowers(fs map[string]*appFollower) {
 	var wg sync.WaitGroup
 	for _, f := range fs {
 		wg.Add(1)
@@ -655,7 +748,7 @@ func (p logPhone) devBuild(ctx context.Context, app driver.App) (bool, error) {
 }
 
 // AppLogs implements driver.AppLogger: the app's lines since the first
-// call for it in the task.
+// call for it (the person or a task).
 func (d *Device) AppLogs(ctx context.Context, q driver.LogQuery) (driver.LogResult, error) {
 	res, err := d.logPhone().appLogs(ctx, q)
 	return res, d.gone(err)
@@ -674,8 +767,14 @@ func (d *Device) DevBuild(ctx context.Context, app driver.App) (bool, error) {
 	return dev, d.gone(err)
 }
 
-// StopAppLogs implements driver.LogListener.
-func (d *Device) StopAppLogs() { d.logs.stopAll() }
+// StopAppLogs implements driver.LogListener: it ends the agent's
+// phone_logs follows and leaves a person's follow running.
+func (d *Device) StopAppLogs() { d.logs.stopAgents() }
+
+func (d *Device) HoldPersonLogs(appID string)    { d.logs.holdPerson(appID) }
+func (d *Device) ReleasePersonLogs(appID string) { d.logs.releasePerson(appID) }
+func (d *Device) HasPersonLogs() bool            { return d.logs.hasPerson() }
+func (d *Device) HoldAgentLogs(appID string)     { d.logs.holdAgent(appID) }
 
 func (d *Device) logPhone() logPhone {
 	l := d.link()
@@ -719,9 +818,13 @@ func (d *WDADevice) DevBuild(ctx context.Context, app driver.App) (bool, error) 
 	return p.devBuild(ctx, app)
 }
 
-// StopAppLogs implements driver.LogListener.
+// StopAppLogs implements driver.LogListener: it ends the agent's
+// phone_logs follows and leaves a person's follow running.
 func (d *WDADevice) StopAppLogs() {
-	d.logs.stopAll()
+	d.logs.stopAgents()
+	if d.logs.hasPerson() {
+		return
+	}
 	d.procMu.Lock()
 	if d.procSvc != nil {
 		d.procSvc.Close()
@@ -729,6 +832,11 @@ func (d *WDADevice) StopAppLogs() {
 	}
 	d.procMu.Unlock()
 }
+
+func (d *WDADevice) HoldPersonLogs(appID string)    { d.logs.holdPerson(appID) }
+func (d *WDADevice) ReleasePersonLogs(appID string) { d.logs.releasePerson(appID) }
+func (d *WDADevice) HasPersonLogs() bool            { return d.logs.hasPerson() }
+func (d *WDADevice) HoldAgentLogs(appID string)     { d.logs.holdAgent(appID) }
 
 func (d *WDADevice) logPhone() (logPhone, error) {
 	if d.entry.DeviceID == 0 {

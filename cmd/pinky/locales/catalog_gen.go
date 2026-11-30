@@ -22669,18 +22669,18 @@ func (msgs Messages) PhoneRuntimeLogsNoApp() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsNoApp", nil)
 }
 
-// PhoneRuntimeLogsFrontendEmpty says "No WebView / JavaScript console lines from this app yet. On Android they appear as Chromium CONSOLE or CordovaLog lin…"
+// PhoneRuntimeLogsFrontendEmpty says "No JavaScript console lines yet. Pinky attaches to an inspectable WebView through Chrome DevTools (Android) or Safari…"
 // in the language the app shows.
 //
-// The empty log pane on Frontend when the selected app has process logs but
-// none of them are WebView / JS console lines.
+// The empty Frontend pane when no console lines have arrived and there is
+// no more specific reason.
 func PhoneRuntimeLogsFrontendEmpty() string { return In(i18n.Locale()).PhoneRuntimeLogsFrontendEmpty() }
 
-// PhoneRuntimeLogsFrontendEmpty says "No WebView / JavaScript console lines from this app yet. On Android they appear as Chromium CONSOLE or CordovaLog lin…"
+// PhoneRuntimeLogsFrontendEmpty says "No JavaScript console lines yet. Pinky attaches to an inspectable WebView through Chrome DevTools (Android) or Safari…"
 // in the language of msgs.
 //
-// The empty log pane on Frontend when the selected app has process logs but
-// none of them are WebView / JS console lines.
+// The empty Frontend pane when no console lines have arrived and there is
+// no more specific reason.
 func (msgs Messages) PhoneRuntimeLogsFrontendEmpty() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFrontendEmpty", nil)
 }
@@ -36949,4 +36949,124 @@ func PhoneWindowShowInPinky() string { return In(i18n.Locale()).PhoneWindowShowI
 // in Pinky's main window.
 func (msgs Messages) PhoneWindowShowInPinky() string {
 	return Catalog.Format(msgs.locale, "phoneWindowShowInPinky", nil)
+}
+
+// PhoneRuntimeLogsOpenFolder says "Open folder"
+// in the language the app shows.
+//
+// The log pane button that reveals the selected app's log folder in Pinky's
+// data directory.
+func PhoneRuntimeLogsOpenFolder() string { return In(i18n.Locale()).PhoneRuntimeLogsOpenFolder() }
+
+// PhoneRuntimeLogsOpenFolder says "Open folder"
+// in the language of msgs.
+//
+// The log pane button that reveals the selected app's log folder in Pinky's
+// data directory.
+func (msgs Messages) PhoneRuntimeLogsOpenFolder() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsOpenFolder", nil)
+}
+
+// PhoneRuntimeLogsStoredRemote says "These logs are kept for 3 days on the computer that holds the phone."
+// in the language the app shows.
+//
+// Toast when the person asks to open the log folder of a phone held by
+// another Pinky over Remote agents.
+func PhoneRuntimeLogsStoredRemote() string { return In(i18n.Locale()).PhoneRuntimeLogsStoredRemote() }
+
+// PhoneRuntimeLogsStoredRemote says "These logs are kept for 3 days on the computer that holds the phone."
+// in the language of msgs.
+//
+// Toast when the person asks to open the log folder of a phone held by
+// another Pinky over Remote agents.
+func (msgs Messages) PhoneRuntimeLogsStoredRemote() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsStoredRemote", nil)
+}
+
+// PhoneRuntimeLogsFrontendNeedDebugging says "No inspectable WebView. Use a debug build, or call WebView.setWebContentsDebuggingEnabled(true) in the app, then open…"
+// in the language the app shows.
+//
+// Empty Frontend pane on Android when the app is running but has no
+// webview_devtools_remote socket.
+func PhoneRuntimeLogsFrontendNeedDebugging() string {
+	return In(i18n.Locale()).PhoneRuntimeLogsFrontendNeedDebugging()
+}
+
+// PhoneRuntimeLogsFrontendNeedDebugging says "No inspectable WebView. Use a debug build, or call WebView.setWebContentsDebuggingEnabled(true) in the app, then open…"
+// in the language of msgs.
+//
+// Empty Frontend pane on Android when the app is running but has no
+// webview_devtools_remote socket.
+func (msgs Messages) PhoneRuntimeLogsFrontendNeedDebugging() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFrontendNeedDebugging", nil)
+}
+
+// PhoneRuntimeLogsFrontendNeedWebInspector says "Web Inspector is off on this iPhone. Turn on Settings > Safari > Advanced > Web Inspector, then reconnect the phone."
+// in the language the app shows.
+//
+// Empty Frontend pane when the iPhone's Web Inspector setting is off.
+func PhoneRuntimeLogsFrontendNeedWebInspector() string {
+	return In(i18n.Locale()).PhoneRuntimeLogsFrontendNeedWebInspector()
+}
+
+// PhoneRuntimeLogsFrontendNeedWebInspector says "Web Inspector is off on this iPhone. Turn on Settings > Safari > Advanced > Web Inspector, then reconnect the phone."
+// in the language of msgs.
+//
+// Empty Frontend pane when the iPhone's Web Inspector setting is off.
+func (msgs Messages) PhoneRuntimeLogsFrontendNeedWebInspector() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFrontendNeedWebInspector", nil)
+}
+
+// PhoneRuntimeLogsFrontendNeedInspectable says "This app has no inspectable WebView. On iOS 16.4 or later the app must set WKWebView.isInspectable, or be a developme…"
+// in the language the app shows.
+//
+// Empty Frontend pane when Web Inspector is on but this app's WKWebView is
+// not inspectable.
+func PhoneRuntimeLogsFrontendNeedInspectable() string {
+	return In(i18n.Locale()).PhoneRuntimeLogsFrontendNeedInspectable()
+}
+
+// PhoneRuntimeLogsFrontendNeedInspectable says "This app has no inspectable WebView. On iOS 16.4 or later the app must set WKWebView.isInspectable, or be a developme…"
+// in the language of msgs.
+//
+// Empty Frontend pane when Web Inspector is on but this app's WKWebView is
+// not inspectable.
+func (msgs Messages) PhoneRuntimeLogsFrontendNeedInspectable() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFrontendNeedInspectable", nil)
+}
+
+// PhoneRuntimeLogsFrontendNoWebView says "This app is not running, or it has no WebView Pinky can attach to."
+// in the language the app shows.
+//
+// Empty Frontend pane when the selected app has no process Pinky can attach
+// a console to.
+func PhoneRuntimeLogsFrontendNoWebView() string {
+	return In(i18n.Locale()).PhoneRuntimeLogsFrontendNoWebView()
+}
+
+// PhoneRuntimeLogsFrontendNoWebView says "This app is not running, or it has no WebView Pinky can attach to."
+// in the language of msgs.
+//
+// Empty Frontend pane when the selected app has no process Pinky can attach
+// a console to.
+func (msgs Messages) PhoneRuntimeLogsFrontendNoWebView() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFrontendNoWebView", nil)
+}
+
+// PhoneRuntimeLogsFrontendUnsupported says "Frontend logs are not available on this phone."
+// in the language the app shows.
+//
+// Empty Frontend pane when the phone's driver has no real JS console source
+// (for example a Simulator).
+func PhoneRuntimeLogsFrontendUnsupported() string {
+	return In(i18n.Locale()).PhoneRuntimeLogsFrontendUnsupported()
+}
+
+// PhoneRuntimeLogsFrontendUnsupported says "Frontend logs are not available on this phone."
+// in the language of msgs.
+//
+// Empty Frontend pane when the phone's driver has no real JS console source
+// (for example a Simulator).
+func (msgs Messages) PhoneRuntimeLogsFrontendUnsupported() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsFrontendUnsupported", nil)
 }

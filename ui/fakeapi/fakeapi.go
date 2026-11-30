@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/DIYgod/pinky/internal/applogstore"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/screen"
@@ -89,6 +91,9 @@ type Options struct {
 	// HoldSetup keeps a phone ConnectPhone plugs in at "USB debugging is
 	// off" until FinishSetup, rather than for a few seconds at Speed.
 	HoldSetup bool
+	// DataDir, when set, is where app log files are written. Empty uses a
+	// temporary folder for the life of the API.
+	DataDir string
 }
 
 // Input is one input the person sent through the mirror.
@@ -157,6 +162,13 @@ type API struct {
 	vit *vitalsState // phones' battery and storage (vitals.go)
 
 	uw unlockWindows // unlock without asking (unlockwindow.go)
+
+	logStore   *applogstore.Store
+	capturing  map[string]driver.App // device id -> selected app
+	capFollow  map[string]bool
+	capFlushed map[string]int // app key -> how many scripted lines already written
+	capFront   map[string]driver.FrontendStatus
+	capStopped int
 }
 
 type device struct {
@@ -234,7 +246,16 @@ func New(opt Options) *API {
 		opt.Scenario = OnePhone
 	}
 	a := &API{opt: opt, subs: map[chan gateway.Event]struct{}{}, shotCache: map[string]image.Image{},
-		agents: defaultAgents(), mediaFiles: map[string]string{}, unrecorded: map[string]bool{}, keepDays: 30}
+		agents: defaultAgents(), mediaFiles: map[string]string{}, unrecorded: map[string]bool{}, keepDays: 30,
+		capturing: map[string]driver.App{}, capFollow: map[string]bool{}, capFlushed: map[string]int{},
+		capFront: map[string]driver.FrontendStatus{}}
+	root := opt.DataDir
+	if root == "" {
+		root, _ = os.MkdirTemp("", "pinky-fake-applogs-")
+	}
+	if st, err := applogstore.Open(root); err == nil {
+		a.logStore = st
+	}
 	a.history = seedHistory(opt.Now())
 	a.Play(opt.Scenario)
 	return a
@@ -687,7 +708,7 @@ func defaultOtherAppLogs() []driver.LogLine {
 func defaultAppLogMap() map[string][]driver.LogLine {
 	dinely := append(defaultRuntimeLogs(), defaultFrontendLog())
 	return map[string][]driver.LogLine{
-		defaultLogAppID:  dinely,
+		defaultLogAppID:   dinely,
 		"com.chatter.app": defaultOtherAppLogs(),
 	}
 }
@@ -721,6 +742,9 @@ func (a *API) AppendRuntimeLog(deviceID string, line driver.LogLine) error {
 		appID = defaultLogAppID
 	}
 	d.appLogs[appID] = append(d.appLogs[appID], line)
+	if _, ok := a.capturing[d.info.ID]; ok {
+		a.flushAppLogsLocked(d, appID)
+	}
 	return nil
 }
 
@@ -758,6 +782,129 @@ func (a *API) AppRuntimeLogs(_ context.Context, deviceID string, q driver.LogQue
 		}
 	}
 	return driver.LogResult{Lines: kept, Live: d.info.Platform == driver.IOS}, nil
+}
+
+func capKey(deviceID, appID string) string { return deviceID + "\x1f" + appID }
+
+func (a *API) flushAppLogsLocked(d *device, appID string) {
+	if a.logStore == nil || d == nil || appID == "" {
+		return
+	}
+	d.ensureAppLogs()
+	lines := d.appLogs[appID]
+	key := capKey(d.info.ID, appID)
+	already := a.capFlushed[key]
+	if already > len(lines) {
+		already = 0
+	}
+	var native, front []driver.LogLine
+	for _, l := range lines[already:] {
+		l.Text = driver.RedactLogText(l.Text)
+		l.Tag = driver.RedactLogText(l.Tag)
+		if driver.IsFrontendLog(l) {
+			front = append(front, l)
+		} else {
+			native = append(native, l)
+		}
+	}
+	a.capFlushed[key] = len(lines)
+	_ = a.logStore.Append(d.info.ID, appID, driver.LogSourceNative, native)
+	_ = a.logStore.Append(d.info.ID, appID, driver.LogSourceFrontend, front)
+	st := a.capFront[d.info.ID]
+	if len(front) > 0 || st.Available {
+		st.Available = true
+		st.Reason = ""
+	} else if st.Reason == "" {
+		st.Reason = driver.FrontendNeedDebugging
+	}
+	a.capFront[d.info.ID] = st
+}
+
+// StartAppLogCapture begins writing the selected app's lines to files.
+func (a *API) StartAppLogCapture(_ context.Context, deviceID string, app driver.App, follow bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.ensureAppLogs()
+	if app.ID == "" {
+		app = d.front
+	}
+	a.capturing[deviceID] = app
+	a.capFollow[deviceID] = follow
+	if app.ID != "" {
+		a.flushAppLogsLocked(d, app.ID)
+	}
+	return nil
+}
+
+// StopAppLogCapture ends the person's file-backed follow.
+func (a *API) StopAppLogCapture(deviceID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.capturing, deviceID)
+	delete(a.capFollow, deviceID)
+	a.capStopped++
+}
+
+// AppLogDir is the folder of one app's files.
+func (a *API) AppLogDir(deviceID, appID string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.logStore == nil || deviceID == "" || appID == "" {
+		return ""
+	}
+	return a.logStore.AppDir(deviceID, appID)
+}
+
+// PersonAppLogs reads the persisted lines for the pane.
+func (a *API) PersonAppLogs(_ context.Context, deviceID string, q driver.LogQuery) (gateway.AppLogView, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return gateway.AppLogView{}, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.logsErr != nil {
+		return gateway.AppLogView{}, d.logsErr
+	}
+	if q.App.ID == "" {
+		return gateway.AppLogView{}, fmt.Errorf("fakeapi: no app")
+	}
+	d.ensureAppLogs()
+	if _, ok := a.capturing[deviceID]; !ok {
+		a.capturing[deviceID] = q.App
+	}
+	a.flushAppLogsLocked(d, q.App.ID)
+	out := gateway.AppLogView{Frontend: a.capFront[deviceID]}
+	if a.logStore != nil {
+		out.Dir = a.logStore.AppDir(deviceID, q.App.ID)
+		lines, dropped, err := a.logStore.Read(deviceID, q.App.ID, q.Source, q.Since, q.Max)
+		if err != nil {
+			return out, err
+		}
+		var kept []driver.LogLine
+		for _, l := range lines {
+			if q.Keep(l) {
+				kept = append(kept, l)
+			}
+		}
+		out.Lines, out.Dropped = kept, dropped
+	}
+	out.Live = true
+	return out, nil
+}
+
+// SetFrontendStatus is for tests of the empty-state reason.
+func (a *API) SetFrontendStatus(deviceID string, st driver.FrontendStatus) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.capFront == nil {
+		a.capFront = map[string]driver.FrontendStatus{}
+	}
+	a.capFront[deviceID] = st
 }
 
 // DeviceApps lists the scripted apps on one phone, for the log pane.

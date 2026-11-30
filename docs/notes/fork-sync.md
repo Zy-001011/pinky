@@ -58,3 +58,7 @@ Remaining limits: an expired 7-day free-Apple-ID helper signature still needs re
 ## 2026-11-30 (app logs in the Tasks pane)
 
 - The Logs tab no longer shows the phone's whole system log. **Select app** shows only that app's lines (Android `logcat` by uid, iPhone process-filtered os_trace, not syslog_relay). It defaults to the app in front when known, with **Follow current**. **Native** (原生, default) is the app's process log; **Frontend** (前端) is that app's WebView / JS console lines already present in the same process log (Chromium CONSOLE / CordovaLog on Android; JavaScriptCore / WebKit Console on an iPhone when they appear). Hide-without-unload, the 2000-line cap, Filter, and Copy are unchanged. Remote agents accept `GET /logs?device=&app=&source=` and `GET /apps?device=`. Official was not merged.
+
+## 2026-11-30 (file-backed app logs, real frontend consoles)
+
+- The Logs tab writes each app's native and frontend lines to files under Pinky's data directory (`app-logs/`), keeps them for 3 days, and tails the files. Collection no longer depends on a running task; ending `phone_logs` does not stop the person's follow. Copy, Save, Clear and Pause are gone; Open folder remains. Frontend attaches Android WebView CDP (`webview_devtools_remote_*`) and iOS Safari Web Inspector when the device allows it, with a clear empty state when it does not. Remote agents add `POST`/`DELETE /logs/capture`. Official was not merged.

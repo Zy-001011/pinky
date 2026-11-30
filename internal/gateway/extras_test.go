@@ -32,6 +32,11 @@ type extraDev struct {
 	appLogs        map[string][]driver.LogLine
 	front          driver.App
 	frontPID       int
+	personLogs     map[string]int
+	agentLogs      map[string]bool
+	stopAgents     int
+	frontConsole   map[string][]driver.LogLine
+	frontReason    string
 	screenOn       bool
 	wakes          int
 	files          map[string]memFile
@@ -148,7 +153,6 @@ func (x *extraDev) AppLogs(_ context.Context, q driver.LogQuery) (driver.LogResu
 func (x *extraDev) AppCrashes(context.Context, driver.LogQuery) ([]driver.CrashReport, error) {
 	return nil, nil
 }
-
 
 func (x *extraDev) ForegroundApp(context.Context) (driver.App, int, error) {
 	x.mu.Lock()
@@ -281,6 +285,79 @@ var (
 
 // newExtraGateway runs a gateway on one extraDev, with history in a
 // temporary folder.
+
+func (x *extraDev) HoldPersonLogs(appID string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.personLogs == nil {
+		x.personLogs = map[string]int{}
+	}
+	x.personLogs[appID]++
+}
+
+func (x *extraDev) ReleasePersonLogs(appID string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.personLogs == nil {
+		return
+	}
+	n := x.personLogs[appID] - 1
+	if n <= 0 {
+		delete(x.personLogs, appID)
+		return
+	}
+	x.personLogs[appID] = n
+}
+
+func (x *extraDev) HasPersonLogs() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for _, n := range x.personLogs {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (x *extraDev) HoldAgentLogs(appID string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.agentLogs == nil {
+		x.agentLogs = map[string]bool{}
+	}
+	x.agentLogs[appID] = true
+}
+
+func (x *extraDev) StopAppLogs() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.stopAgents++
+	x.agentLogs = nil
+	if len(x.personLogs) == 0 {
+		// A task-ended stop must not wipe the scripted lines the person's
+		// capture still reads.
+	}
+}
+
+func (x *extraDev) WatchFrontendConsole(_ context.Context, app driver.App, emit func(driver.LogLine)) (driver.FrontendStatus, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.frontReason != "" {
+		return driver.FrontendStatus{Reason: x.frontReason}, nil
+	}
+	lines := x.frontConsole[app.ID]
+	if len(lines) == 0 {
+		return driver.FrontendStatus{Reason: driver.FrontendNeedDebugging}, nil
+	}
+	if emit != nil {
+		for _, l := range lines {
+			emit(l)
+		}
+	}
+	return driver.FrontendStatus{Available: true}, nil
+}
+
 func newExtraGateway(t *testing.T, x *extraDev, opts ...func(*Options)) *Gateway {
 	t.Helper()
 	pol := testPolicy(t)

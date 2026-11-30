@@ -13,8 +13,8 @@ import (
 type LogSource string
 
 const (
-	LogSourceNative    LogSource = "native"
-	LogSourceFrontend  LogSource = "frontend"
+	LogSourceNative   LogSource = "native"
+	LogSourceFrontend LogSource = "frontend"
 )
 
 // Normalize reports native when s is empty or unknown.
@@ -23,6 +23,14 @@ func (s LogSource) Normalize() LogSource {
 		return LogSourceFrontend
 	}
 	return LogSourceNative
+}
+
+// String is "native" or "frontend", for file names and the API.
+func (s LogSource) String() string {
+	if s.Normalize() == LogSourceFrontend {
+		return string(LogSourceFrontend)
+	}
+	return string(LogSourceNative)
 }
 
 // IsFrontendLog reports whether a line of the app's own process log is a
@@ -34,8 +42,8 @@ func (s LogSource) Normalize() LogSource {
 //
 // iPhone: JavaScriptCore, a WebKit Console category, Cordova's logger,
 // or a CONSOLE(...) message in the process log. console.log often goes
-// only to Safari Web Inspector, which Pinky does not attach; those
-// lines never appear here.
+// only to Safari Web Inspector; those lines are collected by the
+// frontend inspector when it can attach, not by this process-log check.
 func IsFrontendLog(l LogLine) bool {
 	tag := strings.ToLower(strings.TrimSpace(l.Tag))
 	text := l.Text
@@ -98,9 +106,10 @@ func isConsoleCategory(cat string) bool {
 }
 
 // Keep reports whether a line belongs to the requested source.
-// Frontend keeps only JS / WebView console lines of the app. Native
-// keeps the app's other process lines and leaves those console lines
-// to Frontend, so the two pane buttons are a true split.
+// Frontend keeps only JS / WebView console lines of the app (including
+// process-log console lines stored in the frontend file). Native keeps
+// the app's other process lines and leaves those console lines to
+// Frontend, so the two pane buttons are a true split.
 func (s LogSource) Keep(l LogLine) bool {
 	front := IsFrontendLog(l)
 	if s.Normalize() == LogSourceFrontend {
@@ -122,4 +131,3 @@ func FilterSource(lines []LogLine, src LogSource) []LogLine {
 	}
 	return out
 }
-

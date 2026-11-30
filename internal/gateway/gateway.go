@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DIYgod/pinky/internal/applogstore"
 	"github.com/DIYgod/pinky/internal/approval"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/history"
@@ -137,6 +138,8 @@ type Gateway struct {
 	log       *slog.Logger
 	policy    *policy.Engine
 	store     *history.Store // nil without DataDir
+	appLogs   *applogstore.Store
+	captures  *logCaptures
 	approvals *approval.Center
 	rec       *recorder
 
@@ -280,6 +283,11 @@ func New(o Options) (*Gateway, error) {
 		g.loadRemoved()
 		g.loadKnown()
 		g.loadPaused()
+		if st, err := applogstore.Open(filepath.Join(filepath.Clean(o.DataDir), applogstore.DirName)); err != nil {
+			g.log.Warn("app logs: store", "err", err)
+		} else {
+			g.appLogs = st
+		}
 	}
 	g.approvals = approval.New(approval.Options{
 		Timeout:  o.ApprovalTimeout,
@@ -288,6 +296,7 @@ func New(o Options) (*Gateway, error) {
 	})
 	g.rec = newRecorder(g.log)
 	g.initCapture()
+	g.captures = newLogCaptures(g)
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 
 	ctx, cancel := context.WithTimeout(g.ctx, 10*time.Second)
@@ -325,6 +334,7 @@ func (g *Gateway) Close() error {
 	g.mu.Unlock()
 	// The proxy stops and the phones' proxy settings go back, while the
 	// providers still reach the phones.
+	g.stopAppLogCaptures()
 	g.stopCapture()
 	g.approvals.Close()
 	g.cancel()

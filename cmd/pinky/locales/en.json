@@ -8520,7 +8520,7 @@
       }
     }
   },
-    "phoneRuntimeLogsNative": "Native",
+  "phoneRuntimeLogsNative": "Native",
   "@phoneRuntimeLogsNative": {
     "description": "The log pane button for the selected app's native process log (Java/Kotlin, ObjC/Swift, logcat or os_log). This is the default."
   },
@@ -8552,32 +8552,50 @@
   "@phoneRuntimeLogsNoApp": {
     "description": "The empty log pane when no app has been chosen yet and the app in front is not known."
   },
-  "phoneRuntimeLogsFrontendEmpty": "No WebView / JavaScript console lines from this app yet. On Android they appear as Chromium CONSOLE or CordovaLog lines in the app's logcat (the app usually has to be running, and the WebView inspectable). On an iPhone, console.log often goes only to Safari Web Inspector, which Pinky does not attach; only JavaScript that the app writes into its own process log is shown.",
+  "phoneRuntimeLogsFrontendEmpty": "No JavaScript console lines yet. Pinky attaches to an inspectable WebView through Chrome DevTools (Android) or Safari Web Inspector (iPhone).",
   "@phoneRuntimeLogsFrontendEmpty": {
-    "description": "The empty log pane on Frontend when the selected app has process logs but none of them are WebView / JS console lines."
+    "description": "The empty Frontend pane when no console lines have arrived and there is no more specific reason."
   },
   "phoneRuntimeLogsAppMeta": "{app} · {id}",
   "@phoneRuntimeLogsAppMeta": {
     "description": "The line under the log pane naming the selected app and its package or bundle id, when no pid is known.",
     "placeholders": {
-      "app": {"type": "String", "example": "Dinely"},
-      "id": {"type": "String", "example": "com.dinely.app"}
+      "app": {
+        "type": "String",
+        "example": "Dinely"
+      },
+      "id": {
+        "type": "String",
+        "example": "com.dinely.app"
+      }
     }
   },
   "phoneRuntimeLogsAppMetaPid": "{app} · {id} · pid {pid}",
   "@phoneRuntimeLogsAppMetaPid": {
     "description": "The line under the log pane naming the selected app, its package or bundle id, and the current process id.",
     "placeholders": {
-      "app": {"type": "String", "example": "Dinely"},
-      "id": {"type": "String", "example": "com.dinely.app"},
-      "pid": {"type": "int", "example": "1234"}
+      "app": {
+        "type": "String",
+        "example": "Dinely"
+      },
+      "id": {
+        "type": "String",
+        "example": "com.dinely.app"
+      },
+      "pid": {
+        "type": "int",
+        "example": "1234"
+      }
     }
   },
   "phoneRuntimeLogsCurrent": "{app} (current)",
   "@phoneRuntimeLogsCurrent": {
     "description": "The Select app option for the app currently in front.",
     "placeholders": {
-      "app": {"type": "String", "example": "Dinely"}
+      "app": {
+        "type": "String",
+        "example": "Dinely"
+      }
     }
   },
   "phoneScreenLabel": "{phone} screen",
@@ -13451,5 +13469,33 @@
   "phoneWindowShowInPinky": "Show in Pinky",
   "@phoneWindowShowInPinky": {
     "description": "Button in a phone's own window while the phone shows no live screen (offline, paused, connecting, waiting for a step): opens the phone's page in Pinky's main window."
+  },
+  "phoneRuntimeLogsOpenFolder": "Open folder",
+  "@phoneRuntimeLogsOpenFolder": {
+    "description": "The log pane button that reveals the selected app's log folder in Pinky's data directory."
+  },
+  "phoneRuntimeLogsStoredRemote": "These logs are kept for 3 days on the computer that holds the phone.",
+  "@phoneRuntimeLogsStoredRemote": {
+    "description": "Toast when the person asks to open the log folder of a phone held by another Pinky over Remote agents."
+  },
+  "phoneRuntimeLogsFrontendNeedDebugging": "No inspectable WebView. Use a debug build, or call WebView.setWebContentsDebuggingEnabled(true) in the app, then open the WebView.",
+  "@phoneRuntimeLogsFrontendNeedDebugging": {
+    "description": "Empty Frontend pane on Android when the app is running but has no webview_devtools_remote socket."
+  },
+  "phoneRuntimeLogsFrontendNeedWebInspector": "Web Inspector is off on this iPhone. Turn on Settings > Safari > Advanced > Web Inspector, then reconnect the phone.",
+  "@phoneRuntimeLogsFrontendNeedWebInspector": {
+    "description": "Empty Frontend pane when the iPhone's Web Inspector setting is off."
+  },
+  "phoneRuntimeLogsFrontendNeedInspectable": "This app has no inspectable WebView. On iOS 16.4 or later the app must set WKWebView.isInspectable, or be a development build from Xcode.",
+  "@phoneRuntimeLogsFrontendNeedInspectable": {
+    "description": "Empty Frontend pane when Web Inspector is on but this app's WKWebView is not inspectable."
+  },
+  "phoneRuntimeLogsFrontendNoWebView": "This app is not running, or it has no WebView Pinky can attach to.",
+  "@phoneRuntimeLogsFrontendNoWebView": {
+    "description": "Empty Frontend pane when the selected app has no process Pinky can attach a console to."
+  },
+  "phoneRuntimeLogsFrontendUnsupported": "Frontend logs are not available on this phone.",
+  "@phoneRuntimeLogsFrontendUnsupported": {
+    "description": "Empty Frontend pane when the phone's driver has no real JS console source (for example a Simulator)."
   }
 }

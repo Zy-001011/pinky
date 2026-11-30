@@ -101,7 +101,7 @@ func (d *WDADevice) AgentWorking(on bool) {
 func (d *WDADevice) restIfIdle(now time.Time) bool {
 	w := &d.idle
 	ours := d.run != nil || d.leftover != ""
-	if !ours || d.entry.Properties.SerialNumber == "" || w.working.Load() || !d.inputMu.TryLock() {
+	if !ours || d.entry.Properties.SerialNumber == "" || w.working.Load() || d.HasPersonLogs() || !d.inputMu.TryLock() {
 		return false
 	}
 	defer d.inputMu.Unlock()

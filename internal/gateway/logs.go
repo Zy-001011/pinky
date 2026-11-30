@@ -190,6 +190,9 @@ func (s *Session) Logs(ctx context.Context, req LogsRequest) *Result {
 	g.mu.Lock()
 	l.logsRead = true
 	g.mu.Unlock()
+	if r, ok := dev.(driver.AgentLogRefs); ok {
+		r.HoldAgentLogs(app.ID)
+	}
 	lr, err := lg.AppLogs(ctx, q)
 	if err != nil {
 		res := g.filesError(l, err)

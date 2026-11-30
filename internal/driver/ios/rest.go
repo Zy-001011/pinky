@@ -174,7 +174,7 @@ func (d *Device) reconnectAX() {
 // restIdle (see above). It never waits for a lock another call holds: such
 // a call is a use. It reports whether the device now rests.
 func (d *Device) restIfIdle(now time.Time) bool {
-	if d.working.Load() || !d.wakeMu.TryLock() {
+	if d.working.Load() || d.HasPersonLogs() || !d.wakeMu.TryLock() {
 		return false
 	}
 	defer d.wakeMu.Unlock()

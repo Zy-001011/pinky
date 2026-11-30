@@ -1290,11 +1290,11 @@
   "phoneRuntimeLogsResume": "继续",
   "phoneRuntimeLogsClear": "清除",
   "phoneRuntimeLogsNoApp": "请选择一个应用，查看它的日志。",
-  "phoneRuntimeLogsFrontendEmpty": "这个应用还没有前端（WebView / JavaScript 控制台）日志。在安卓上，它们会出现在该应用 logcat 里的 Chromium CONSOLE 或 CordovaLog 行（通常需要应用正在运行，且 WebView 可调试）。在 iPhone 上，console.log 往往只进入 Safari Web 检查器，Pinky 不会连接它；只有应用写进自己进程日志的 JS 才会显示在这里。",
+  "phoneRuntimeLogsFrontendEmpty": "还没有 JavaScript 控制台日志。Pinky 会通过 Chrome DevTools（安卓）或 Safari 网页检查器（iPhone）连接可检查的 WebView。",
   "phoneRuntimeLogsAppMeta": "{app} · {id}",
   "phoneRuntimeLogsAppMetaPid": "{app} · {id} · pid {pid}",
   "phoneRuntimeLogsCurrent": "{app}（当前）",
-    "phoneScreenLabel": "{phone} 的屏幕",
+  "phoneScreenLabel": "{phone} 的屏幕",
   "phoneScreenshotFailed": "无法保存截图：{reason}",
   "phoneScreenshotName": "{phone} {date} {clock}",
   "phoneScreenshotSaved": "已保存“{file}”",
@@ -2249,5 +2249,12 @@
   "wiFiStoppedDesc": "{name} 的 Wi-Fi 连接已停止，手机重启后就会这样。插一次线，再点“重新启用 Wi-Fi 连接”即可恢复。",
   "wiFiTitle": "Wi-Fi 连接",
   "wiFiUse": "改用 Wi-Fi 连接…",
-  "wiFiUseAgain": "重新启用 Wi-Fi 连接"
+  "wiFiUseAgain": "重新启用 Wi-Fi 连接",
+  "phoneRuntimeLogsOpenFolder": "打开文件夹",
+  "phoneRuntimeLogsStoredRemote": "这些日志会在持有这台手机的电脑上保留 3 天。",
+  "phoneRuntimeLogsFrontendNeedDebugging": "没有可检查的 WebView。请使用调试版应用，或在应用中调用 WebView.setWebContentsDebuggingEnabled(true)，然后打开 WebView。",
+  "phoneRuntimeLogsFrontendNeedWebInspector": "这台 iPhone 未打开网页检查器。请到“设置 > Safari > 高级 > 网页检查器”打开它，然后重新连接手机。",
+  "phoneRuntimeLogsFrontendNeedInspectable": "此应用没有可检查的 WebView。在 iOS 16.4 及更高版本，应用需要设置 WKWebView.isInspectable，或使用 Xcode 安装的开发版。",
+  "phoneRuntimeLogsFrontendNoWebView": "此应用未在运行，或没有 Pinky 可以连接的 WebView。",
+  "phoneRuntimeLogsFrontendUnsupported": "这台手机不支持前端日志。"
 }

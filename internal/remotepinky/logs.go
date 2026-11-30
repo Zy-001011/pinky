@@ -20,58 +20,18 @@ type LogQuery struct {
 	Source driver.LogSource
 }
 
+// CaptureQuery starts a file-backed follow on the other Pinky.
+type CaptureQuery struct {
+	App    string
+	Follow bool
+}
+
 // Logs reads the other Pinky's log for one app on a phone it holds, at
 // GET /logs?device=&app=&source=, with the agent token as a bearer token.
 // The phone id is the one on that computer, not the remote: prefixed id.
 func Logs(ctx context.Context, mcpURL, token, deviceID string, q LogQuery, client *http.Client) (driver.LogResult, error) {
-	origin, err := Origin(mcpURL)
-	if err != nil {
-		return driver.LogResult{}, err
-	}
-	if token == "" {
-		return driver.LogResult{}, fmt.Errorf("remotepinky: no agent token")
-	}
-	if deviceID == "" {
-		return driver.LogResult{}, fmt.Errorf("remotepinky: no device")
-	}
-	if client == nil {
-		client = http.DefaultClient
-	}
-	u, err := url.Parse(origin + mcp.LogsPath)
-	if err != nil {
-		return driver.LogResult{}, err
-	}
-	vals := url.Values{"device": {deviceID}}
-	if q.App != "" {
-		vals.Set("app", q.App)
-	}
-	if q.Source.Normalize() == driver.LogSourceFrontend {
-		vals.Set("source", string(driver.LogSourceFrontend))
-	}
-	u.RawQuery = vals.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return driver.LogResult{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	res, err := client.Do(req)
-	if err != nil {
-		return driver.LogResult{}, err
-	}
-	defer res.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
-	if res.StatusCode != http.StatusOK {
-		msg := string(body)
-		if msg == "" {
-			msg = res.Status
-		}
-		return driver.LogResult{}, fmt.Errorf("remotepinky: %s", msg)
-	}
-	var out driver.LogResult
-	if err := json.Unmarshal(body, &out); err != nil {
-		return driver.LogResult{}, fmt.Errorf("remotepinky: reading the log: %w", err)
-	}
-	return out, nil
+	res, _, err := logsRaw(ctx, mcpURL, token, deviceID, q, client)
+	return res, err
 }
 
 // StopLogs ends the other Pinky's runtime log follow for that phone,
@@ -148,9 +108,15 @@ func Apps(ctx context.Context, mcpURL, token, deviceID string, client *http.Clie
 		return AppsResult{}, fmt.Errorf("remotepinky: %s", msg)
 	}
 	var doc struct {
-		Apps    []struct{ ID, Name string; System bool } `json:"apps"`
-		Current *struct{ ID, Name string; System bool }  `json:"current"`
-		PID     int                                      `json:"pid"`
+		Apps []struct {
+			ID, Name string
+			System   bool
+		} `json:"apps"`
+		Current *struct {
+			ID, Name string
+			System   bool
+		} `json:"current"`
+		PID int `json:"pid"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return AppsResult{}, fmt.Errorf("remotepinky: reading the apps: %w", err)
@@ -163,4 +129,128 @@ func Apps(ctx context.Context, mcpURL, token, deviceID string, client *http.Clie
 		out.Current = gateway.InstalledApp{ID: doc.Current.ID, Name: doc.Current.Name, System: doc.Current.System}
 	}
 	return out, nil
+}
+
+// LogView is GET /logs with the frontend attach status from the computer
+// that holds the phone.
+func LogView(ctx context.Context, mcpURL, token, deviceID string, q LogQuery, client *http.Client) (gateway.AppLogView, error) {
+	res, raw, err := logsRaw(ctx, mcpURL, token, deviceID, q, client)
+	if err != nil {
+		return gateway.AppLogView{}, err
+	}
+	out := gateway.AppLogView{LogResult: res}
+	var extra struct {
+		FrontendAvailable bool   `json:"frontend_available"`
+		FrontendReason    string `json:"frontend_reason"`
+	}
+	if err := json.Unmarshal(raw, &extra); err == nil {
+		out.Frontend = driver.FrontendStatus{Available: extra.FrontendAvailable, Reason: extra.FrontendReason}
+	}
+	return out, nil
+}
+
+func logsRaw(ctx context.Context, mcpURL, token, deviceID string, q LogQuery, client *http.Client) (driver.LogResult, []byte, error) {
+	origin, err := Origin(mcpURL)
+	if err != nil {
+		return driver.LogResult{}, nil, err
+	}
+	if token == "" {
+		return driver.LogResult{}, nil, fmt.Errorf("remotepinky: no agent token")
+	}
+	if deviceID == "" {
+		return driver.LogResult{}, nil, fmt.Errorf("remotepinky: no device")
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	u, err := url.Parse(origin + mcp.LogsPath)
+	if err != nil {
+		return driver.LogResult{}, nil, err
+	}
+	vals := url.Values{"device": {deviceID}}
+	if q.App != "" {
+		vals.Set("app", q.App)
+	}
+	if q.Source.Normalize() == driver.LogSourceFrontend {
+		vals.Set("source", string(driver.LogSourceFrontend))
+	}
+	u.RawQuery = vals.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return driver.LogResult{}, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := client.Do(req)
+	if err != nil {
+		return driver.LogResult{}, nil, err
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	if res.StatusCode != http.StatusOK {
+		msg := string(body)
+		if msg == "" {
+			msg = res.Status
+		}
+		return driver.LogResult{}, body, fmt.Errorf("remotepinky: %s", msg)
+	}
+	var out driver.LogResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return driver.LogResult{}, body, fmt.Errorf("remotepinky: reading the log: %w", err)
+	}
+	return out, body, nil
+}
+
+// StartCapture starts a file-backed follow on the other Pinky, at
+// POST /logs/capture?device=&app=&follow=.
+func StartCapture(ctx context.Context, mcpURL, token, deviceID string, q CaptureQuery, client *http.Client) error {
+	return captureReq(ctx, mcpURL, token, deviceID, q, http.MethodPost, client)
+}
+
+// StopCapture ends the person's follow on the other Pinky, at
+// DELETE /logs/capture?device=. It does not end an agent's phone_logs.
+func StopCapture(ctx context.Context, mcpURL, token, deviceID string, client *http.Client) error {
+	return captureReq(ctx, mcpURL, token, deviceID, CaptureQuery{}, http.MethodDelete, client)
+}
+
+func captureReq(ctx context.Context, mcpURL, token, deviceID string, q CaptureQuery, method string, client *http.Client) error {
+	origin, err := Origin(mcpURL)
+	if err != nil {
+		return err
+	}
+	if token == "" {
+		return fmt.Errorf("remotepinky: no agent token")
+	}
+	if deviceID == "" {
+		return fmt.Errorf("remotepinky: no device")
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	u, err := url.Parse(origin + mcp.CapturePath)
+	if err != nil {
+		return err
+	}
+	vals := url.Values{"device": {deviceID}}
+	if q.App != "" {
+		vals.Set("app", q.App)
+	}
+	if q.Follow {
+		vals.Set("follow", "1")
+	}
+	u.RawQuery = vals.Encode()
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode != http.StatusNoContent && res.StatusCode != http.StatusOK {
+		return fmt.Errorf("remotepinky: %s", res.Status)
+	}
+	return nil
 }
