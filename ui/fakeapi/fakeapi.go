@@ -820,13 +820,17 @@ func (a *API) flushAppLogsLocked(d *device, appID string) {
 	a.capFront[d.info.ID] = st
 }
 
-// StartAppLogCapture begins writing the selected app's lines to files.
+// StartAppLogCapture begins writing the selected app's lines to files
+// while an agent task is running. It is a no-op while the phone is idle.
 func (a *API) StartAppLogCapture(_ context.Context, deviceID string, app driver.App, follow bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	d := a.device(deviceID)
 	if d == nil {
 		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.task == nil || isFinished(d.task.view.State) {
+		return nil
 	}
 	d.ensureAppLogs()
 	if app.ID == "" {
@@ -875,6 +879,55 @@ func (a *API) AppLogCaptureStopCount() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.capStopped
+}
+
+// AppLogCapturing reports whether file-backed collection is running.
+func (a *API) AppLogCapturing(deviceID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.capturing[deviceID]
+	return ok
+}
+
+// StartAgentTask puts an AI-agent task on the phone, leaving Idle, and
+// starts file-backed log capture the way the gateway does on a lease.
+func (a *API) StartAgentTask(deviceID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.task == nil || isFinished(d.task.view.State) {
+		a.newTask(d, "Agent task", "Agent task")
+	}
+	d.ensureAppLogs()
+	app := d.front
+	a.capturing[deviceID] = app
+	a.capFollow[deviceID] = true
+	if app.ID != "" {
+		a.flushAppLogsLocked(d, app.ID)
+	}
+	return nil
+}
+
+// EndAgentTask ends the running agent task, returns the phone to Idle,
+// and stops file-backed log capture.
+func (a *API) EndAgentTask(deviceID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return
+	}
+	if d.task != nil && !isFinished(d.task.view.State) {
+		a.finishLocked(d.task, gateway.TaskDone)
+	}
+	if _, ok := a.capturing[deviceID]; ok {
+		delete(a.capturing, deviceID)
+		delete(a.capFollow, deviceID)
+		a.capStopped++
+	}
 }
 
 // PersonAppLogs reads the persisted lines for the pane.

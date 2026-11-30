@@ -66,3 +66,8 @@ Remaining limits: an expired 7-day free-Apple-ID helper signature still needs re
 ## 2026-11-30 (open the log files, no live list)
 
 - The Logs tab no longer tails or lists lines. Collection is unchanged: each app has its own folder under `app-logs/<device>/<app>/`, with daily `native-YYYY-MM-DD.log` and `frontend-YYYY-MM-DD.log`, kept 3 days, independent of a running task. The pane keeps Select app, Follow current, Native (default) and Frontend, plus **Open file** and **Open folder**. Open file opens today's file in the default viewer; if that file is missing it reveals the app's folder instead. On a remote client, Open file fetches `GET /logs/file` and opens a local copy; Open folder explains that the originals stay on the computer that holds the phone. Hiding the tab does not stop capture or delete files. Official `v2026.1130.1` was not merged. The Chinese operation manual is `docs/操作手册.md`.
+
+## 2026-11-30 (logs only during an agent task, safe folder names)
+
+- Collection is no longer independent of a task. It starts when an AI-agent lease begins (the phone leaves 空闲 / Idle) and stays on for the whole task, then stops when the phone is idle again. Opening the Logs tab, selecting an app, or Open file / Open folder does not start capture. Folder names under `app-logs/` are sanitized (`com.foo.bar.app` → `com_foo_bar_app`) so macOS will not treat a folder as a bundle, with an `app.json` sidecar for the real package id. Official `v2026.1130.1` was not merged. The Chinese operation manual is `docs/操作手册.md`.
+

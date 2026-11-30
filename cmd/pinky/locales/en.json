@@ -13509,5 +13509,9 @@
   "phoneRuntimeLogsOpenedLocalCopy": "Opened a local copy. The original file is on the computer that holds the phone.",
   "@phoneRuntimeLogsOpenedLocalCopy": {
     "description": "Toast after Open file downloads today's log from another Pinky and opens the local copy."
+  },
+  "phoneRuntimeLogsIdleOnly": "Logs are recorded only while an agent task is running. The phone is idle, so nothing new is being written. You can still open files already saved.",
+  "@phoneRuntimeLogsIdleOnly": {
+    "description": "Caption on the Logs pane while the phone is idle (no AI-agent task), explaining that collection is off but existing files can be opened."
   }
 }

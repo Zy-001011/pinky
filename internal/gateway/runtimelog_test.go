@@ -95,6 +95,11 @@ func TestAppRuntimeLogsOnlyTheSelectedApp(t *testing.T) {
 		},
 	}
 	g := newExtraGateway(t, x)
+	connect(t, g, "Order lunch")
+	app := driver.App{ID: "com.dinely.app", Name: "Dinely"}
+	if err := g.StartAppLogCapture(context.Background(), "pixel", app, false); err != nil {
+		t.Fatal(err)
+	}
 	res, err := g.AppRuntimeLogs(context.Background(), "pixel", driver.LogQuery{App: driver.App{ID: "com.dinely.app"}, Max: 2000})
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +132,11 @@ func TestAppRuntimeLogsRedacts(t *testing.T) {
 		}},
 	}
 	g := newExtraGateway(t, x)
+	connect(t, g, "Order lunch")
+	app := driver.App{ID: "com.dinely.app", Name: "Dinely"}
+	if err := g.StartAppLogCapture(context.Background(), "pixel", app, false); err != nil {
+		t.Fatal(err)
+	}
 	res, err := g.AppRuntimeLogs(context.Background(), "pixel", driver.LogQuery{App: driver.App{ID: "com.dinely.app"}})
 	if err != nil {
 		t.Fatal(err)

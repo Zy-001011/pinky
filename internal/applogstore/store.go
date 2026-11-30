@@ -5,6 +5,7 @@ package applogstore
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -51,9 +52,14 @@ func Open(root string) (*Store, error) {
 // Root is the store's directory.
 func (s *Store) Root() string { return s.root }
 
+// MetaName is the sidecar next to an app's daily log files, holding the
+// real package id and display name. Folder names themselves are sanitized
+// and never end in a macOS bundle suffix such as .app.
+const MetaName = "app.json"
+
 // AppDir is the folder for one phone app's files.
 func (s *Store) AppDir(deviceID, appID string) string {
-	return filepath.Join(s.root, sanitize(deviceID), sanitize(appID))
+	return s.resolveAppDir(deviceID, appID)
 }
 
 // File is the path of one day's file for a source.
@@ -79,6 +85,7 @@ func (s *Store) Append(deviceID, appID string, source driver.LogSource, lines []
 	if err := os.MkdirAll(filepath.Dir(path), dirMode); err != nil {
 		return err
 	}
+	s.writeMeta(filepath.Dir(path), appID, "")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fileMode)
 	if err != nil {
 		return err
@@ -331,24 +338,144 @@ func levelOf(letter string) driver.LogLevel {
 	return driver.LevelInfo
 }
 
-// sanitize turns a device or app id into a single path element.
+// PathName turns a device or app id into a single folder name that Finder
+// will open as a folder, not as a macOS bundle. Dots become underscores,
+// and a trailing .app / .bundle / .framework / .plugin / .appex is
+// rewritten so a package such as com.foo.bar.app becomes com_foo_bar_app.
+func PathName(id string) string {
+	return sanitize(id)
+}
+
+var bundleSuffixes = []string{".app", ".bundle", ".framework", ".plugin", ".appex"}
+
 func sanitize(id string) string {
+	return sanitizeID(id, true)
+}
+
+// sanitizeLegacy is the 95/96 folder name (dots kept). Used only to find
+// and migrate older folders that are safe to open.
+func sanitizeLegacy(id string) string {
+	return sanitizeID(id, false)
+}
+
+func sanitizeID(id string, foldDots bool) string {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return "_"
 	}
+	if foldDots {
+		lower := strings.ToLower(id)
+		for {
+			found := false
+			for _, suf := range bundleSuffixes {
+				if strings.HasSuffix(lower, suf) && len(id) > len(suf) {
+					id = id[:len(id)-len(suf)] + "_" + suf[1:]
+					lower = strings.ToLower(id)
+					found = true
+					break
+				}
+			}
+			if !found {
+				break
+			}
+		}
+	}
 	var b strings.Builder
 	for _, r := range id {
 		switch {
+		case r == '.' && foldDots:
+			b.WriteByte('_')
 		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '_':
 			b.WriteRune(r)
 		default:
 			b.WriteByte('_')
 		}
 	}
-	out := b.String()
+	out := strings.Trim(b.String(), " .")
 	if out == "" || out == "." || out == ".." {
 		return "_"
 	}
+	if foldDots && isBundleName(out) {
+		out = out + "_dir"
+	}
 	return out
+}
+
+func isBundleName(name string) bool {
+	lower := strings.ToLower(name)
+	for _, suf := range bundleSuffixes {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) resolveAppDir(deviceID, appID string) string {
+	neu := filepath.Join(s.root, sanitize(deviceID), sanitize(appID))
+	oldDev := sanitizeLegacy(deviceID)
+	oldApp := sanitizeLegacy(appID)
+	old := filepath.Join(s.root, oldDev, oldApp)
+	if old == neu {
+		return neu
+	}
+	if _, err := os.Stat(neu); err == nil {
+		return neu
+	}
+	fi, err := os.Stat(old)
+	if err != nil || !fi.IsDir() {
+		return neu
+	}
+	if err := os.MkdirAll(filepath.Dir(neu), dirMode); err == nil {
+		if err := os.Rename(old, neu); err == nil {
+			return neu
+		}
+	}
+	// A leftover Something.app folder is not returned: Finder would treat
+	// it as a bundle. New writes go to the sanitized name instead.
+	if isBundleName(filepath.Base(old)) {
+		return neu
+	}
+	return old
+}
+
+type appMeta struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// SetAppInfo writes the real package id and display name into app.json
+// in that app's folder.
+func (s *Store) SetAppInfo(deviceID, appID, name string) error {
+	if s == nil || deviceID == "" || appID == "" {
+		return nil
+	}
+	dir := s.AppDir(deviceID, appID)
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return err
+	}
+	s.writeMeta(dir, appID, name)
+	return nil
+}
+
+func (s *Store) writeMeta(dir, appID, name string) {
+	path := filepath.Join(dir, MetaName)
+	cur := appMeta{ID: appID, Name: name}
+	if data, err := os.ReadFile(path); err == nil {
+		var old appMeta
+		if json.Unmarshal(data, &old) == nil {
+			if old.ID == appID && (name == "" || old.Name == name) && (old.Name != "" || name == "") {
+				return
+			}
+			if name == "" {
+				cur.Name = old.Name
+			}
+		}
+	}
+	data, err := json.MarshalIndent(cur, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, append(data, '\n'), fileMode)
+
 }

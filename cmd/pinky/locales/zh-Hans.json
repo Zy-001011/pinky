@@ -2259,5 +2259,6 @@
   "phoneRuntimeLogsFrontendUnsupported": "这台手机不支持前端日志。",
   "phoneRuntimeLogsOpenFile": "打开日志文件",
   "phoneRuntimeLogsNoFileYet": "今天的日志文件还不存在，已打开该应用的文件夹。",
-  "phoneRuntimeLogsOpenedLocalCopy": "已打开本地副本。原始文件在连接手机的那台电脑上。"
+  "phoneRuntimeLogsOpenedLocalCopy": "已打开本地副本。原始文件在连接手机的那台电脑上。",
+  "phoneRuntimeLogsIdleOnly": "仅在智能体任务运行时记录日志。手机当前空闲，不会写入新日志。仍可打开已经保存的文件。"
 }

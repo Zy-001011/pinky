@@ -65,11 +65,15 @@ func (g *Gateway) stopAppLogCaptures() {
 }
 
 // StartAppLogCapture begins writing the selected app's native and
-// frontend lines to files, whether or not a task is running. follow
-// keeps the capture on the app in front. A capture already running for
-// the same phone is retargeted rather than restarted from scratch.
+// frontend lines to files for the length of an agent task. It is a
+// no-op while the phone is idle (no lease). follow keeps the capture
+// on the app in front. A capture already running for the same phone
+// is retargeted rather than restarted from scratch.
 func (g *Gateway) StartAppLogCapture(_ context.Context, deviceID string, app driver.App, follow bool) error {
 	if g.captures == nil || deviceID == "" {
+		return nil
+	}
+	if !g.agentTaskActive(deviceID) {
 		return nil
 	}
 	if _, err := g.device(deviceID); err != nil {
@@ -154,6 +158,9 @@ func (c *logCapture) run(g *Gateway) {
 	tick := time.NewTicker(appLogCollectEvery)
 	defer tick.Stop()
 	pruneAt := time.Now().Add(appLogPruneEvery)
+	if _, follow := c.appCopy(); follow {
+		g.followFront(c)
+	}
 	g.collectOnce(c)
 	go g.watchFrontend(c)
 	nextFront := time.Now().Add(15 * time.Second)
@@ -204,6 +211,10 @@ func (g *Gateway) followFront(c *logCapture) {
 }
 
 func (g *Gateway) collectOnce(c *logCapture) {
+	if !g.agentTaskActive(c.id) {
+		g.StopAppLogCapture(c.id)
+		return
+	}
 	app, _ := c.appCopy()
 	if app.ID == "" || c.ctx.Err() != nil {
 		return
@@ -238,6 +249,7 @@ func (g *Gateway) collectOnce(c *logCapture) {
 		}
 	}
 	if st := g.appLogs; st != nil {
+		_ = st.SetAppInfo(c.id, app.ID, app.Name)
 		_ = st.Append(c.id, app.ID, driver.LogSourceNative, native)
 		_ = st.Append(c.id, app.ID, driver.LogSourceFrontend, front)
 	}
@@ -410,18 +422,18 @@ func (g *Gateway) AppLogFile(deviceID, appID string, source driver.LogSource) st
 }
 
 // ReadAppLogFile returns the bytes of today's file for one app and
-// source, after ensuring a file-backed follow is running. A missing
-// file is not an error: data is nil and the path is still returned so
-// the caller can open the folder instead.
-func (g *Gateway) ReadAppLogFile(ctx context.Context, deviceID string, app driver.App, source driver.LogSource) (data []byte, path string, err error) {
+// source. It does not start capture, so opening a file while the phone
+// is idle leaves collection off. A missing file is not an error: data
+// is nil and the path is still returned so the caller can open the
+// folder instead.
+func (g *Gateway) ReadAppLogFile(_ context.Context, deviceID string, app driver.App, source driver.LogSource) (data []byte, path string, err error) {
 	if app.ID == "" {
 		return nil, "", errNoApp
 	}
 	if g.appLogs == nil {
 		return nil, "", fmt.Errorf("app logs: no data directory")
 	}
-	_ = g.EnsureAppLogCapture(ctx, deviceID, app)
-	if c := g.captureOf(deviceID); c != nil {
+	if c := g.captureOf(deviceID); c != nil && g.agentTaskActive(deviceID) {
 		g.collectOnce(c)
 	}
 	path = g.AppLogFile(deviceID, app.ID, source)
@@ -436,4 +448,27 @@ func (g *Gateway) ReadAppLogFile(ctx context.Context, deviceID string, app drive
 		return nil, path, err
 	}
 	return data, path, nil
+}
+
+// agentTaskActive reports whether an AI-agent task (a lease) is running
+// on this phone. That is when the sidebar leaves 空闲 / Idle.
+func (g *Gateway) agentTaskActive(deviceID string) bool {
+	if g == nil || deviceID == "" {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	d := g.devices[deviceID]
+	return d != nil && d.lease != nil && !d.lease.ended
+}
+
+// syncAppLogCapture starts a follow-current capture while a task is
+// running, and stops it when the phone is idle again. It must not be
+// called while g.mu is held.
+func (g *Gateway) syncAppLogCapture(deviceID string) {
+	if g.agentTaskActive(deviceID) {
+		_ = g.StartAppLogCapture(context.Background(), deviceID, driver.App{}, true)
+		return
+	}
+	g.StopAppLogCapture(deviceID)
 }

@@ -9,6 +9,7 @@ import (
 
 	mg "github.com/egoist/mygo/ui"
 
+	"github.com/DIYgod/pinky/internal/applogstore"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/secret"
@@ -28,6 +29,27 @@ func openPixelLogs(t *testing.T, ta *testApp) *mg.Tester {
 	return tt
 }
 
+func startPixelTask(t *testing.T, ta *testApp) {
+	t.Helper()
+	if err := ta.api.StartAgentTask("pixel-9"); err != nil {
+		t.Fatal(err)
+	}
+	ta.sync()
+}
+
+func idlePixel(t *testing.T, ta *testApp) {
+	t.Helper()
+	ta.api.EndAgentTask("pixel-9")
+	ta.sync()
+	if ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("capture still on after returning to idle")
+	}
+	d := ta.device("pixel-9")
+	if d == nil || d.Status != gateway.DeviceIdle || d.TaskID != "" {
+		t.Fatalf("phone was not idle: %+v", d)
+	}
+}
+
 func mustNotHaveLiveLogList(t *testing.T, tt *mg.Tester) {
 	t.Helper()
 	for _, label := range []string{"Copy", "Save", "Clear", "Pause", "Filter"} {
@@ -43,18 +65,91 @@ func mustNotHaveLiveLogList(t *testing.T, tt *mg.Tester) {
 func TestAndroidLogsShowInTheTasksPane(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
+	idlePixel(t, ta)
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	mustHave(t, tt, "Logs", "Native", "Frontend", "Open file", "Open folder")
 	mustNotHaveLiveLogList(t, tt)
+	mustHave(t, tt, "only while an agent task is running")
 	if ta.devices[0].Info.Platform != driver.Android {
 		t.Fatalf("this test needs the Android phone, got %s", ta.devices[0].Info.Platform)
 	}
 }
 
-func TestLogViewHideDoesNotStopCaptureOrDeleteFiles(t *testing.T) {
+func TestOpeningLogsAloneDoesNotStartCapture(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
+	idlePixel(t, ta)
+	tt := openPixelLogs(t, ta)
+	tt.Frame()
+	if ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("opening the Logs tab started capture while idle")
+	}
+	if ta.devices[0].Status != gateway.DeviceIdle || ta.devices[0].TaskID != "" {
+		t.Fatalf("phone was not idle: %+v", ta.devices[0])
+	}
+	if ta.api.AppLogCaptureStopCount() != 0 {
+		t.Fatal("opening logs stopped a follow")
+	}
+}
+
+func TestCaptureStartsWithAgentTaskAndStopsWhenIdle(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	idlePixel(t, ta)
+	tt := openPixelLogs(t, ta)
+	if ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("capture already on")
+	}
+	startPixelTask(t, ta)
+	if ta.devices[0].Status == gateway.DeviceIdle || ta.devices[0].TaskID == "" {
+		t.Fatal("the phone stayed idle")
+	}
+	if !ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("capture did not start with the agent task")
+	}
+	path := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceNative)
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "phone is ready") {
+		t.Fatalf("task did not write the file: %v %q", err, data)
+	}
+	if filepath.Base(filepath.Dir(path)) == "com.dinely.app" || strings.HasSuffix(filepath.Base(filepath.Dir(path)), ".app") {
+		t.Fatalf("folder uses a raw package name: %s", path)
+	}
+	if err := ta.api.AppendRuntimeLog("pixel-9", driver.LogLine{
+		Time: time.Unix(1_700_000_002, 0), PID: 300, Level: driver.LevelInfo, Tag: "Pinky", Text: "during the task",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "during the task") {
+		t.Fatalf("collection stopped mid-task: %v %q", err, data)
+	}
+	ta.api.EndAgentTask("pixel-9")
+	ta.sync()
+	if ta.devices[0].Status != gateway.DeviceIdle {
+		t.Fatalf("status %s, want idle", ta.devices[0].Status)
+	}
+	if ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("capture kept running after the phone returned to idle")
+	}
+	if ta.api.AppLogCaptureStopCount() == 0 {
+		t.Fatal("ending the task did not stop capture")
+	}
+	// Existing files remain, and opening the pane does not start capture again.
+	tt.Frame()
+	if ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("the Logs pane restarted capture while idle")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("ending the task deleted the file: %v", err)
+	}
+}
+
+func TestLogViewHideDoesNotStopCaptureDuringATask(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	startPixelTask(t, ta)
 	ta.sel = "pixel-9"
 	tt := mg.NewTester(ta.view, 1280, 820)
 	if err := tt.Click("Logs"); err != nil {
@@ -63,38 +158,25 @@ func TestLogViewHideDoesNotStopCaptureOrDeleteFiles(t *testing.T) {
 	ta.waitFor(t, "the default app", func() bool {
 		return ta.logs.appID == "com.dinely.app" && ta.logs.show && ta.logs.enabled
 	})
-	if ta.api.AppLogCaptureStopCount() != 0 {
-		t.Fatal("opening logs stopped the follow")
-	}
-	dir := ta.api.AppLogDir("pixel-9", "com.dinely.app")
 	path := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceNative)
-	if dir == "" || path == "" {
-		t.Fatal("no log file for Dinely")
-	}
-	// Seed lines should already be in today's file.
-	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "phone is ready") {
-		t.Fatalf("Dinely's file missing seed lines: %v %q", err, data)
-	}
 	if err := tt.Click("Tasks"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
 	if !ta.logs.enabled || ta.logs.show {
-		t.Fatalf("hiding the view stopped collecting or left the log pane up: enabled=%v show=%v", ta.logs.enabled, ta.logs.show)
+		t.Fatalf("hiding the view dropped the pane state: enabled=%v show=%v", ta.logs.enabled, ta.logs.show)
 	}
-	if hasText(tt, "Open file") {
-		t.Fatalf("the log pane stayed on the Tasks tab: %q", tt.Texts())
+	if !ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("switching to Tasks stopped capture during a task")
 	}
 	if err := ta.api.AppendRuntimeLog("pixel-9", driver.LogLine{
 		Time: time.Unix(1_700_000_002, 0), PID: 300, Level: driver.LevelInfo, Tag: "Pinky", Text: "arrived while hidden",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Collection is independent of the pane: the next Start/collect path may
-	// have already written, but PersonAppLogs / a second open of Logs must
-	// not have stopped capture or deleted the file.
-	if ta.api.AppLogCaptureStopCount() != 0 {
-		t.Fatalf("switching to Tasks stopped the follow: %d", ta.api.AppLogCaptureStopCount())
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "arrived while hidden") {
+		t.Fatalf("hidden collection failed: %v %q", err, data)
 	}
 	if err := tt.Click("Logs"); err != nil {
 		t.Fatal(err)
@@ -102,20 +184,15 @@ func TestLogViewHideDoesNotStopCaptureOrDeleteFiles(t *testing.T) {
 	tt.Frame()
 	mustHave(t, tt, "Open file", "Open folder")
 	mustNotHaveLiveLogList(t, tt)
-	if ta.api.AppLogCaptureStopCount() != 0 {
-		t.Fatalf("showing the view again stopped the follow: %d", ta.api.AppLogCaptureStopCount())
-	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("hiding the tab deleted the file: %v", err)
-	}
-	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "phone is ready") {
-		t.Fatalf("hiding the tab wiped the file: %v %q", err, data)
+	if !ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("showing the view again stopped capture")
 	}
 }
 
 func TestCopySaveClearFilterPauseButtonsAreGone(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.sync()
+	idlePixel(t, ta)
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	mustNotHaveLiveLogList(t, tt)
@@ -125,6 +202,9 @@ func TestCopySaveClearFilterPauseButtonsAreGone(t *testing.T) {
 	if err := tt.Click("Open folder"); err != nil {
 		t.Fatalf("no Open folder: %v: %q", err, tt.Texts())
 	}
+	if ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("Open file/folder started capture while idle")
+	}
 }
 
 func TestOpenLogFileOpensTodaysFile(t *testing.T) {
@@ -133,17 +213,26 @@ func TestOpenLogFileOpensTodaysFile(t *testing.T) {
 	var opened, revealed []string
 	ta.openPath = func(p string) { opened = append(opened, p) }
 	ta.reveal = func(p string) { revealed = append(revealed, p) }
+	startPixelTask(t, ta)
+	ta.api.EndAgentTask("pixel-9")
+	ta.sync()
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	want := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceNative)
 	if want == "" {
 		t.Fatal("no native file path")
 	}
+	if applogstore.PathName("com.dinely.app") == "com.dinely.app" {
+		t.Fatal("package name was not sanitized")
+	}
 	if err := tt.Click("Open file"); err != nil {
 		t.Fatalf("Open file: %v: %q", err, tt.Texts())
 	}
 	if len(opened) != 1 || opened[0] != want {
 		t.Fatalf("opened %v, want %s", opened, want)
+	}
+	if ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("Open file started capture while idle")
 	}
 	data, err := os.ReadFile(want)
 	if err != nil || !strings.Contains(string(data), "phone is ready") {
@@ -160,6 +249,9 @@ func TestOpenLogFileWhenMissingRevealsFolder(t *testing.T) {
 	var opened, revealed []string
 	ta.openPath = func(p string) { opened = append(opened, p) }
 	ta.reveal = func(p string) { revealed = append(revealed, p) }
+	startPixelTask(t, ta)
+	ta.api.EndAgentTask("pixel-9")
+	ta.sync()
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	path := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceFrontend)
@@ -181,6 +273,9 @@ func TestOpenLogFileWhenMissingRevealsFolder(t *testing.T) {
 	if len(revealed) != 1 || revealed[0] != dir {
 		t.Fatalf("revealed %v, want %s", revealed, dir)
 	}
+	if ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("Open file started capture while idle")
+	}
 }
 
 func TestOpenFileAndOpenFolderButtons(t *testing.T) {
@@ -189,6 +284,9 @@ func TestOpenFileAndOpenFolderButtons(t *testing.T) {
 	var opened, revealed []string
 	ta.openPath = func(p string) { opened = append(opened, p) }
 	ta.reveal = func(p string) { revealed = append(revealed, p) }
+	startPixelTask(t, ta)
+	ta.api.EndAgentTask("pixel-9")
+	ta.sync()
 	ta.sel = "pixel-9"
 	tt := mg.NewTester(ta.view, 1280, 820)
 	if err := tt.Click("More phone controls"); err != nil {
@@ -210,6 +308,9 @@ func TestOpenFileAndOpenFolderButtons(t *testing.T) {
 	dir := ta.api.AppLogDir("pixel-9", "com.dinely.app")
 	if dir == "" || len(revealed) != 1 || revealed[0] != dir {
 		t.Fatalf("revealed %v, dir %s", revealed, dir)
+	}
+	if isBundle := strings.HasSuffix(filepath.Base(dir), ".app"); isBundle {
+		t.Fatalf("folder looks like a bundle: %s", dir)
 	}
 }
 
@@ -323,6 +424,7 @@ func TestLogsKeepASeparateFilePerApp(t *testing.T) {
 	ta.sync()
 	var opened []string
 	ta.openPath = func(p string) { opened = append(opened, p) }
+	startPixelTask(t, ta)
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	dinely := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceNative)
@@ -332,6 +434,9 @@ func TestLogsKeepASeparateFilePerApp(t *testing.T) {
 	}
 	if filepath.Dir(dinely) == filepath.Dir(chatter) {
 		t.Fatalf("apps share a folder: %s", filepath.Dir(dinely))
+	}
+	if strings.HasSuffix(filepath.Base(filepath.Dir(dinely)), ".app") || strings.HasSuffix(filepath.Base(filepath.Dir(chatter)), ".app") {
+		t.Fatalf("a folder looks like a bundle: %s %s", dinely, chatter)
 	}
 	ddata, err := os.ReadFile(dinely)
 	if err != nil || !strings.Contains(string(ddata), "phone is ready") {
@@ -362,6 +467,7 @@ func TestLogsDefaultToNative(t *testing.T) {
 	ta.sync()
 	var opened []string
 	ta.openPath = func(p string) { opened = append(opened, p) }
+	startPixelTask(t, ta)
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	if ta.logs.source.Normalize() != driver.LogSourceNative {
@@ -382,6 +488,7 @@ func TestLogsSwitchFrontendAndNative(t *testing.T) {
 	ta.sync()
 	var opened []string
 	ta.openPath = func(p string) { opened = append(opened, p) }
+	startPixelTask(t, ta)
 	tt := openPixelLogs(t, ta)
 	tt.Frame()
 	if err := tt.Click("Frontend"); err != nil {

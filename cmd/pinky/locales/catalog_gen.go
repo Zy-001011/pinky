@@ -37120,3 +37120,19 @@ func PhoneRuntimeLogsOpenedLocalCopy() string {
 func (msgs Messages) PhoneRuntimeLogsOpenedLocalCopy() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsOpenedLocalCopy", nil)
 }
+
+// PhoneRuntimeLogsIdleOnly says "Logs are recorded only while an agent task is running. The phone is idle, so nothing new is being written. You can st…"
+// in the language the app shows.
+//
+// Caption on the Logs pane while the phone is idle (no AI-agent task),
+// explaining that collection is off but existing files can be opened.
+func PhoneRuntimeLogsIdleOnly() string { return In(i18n.Locale()).PhoneRuntimeLogsIdleOnly() }
+
+// PhoneRuntimeLogsIdleOnly says "Logs are recorded only while an agent task is running. The phone is idle, so nothing new is being written. You can st…"
+// in the language of msgs.
+//
+// Caption on the Logs pane while the phone is idle (no AI-agent task),
+// explaining that collection is off but existing files can be opened.
+func (msgs Messages) PhoneRuntimeLogsIdleOnly() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsIdleOnly", nil)
+}

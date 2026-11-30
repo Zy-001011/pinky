@@ -308,6 +308,7 @@ func (g *Gateway) endLeaseLocked(l *lease, outcome, summary string) {
 		d.lease = nil
 		d.leaseGen++
 		d.leaseEnded = time.Now()
+		go g.syncAppLogCapture(d.id)
 		d.events = nil
 		d.busy = nil
 		if d.inflight != nil {

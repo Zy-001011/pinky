@@ -2259,5 +2259,6 @@
   "phoneRuntimeLogsFrontendUnsupported": "このスマホではフロントエンドのログを利用できません。",
   "phoneRuntimeLogsOpenFile": "ログファイルを開く",
   "phoneRuntimeLogsNoFileYet": "今日のログファイルはまだありません。代わりにアプリのフォルダを開きました。",
-  "phoneRuntimeLogsOpenedLocalCopy": "ローカルのコピーを開きました。元のファイルは、スマホを接続しているコンピュータにあります。"
+  "phoneRuntimeLogsOpenedLocalCopy": "ローカルのコピーを開きました。元のファイルは、スマホを接続しているコンピュータにあります。",
+  "phoneRuntimeLogsIdleOnly": "ログは、エージェントのタスク実行中のみ記録されます。スマホは現在アイドルのため、新しい行は書き込まれません。すでに保存されたファイルは開けます。"
 }

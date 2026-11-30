@@ -73,7 +73,7 @@ func (p *logProv) Open(_ context.Context, id string) (driver.Device, error) {
 	return p.dev, nil
 }
 
-func newLogServer(t *testing.T) (*httptest.Server, *logDev) {
+func newLogServer(t *testing.T) (*httptest.Server, *logDev, *gateway.Gateway) {
 	t.Helper()
 	core := demo.NewDevice("iphone", "Sam's iPhone", driver.IOS)
 	dev := &logDev{Device: core, lines: []driver.LogLine{{
@@ -107,7 +107,28 @@ func newLogServer(t *testing.T) (*httptest.Server, *logDev) {
 	}
 	ts := httptest.NewServer(New(g, "test").HTTP("secret-token"))
 	t.Cleanup(ts.Close)
-	return ts, dev
+	return ts, dev, g
+}
+
+func startLogTask(t *testing.T, g *gateway.Gateway) *gateway.Session {
+	t.Helper()
+	s := g.OpenSession(gateway.AgentInfo{Name: "Claude Code", Client: "test"})
+	t.Cleanup(s.Close)
+	res := s.Connect(context.Background(), gateway.ConnectRequest{Task: "Look at the log"})
+	if res.IsError() {
+		t.Fatalf("connect: %+v", res)
+	}
+	app := driver.App{ID: "com.dinely.app", Name: "Dinely"}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		data, _, err := g.ReadAppLogFile(context.Background(), "iphone", app, driver.LogSourceNative)
+		if err == nil && strings.Contains(string(data), "syslog line from the iPhone") {
+			return s
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("capture did not write the iPhone log after the task started")
+	return s
 }
 
 func doLogs(t *testing.T, ts *httptest.Server, method, token, device string) *http.Response {
@@ -127,7 +148,7 @@ func doLogs(t *testing.T, ts *httptest.Server, method, token, device string) *ht
 }
 
 func TestHTTPLogsNeedsToken(t *testing.T) {
-	ts, _ := newLogServer(t)
+	ts, _, _ := newLogServer(t)
 	for _, auth := range []string{"", "nope"} {
 		resp := doLogs(t, ts, http.MethodGet, auth, "iphone")
 		resp.Body.Close()
@@ -138,7 +159,8 @@ func TestHTTPLogsNeedsToken(t *testing.T) {
 }
 
 func TestHTTPLogsReadsTheIPhoneLog(t *testing.T) {
-	ts, _ := newLogServer(t)
+	ts, _, g := newLogServer(t)
+	startLogTask(t, g)
 	resp := doLogs(t, ts, http.MethodGet, "secret-token", "iphone")
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -174,7 +196,7 @@ func TestHTTPLogsReadsTheIPhoneLog(t *testing.T) {
 }
 
 func TestHTTPLogsStopNeedsToken(t *testing.T) {
-	ts, dev := newLogServer(t)
+	ts, dev, _ := newLogServer(t)
 	resp := doLogs(t, ts, http.MethodDelete, "", "iphone")
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
@@ -191,7 +213,8 @@ func TestHTTPLogsStopNeedsToken(t *testing.T) {
 }
 
 func TestHTTPLogFileReturnsTodaysFile(t *testing.T) {
-	ts, _ := newLogServer(t)
+	ts, _, g := newLogServer(t)
+	startLogTask(t, g)
 	req, err := http.NewRequest(http.MethodGet, ts.URL+FilePath+"?device=iphone&app=com.dinely.app", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +235,7 @@ func TestHTTPLogFileReturnsTodaysFile(t *testing.T) {
 }
 
 func TestHTTPLogFileNeedsToken(t *testing.T) {
-	ts, _ := newLogServer(t)
+	ts, _, _ := newLogServer(t)
 	req, err := http.NewRequest(http.MethodGet, ts.URL+FilePath+"?device=iphone", nil)
 	if err != nil {
 		t.Fatal(err)

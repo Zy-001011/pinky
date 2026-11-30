@@ -3,6 +3,7 @@ package applogstore
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,8 +103,23 @@ func TestSanitize(t *testing.T) {
 	if got := sanitize(`pixel:9/../x`); got == ".." || got == "../x" || got == "" {
 		t.Fatalf("sanitize %q", got)
 	}
-	if sanitize("com.dinely.app") != "com.dinely.app" {
-		t.Fatal("package id changed")
+	if sanitize("com.dinely.app") != "com_dinely_app" {
+		t.Fatalf("package id %q", sanitize("com.dinely.app"))
+	}
+	for _, id := range []string{"com.foo.bar.app", "Something.app", "Foo.bundle", "Bar.framework", "Plug.plugin", "Ext.appex", "Something.APP"} {
+		got := PathName(id)
+		if isBundleName(got) || strings.HasSuffix(strings.ToLower(got), ".app") {
+			t.Fatalf("%q became bundle-like folder %q", id, got)
+		}
+		if got == id || got == "" || got == "." || got == ".." {
+			t.Fatalf("%q became %q", id, got)
+		}
+	}
+	if PathName("com.foo.bar.app") != "com_foo_bar_app" {
+		t.Fatalf("com.foo.bar.app -> %q", PathName("com.foo.bar.app"))
+	}
+	if PathName("Something.app") != "Something_app" {
+		t.Fatalf("Something.app -> %q", PathName("Something.app"))
 	}
 }
 
@@ -138,5 +154,56 @@ func TestTwoAppsHaveSeparateFiles(t *testing.T) {
 	got, _, err = s.Read("pixel-9", "com.chatter.app", driver.LogSourceNative, time.Time{}, 0)
 	if err != nil || len(got) != 1 || got[0].Text != "chatter only" {
 		t.Fatalf("chatter %+v %v", got, err)
+	}
+}
+
+func TestLegacyAppDirMigratesBundleName(t *testing.T) {
+	root := filepath.Join(t.TempDir(), DirName)
+	s, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A 95/96 folder named like the raw package, which Finder would treat
+	// as a bundle.
+	old := filepath.Join(root, sanitizeLegacy("pixel-9"), sanitizeLegacy("com.dinely.app"))
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "native-2026-11-30.log"), []byte("old line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !isBundleName(filepath.Base(old)) {
+		t.Fatalf("legacy name should look like a bundle: %s", old)
+	}
+	dir := s.AppDir("pixel-9", "com.dinely.app")
+	if isBundleName(filepath.Base(dir)) {
+		t.Fatalf("resolved dir is still a bundle: %s", dir)
+	}
+	if filepath.Base(dir) != "com_dinely_app" {
+		t.Fatalf("dir %s", dir)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "native-2026-11-30.log")); err != nil {
+		t.Fatalf("legacy file was not moved: %v", err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("legacy bundle folder still present: %v", err)
+	}
+}
+
+func TestSetAppInfoWritesSidecar(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), DirName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAppInfo("pixel-9", "com.dinely.app", "Dinely"); err != nil {
+		t.Fatal(err)
+	}
+	dir := s.AppDir("pixel-9", "com.dinely.app")
+	data, err := os.ReadFile(filepath.Join(dir, MetaName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "com.dinely.app") || !strings.Contains(string(data), "Dinely") {
+		t.Fatalf("meta %s", data)
 	}
 }

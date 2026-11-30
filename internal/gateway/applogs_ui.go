@@ -16,8 +16,8 @@ type FrontApp struct {
 
 // AppRuntimeLogs reads one app's persisted log for the person, not an
 // agent's phone_logs (which still asks and stays in the agent's scope).
-// Collection runs in the gateway and writes files whether or not a task
-// is running. When q.Source is frontend, the frontend file is read
+// Collection runs in the gateway only while an agent task is running.
+// When q.Source is frontend, the frontend file is read
 // (Chrome DevTools or Web Inspector lines, plus any process-log console
 // lines already stored there). Values that look like passwords or tokens
 // are hidden before a line is written.
@@ -26,8 +26,9 @@ func (g *Gateway) AppRuntimeLogs(ctx context.Context, deviceID string, q driver.
 	return view.LogResult, err
 }
 
-// PersonAppLogs starts (or keeps) the file-backed follow and returns the
-// persisted lines plus the frontend console status.
+// PersonAppLogs returns the persisted lines plus the frontend console
+// status. It does not start capture: opening the log pane or reading
+// files while the phone is idle must not begin collection.
 func (g *Gateway) PersonAppLogs(ctx context.Context, deviceID string, q driver.LogQuery) (AppLogView, error) {
 	if q.App.ID == "" {
 		return AppLogView{}, errNoApp
@@ -36,16 +37,18 @@ func (g *Gateway) PersonAppLogs(ctx context.Context, deviceID string, q driver.L
 		res, err := g.liveAppRuntimeLogs(ctx, deviceID, q)
 		return AppLogView{LogResult: res}, err
 	}
-	_ = g.EnsureAppLogCapture(ctx, deviceID, q.App)
-	if c := g.captureOf(deviceID); c != nil {
+	if c := g.captureOf(deviceID); c != nil && g.agentTaskActive(deviceID) {
 		g.collectOnce(c)
 	}
 	return g.ReadAppLogView(ctx, deviceID, q)
 }
 
-// EnsureAppLogCapture starts a file-backed follow if this phone has none
-// yet. An existing follow, including Follow current, is left alone.
+// EnsureAppLogCapture retargets a follow that is already running for a
+// task, or starts one only while an agent task is active.
 func (g *Gateway) EnsureAppLogCapture(ctx context.Context, deviceID string, app driver.App) error {
+	if !g.agentTaskActive(deviceID) {
+		return nil
+	}
 	if c := g.captureOf(deviceID); c != nil {
 		c.mu.Lock()
 		if c.app.ID == "" && app.ID != "" {

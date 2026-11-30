@@ -5,13 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
-	"unicode"
 
 	mg "github.com/egoist/mygo/ui"
 
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
+	"github.com/DIYgod/pinky/internal/applogstore"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/remotepinky"
@@ -21,11 +20,12 @@ import (
 // A phone's app log, for the person: one selected app's native process
 // lines (the default) or its WebView / JS console, including a phone
 // held by another Pinky over Remote agents. Lines are written to files
-// in Pinky's data folder as they arrive and kept for three days. The
-// pane does not tail those files; it only lets the person pick an app
-// and open today's file or the app's folder. Agents do not get this
-// view. Values that look like passwords or tokens are hidden before a
-// line is written.
+// in Pinky's data folder only while an AI-agent task is running (the
+// phone has left 空闲 / Idle) and kept for three days. Opening this
+// pane, or a file, does not start collection. The pane does not tail
+// those files; it only lets the person pick an app and open today's
+// file or the app's folder. Agents do not get this view. Values that
+// look like passwords or tokens are hidden before a line is written.
 
 type appLogCapturer interface {
 	StartAppLogCapture(ctx context.Context, deviceID string, app driver.App, follow bool) error
@@ -129,8 +129,19 @@ func (a *app) stopLogs() {
 	a.logs = logsState{source: source}
 }
 
+func (a *app) deviceHasAgentTask(id string) bool {
+	d := a.device(id)
+	return d != nil && d.TaskID != ""
+}
+
 func (a *app) stopLogFollow(id string) {
 	if id == "" {
+		return
+	}
+	// The gateway (or the Pinky that holds the phone) stops capture
+	// when the task ends. The person closing the pane must not cut
+	// it off mid-task.
+	if a.deviceHasAgentTask(id) {
 		return
 	}
 	if remote, ok := remotepinky.DecodeID(id); ok {
@@ -143,7 +154,7 @@ func (a *app) stopLogFollow(id string) {
 }
 
 func (a *app) startLogCapture(id string, app driver.App, follow bool) {
-	if id == "" {
+	if id == "" || !a.deviceHasAgentTask(id) {
 		return
 	}
 	if remote, ok := remotepinky.DecodeID(id); ok {
@@ -368,6 +379,9 @@ func (a *app) logsPanel(c *mg.Context) {
 	if st.appID == "" {
 		mg.Text(c, locales.PhoneRuntimeLogsNoApp()).FontSize(fsSmall).TextColor(p.ink3)
 	}
+	if !a.deviceHasAgentTask(st.id) {
+		mg.Text(c, locales.PhoneRuntimeLogsIdleOnly()).FontSize(fsCaption).TextColor(p.ink3)
+	}
 	if st.source.Normalize() == driver.LogSourceFrontend && st.appID != "" {
 		mg.Text(c, locales.PhoneRuntimeLogsFrontendEmpty()).FontSize(fsCaption).TextColor(p.ink3)
 	}
@@ -548,7 +562,6 @@ func (a *app) openRemoteLogFile() {
 			a.post(func() { a.toasts = append(a.toasts, locales.PhoneRuntimeLogsNone()) })
 			return
 		}
-		_ = remotepinky.StartCapture(ctx, a.settings.RemotePinkyURL, token, remote, remotepinky.CaptureQuery{App: appID}, nil)
 		name, data, err := remotepinky.FetchFile(ctx, a.settings.RemotePinkyURL, token, remote, remotepinky.LogQuery{App: appID, Source: source}, nil)
 		a.post(func() {
 			if !a.logs.enabled || a.logs.id != id || a.logs.appID != appID {
@@ -617,17 +630,5 @@ func writeRemoteLogCopy(deviceID, appID string, source driver.LogSource, name st
 }
 
 func sanitizeLogPath(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '_' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
-		}
-	}
-	out := strings.Trim(b.String(), ".")
-	if out == "" {
-		return "_"
-	}
-	return out
+	return applogstore.PathName(s)
 }
