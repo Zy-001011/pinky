@@ -525,13 +525,13 @@ func (a *app) moreControls(c *mg.Context, d gateway.DeviceView, m *mirror) {
 				a.openCheckup(d)
 			}
 		}
-		if !remotepinky.IsRemote(d.Info.ID) && d.Info.State == driver.StateOnline && d.Status != gateway.DeviceOffline {
-			if d.Features.Logs {
+		if d.Info.State == driver.StateOnline && d.Status != gateway.DeviceOffline {
+			if a.logsSupported(d) {
 				if menuItem(c, icHistory, locales.PhoneRuntimeLogs(), mg.Color{}).Clicked() {
 					open = false
 					a.openLogs(d)
 				}
-			} else {
+			} else if d.Features.Logs || !remotepinky.IsRemote(d.Info.ID) {
 				menuItem(c, icHistory, locales.PhoneRuntimeLogs(), p.ink3).Disabled(true).Tooltip(locales.PhoneRuntimeLogsNone())
 			}
 		}

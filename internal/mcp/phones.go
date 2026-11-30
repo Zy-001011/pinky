@@ -23,6 +23,7 @@ type phoneInfo struct {
 	OSVersion  string               `json:"os_version,omitempty"`
 	Status     gateway.DeviceStatus `json:"status"`
 	StatusLine string               `json:"status_line,omitempty"`
+	Logs       bool                 `json:"logs,omitempty"`
 }
 
 func (h *HTTP) servePhones(w http.ResponseWriter, r *http.Request) {
@@ -41,6 +42,7 @@ func (h *HTTP) servePhones(w http.ResponseWriter, r *http.Request) {
 			OSVersion:  d.Info.OSVersion,
 			Status:     d.Status,
 			StatusLine: d.StatusLine,
+			Logs:       d.Features.Logs,
 		})
 	}
 	if phones == nil {

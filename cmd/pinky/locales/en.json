@@ -8396,6 +8396,14 @@
   "@phoneRuntimeLogs": {
     "description": "Item of ⋯ under the mirror: opens the phone's recent runtime log. Also the name of that dialog."
   },
+  "phoneRuntimeLogsCopy": "Copy",
+  "@phoneRuntimeLogsCopy": {
+    "description": "The log pane button that copies every line that passes the current filter, including lines scrolled out of view."
+  },
+  "phoneRuntimeLogsCopied": "Copied the log",
+  "@phoneRuntimeLogsCopied": {
+    "description": "Toast after Copy puts the filtered log on the clipboard."
+  },
   "phoneRuntimeLogsDropped": "{count} older lines aren't shown.",
   "@phoneRuntimeLogsDropped": {
     "description": "Runtime logs: how many older lines were left out so the newest fit.",
@@ -8414,9 +8422,18 @@
   "@phoneRuntimeLogsFile": {
     "description": "The name of a saved runtime log, before \".log\": the phone, the date as 2026-11-28 and the time as 09.30.12 (dots: file names can't have colons).",
     "placeholders": {
-      "phone": { "type": "String", "example": "Pixel 9" },
-      "date": { "type": "String", "example": "2026-11-28" },
-      "clock": { "type": "String", "example": "09.30.12" }
+      "phone": {
+        "type": "String",
+        "example": "Pixel 9"
+      },
+      "date": {
+        "type": "String",
+        "example": "2026-11-28"
+      },
+      "clock": {
+        "type": "String",
+        "example": "09.30.12"
+      }
     }
   },
   "phoneRuntimeLogsFilter": "Filter",
@@ -8443,9 +8460,9 @@
   "@phoneRuntimeLogsLevelWarn": {
     "description": "Runtime logs: the button that shows warnings and more severe lines."
   },
-  "phoneRuntimeLogsLive": "This iPhone keeps no older log Pinky can read. These lines are from since you opened Runtime logs. Refresh to see new ones. A Simulator's logs stay on the Mac.",
+  "phoneRuntimeLogsLive": "This iPhone keeps no older log Pinky can read. These lines are from since you turned logs on. New lines keep arriving while logs are on, even if you switch back to Tasks. A Simulator's logs stay on the Mac.",
   "@phoneRuntimeLogsLive": {
-    "description": "Runtime logs, on an iPhone: Pinky listens to the system log and cannot read lines from before that. A Simulator is named as Xcode names it. Runtime logs is this dialog."
+    "description": "The line under the log pane when the phone is an iPhone. Tasks is the other tab in the same pane."
   },
   "phoneRuntimeLogsLoading": "Reading…",
   "@phoneRuntimeLogsLoading": {
@@ -8467,28 +8484,40 @@
   "@phoneRuntimeLogsSaved": {
     "description": "Toast after Runtime logs saved a file. file is the file's name.",
     "placeholders": {
-      "file": { "type": "String", "example": "Pixel 9 logs 2026-11-28 at 09.30.12.log" }
+      "file": {
+        "type": "String",
+        "example": "Pixel 9 logs 2026-11-28 at 09.30.12.log"
+      }
     }
   },
   "phoneRuntimeLogsSaveFailed": "Couldn't save the log: {reason}",
   "@phoneRuntimeLogsSaveFailed": {
     "description": "Toast when writing a runtime log failed. reason is the system's error, in English.",
     "placeholders": {
-      "reason": { "type": "String", "example": "permission denied" }
+      "reason": {
+        "type": "String",
+        "example": "permission denied"
+      }
     }
   },
   "phoneRuntimeLogsTitle": "Runtime logs · {phone}",
   "@phoneRuntimeLogsTitle": {
     "description": "The title of the Runtime logs dialog. phone is the phone's name.",
     "placeholders": {
-      "phone": { "type": "String", "example": "Pixel 9" }
+      "phone": {
+        "type": "String",
+        "example": "Pixel 9"
+      }
     }
   },
   "phoneRuntimeLogsUnsupported": "Pinky can't read this phone's runtime log. {detail}",
   "@phoneRuntimeLogsUnsupported": {
     "description": "Runtime logs: the driver could not read the log. detail is the driver's reason, in English.",
     "placeholders": {
-      "detail": { "type": "String", "example": "a Simulator's logs are on the Mac" }
+      "detail": {
+        "type": "String",
+        "example": "a Simulator's logs are on the Mac"
+      }
     }
   },
   "phoneScreenLabel": "{phone} screen",
@@ -9601,14 +9630,20 @@
   "@settingsAutoUseSafetyEnter": {
     "description": "The accessibility label of Use the Safety setting under Enter the saved passcode automatically. phone is the phone's name.",
     "placeholders": {
-      "phone": { "type": "String", "example": "Pixel 9" }
+      "phone": {
+        "type": "String",
+        "example": "Pixel 9"
+      }
     }
   },
   "settingsAutoUseSafetyUnlock": "Use the Safety setting for unlocking {phone}",
   "@settingsAutoUseSafetyUnlock": {
     "description": "The accessibility label of Use the Safety setting under Unlock automatically. phone is the phone's name.",
     "placeholders": {
-      "phone": { "type": "String", "example": "Pixel 9" }
+      "phone": {
+        "type": "String",
+        "example": "Pixel 9"
+      }
     }
   },
   "settingsAgentsAllowed": "Allowed",
@@ -11490,6 +11525,10 @@
   "tasksSection": "Tasks",
   "@tasksSection": {
     "description": "The heading (and accessibility label) of the agents' tasks in the Phones page's right-hand column."
+  },
+  "logsSection": "Logs",
+  "@logsSection": {
+    "description": "The tab in the right-hand pane that shows the selected phone's runtime log, next to Tasks."
   },
   "tasksShowTechnicalDetails": "Show technical details",
   "@tasksShowTechnicalDetails": {

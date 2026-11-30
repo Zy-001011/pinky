@@ -53,6 +53,7 @@ type Phone struct {
 	OSVersion  string               `json:"os_version,omitempty"`
 	Status     gateway.DeviceStatus `json:"status"`
 	StatusLine string               `json:"status_line,omitempty"`
+	Logs       bool                 `json:"logs,omitempty"`
 }
 
 // View is the phone as the window lists it, with a remote id.
@@ -75,6 +76,7 @@ func (p Phone) View() gateway.DeviceView {
 		},
 		Status:     st,
 		StatusLine: p.StatusLine,
+		Features:   gateway.Features{Logs: p.Logs},
 	}
 }
 

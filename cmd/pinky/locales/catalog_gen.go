@@ -22241,6 +22241,36 @@ func (msgs Messages) PhoneRuntimeLogs() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogs", nil)
 }
 
+// PhoneRuntimeLogsCopy says "Copy"
+// in the language the app shows.
+//
+// The log pane button that copies every line that passes the current
+// filter, including lines scrolled out of view.
+func PhoneRuntimeLogsCopy() string { return In(i18n.Locale()).PhoneRuntimeLogsCopy() }
+
+// PhoneRuntimeLogsCopy says "Copy"
+// in the language of msgs.
+//
+// The log pane button that copies every line that passes the current
+// filter, including lines scrolled out of view.
+func (msgs Messages) PhoneRuntimeLogsCopy() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsCopy", nil)
+}
+
+// PhoneRuntimeLogsCopied says "Copied the log"
+// in the language the app shows.
+//
+// Toast after Copy puts the filtered log on the clipboard.
+func PhoneRuntimeLogsCopied() string { return In(i18n.Locale()).PhoneRuntimeLogsCopied() }
+
+// PhoneRuntimeLogsCopied says "Copied the log"
+// in the language of msgs.
+//
+// Toast after Copy puts the filtered log on the clipboard.
+func (msgs Messages) PhoneRuntimeLogsCopied() string {
+	return Catalog.Format(msgs.locale, "phoneRuntimeLogsCopied", nil)
+}
+
 // PhoneRuntimeLogsDropped says "{count} older lines aren't shown."
 // in the language the app shows.
 //
@@ -22379,20 +22409,18 @@ func (msgs Messages) PhoneRuntimeLogsLevelWarn() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLevelWarn", nil)
 }
 
-// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from since you opened Runtime logs. Refresh to see new…"
+// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from since you turned logs on. New lines keep arriving…"
 // in the language the app shows.
 //
-// Runtime logs, on an iPhone: Pinky listens to the system log and cannot
-// read lines from before that. A Simulator is named as Xcode names it.
-// Runtime logs is this dialog.
+// The line under the log pane when the phone is an iPhone. Tasks is the
+// other tab in the same pane.
 func PhoneRuntimeLogsLive() string { return In(i18n.Locale()).PhoneRuntimeLogsLive() }
 
-// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from since you opened Runtime logs. Refresh to see new…"
+// PhoneRuntimeLogsLive says "This iPhone keeps no older log Pinky can read. These lines are from since you turned logs on. New lines keep arriving…"
 // in the language of msgs.
 //
-// Runtime logs, on an iPhone: Pinky listens to the system log and cannot
-// read lines from before that. A Simulator is named as Xcode names it.
-// Runtime logs is this dialog.
+// The line under the log pane when the phone is an iPhone. Tasks is the
+// other tab in the same pane.
 func (msgs Messages) PhoneRuntimeLogsLive() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsLive", nil)
 }
@@ -25693,7 +25721,7 @@ func (msgs Messages) SettingsAutoEnter() string {
 	return Catalog.Format(msgs.locale, "settingsAutoEnter", nil)
 }
 
-// SettingsAutoEnterDesc says "When Pinky unlocks a phone by itself, it types that phone's saved passcode into the lock screen. The passcode stays i…"
+// SettingsAutoEnterDesc says "When you click the Unlock button, Pinky types this phone's saved passcode after the keychain asks you to confirm. The…"
 // in the language the app shows.
 //
 // Settings › Safety: the line under Enter the saved passcode
@@ -25701,7 +25729,7 @@ func (msgs Messages) SettingsAutoEnter() string {
 // platformUnlockWindows or platformUnlockOther.
 func SettingsAutoEnterDesc() string { return In(i18n.Locale()).SettingsAutoEnterDesc() }
 
-// SettingsAutoEnterDesc says "When Pinky unlocks a phone by itself, it types that phone's saved passcode into the lock screen. The passcode stays i…"
+// SettingsAutoEnterDesc says "When you click the Unlock button, Pinky types this phone's saved passcode after the keychain asks you to confirm. The…"
 // in the language of msgs.
 //
 // Settings › Safety: the line under Enter the saved passcode
@@ -25771,7 +25799,7 @@ func (msgs Messages) SettingsAutoUnlock() string {
 	return Catalog.Format(msgs.locale, "settingsAutoUnlock", nil)
 }
 
-// SettingsAutoUnlockDesc says "When a phone locks, Pinky unlocks it without waiting for you to click the unlock button or to answer a handoff that o…"
+// SettingsAutoUnlockDesc says "Pinky does not unlock the phone or ask for a password when the screen turns off or the phone locks, even if a passcod…"
 // in the language the app shows.
 //
 // Settings › Safety: the line under Unlock automatically. Unlock from
@@ -25780,7 +25808,7 @@ func (msgs Messages) SettingsAutoUnlock() string {
 // platformUnlockWindows or platformUnlockOther.
 func SettingsAutoUnlockDesc() string { return In(i18n.Locale()).SettingsAutoUnlockDesc() }
 
-// SettingsAutoUnlockDesc says "When a phone locks, Pinky unlocks it without waiting for you to click the unlock button or to answer a handoff that o…"
+// SettingsAutoUnlockDesc says "Pinky does not unlock the phone or ask for a password when the screen turns off or the phone locks, even if a passcod…"
 // in the language of msgs.
 //
 // Settings › Safety: the line under Unlock automatically. Unlock from
@@ -31725,6 +31753,22 @@ func TasksSection() string { return In(i18n.Locale()).TasksSection() }
 // page's right-hand column.
 func (msgs Messages) TasksSection() string {
 	return Catalog.Format(msgs.locale, "tasksSection", nil)
+}
+
+// LogsSection says "Logs"
+// in the language the app shows.
+//
+// The tab in the right-hand pane that shows the selected phone's runtime
+// log, next to Tasks.
+func LogsSection() string { return In(i18n.Locale()).LogsSection() }
+
+// LogsSection says "Logs"
+// in the language of msgs.
+//
+// The tab in the right-hand pane that shows the selected phone's runtime
+// log, next to Tasks.
+func (msgs Messages) LogsSection() string {
+	return Catalog.Format(msgs.locale, "logsSection", nil)
 }
 
 // TasksShowTechnicalDetails says "Show technical details"

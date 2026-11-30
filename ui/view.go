@@ -17,6 +17,8 @@ func iconPNG() []byte { return assets.Icon256 }
 func (a *app) view(c *mg.Context) {
 	p := applyTheme(c)
 	a.pollRemotePinky(c)
+	a.syncLogsToSelection()
+	a.maybeRefreshLogs()
 	a.buildSeq++
 	a.unseen = c.WindowHidden() || time.Since(a.hidAt) < hideSettle
 	for _, msg := range a.toasts {

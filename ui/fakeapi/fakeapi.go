@@ -193,6 +193,8 @@ type device struct {
 	logs          []driver.LogLine
 	logsErr       error
 	reached       int // ReachLock calls
+	unlocked      int // Unlock calls
+	logStopped    int // StopRuntimeLogs calls
 }
 
 type task struct {
@@ -641,10 +643,7 @@ func (a *API) RuntimeLogs(_ context.Context, deviceID string, q driver.LogQuery)
 	}
 	lines := d.logs
 	if lines == nil {
-		lines = []driver.LogLine{
-			{Time: time.Unix(1_700_000_000, 0), PID: 100, Level: driver.LevelInfo, Tag: "Pinky", Text: "phone is ready"},
-			{Time: time.Unix(1_700_000_001, 0), PID: 220, Level: driver.LevelError, Tag: "App", Text: "sign-in password=s3cret-value"},
-		}
+		lines = defaultRuntimeLogs()
 	}
 	var kept []driver.LogLine
 	for _, l := range lines {
@@ -653,6 +652,61 @@ func (a *API) RuntimeLogs(_ context.Context, deviceID string, q driver.LogQuery)
 		}
 	}
 	return driver.LogResult{Lines: kept, Live: d.info.Platform == driver.IOS}, nil
+}
+
+func defaultRuntimeLogs() []driver.LogLine {
+	return []driver.LogLine{
+		{Time: time.Unix(1_700_000_000, 0), PID: 100, Level: driver.LevelInfo, Tag: "Pinky", Text: "phone is ready"},
+		{Time: time.Unix(1_700_000_001, 0), PID: 220, Level: driver.LevelError, Tag: "App", Text: "sign-in password=s3cret-value"},
+	}
+}
+
+// AppendRuntimeLog adds a line to the phone's runtime log, seeding the
+// usual two scripted lines first when none were set.
+func (a *API) AppendRuntimeLog(deviceID string, line driver.LogLine) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.logs == nil {
+		d.logs = defaultRuntimeLogs()
+	}
+	d.logs = append(d.logs, line)
+	return nil
+}
+
+// StopRuntimeLogs ends a follow, as the gateway does when the person
+// turns logs off.
+func (a *API) StopRuntimeLogs(deviceID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if d := a.device(deviceID); d != nil {
+		d.logStopped++
+	}
+}
+
+// LogStopCount is how many times StopRuntimeLogs ran for a phone, for tests.
+func (a *API) LogStopCount(deviceID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return 0
+	}
+	return d.logStopped
+}
+
+// UnlockCount is how many times Unlock ran for a phone, for tests.
+func (a *API) UnlockCount(deviceID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return 0
+	}
+	return d.unlocked
 }
 
 // ReachCount is how many times ReachLock ran for a phone, for tests.
@@ -701,6 +755,7 @@ func (a *API) Unlock(deviceID string) error {
 		}
 	}
 	d.locked, d.unlockRefused = false, false
+	d.unlocked++
 	a.mu.Unlock()
 	if n != nil {
 		n.decision <- decision{d: gateway.AllowOnce}
@@ -719,6 +774,21 @@ func (a *API) Wake(deviceID string) error {
 // as an Android TV in standby (DeviceView.ScreenOff).
 func (a *API) SetScreenOff(deviceID string, off bool) error {
 	return a.setScreenOff(deviceID, off)
+}
+
+// SetLocked locks or unlocks the phone, as when its screen turns off and
+// a lock screen comes up.
+func (a *API) SetLocked(deviceID string, locked bool) error {
+	a.mu.Lock()
+	d := a.device(deviceID)
+	if d == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.locked = locked
+	a.mu.Unlock()
+	a.emit(gateway.Event{Kind: gateway.EventDevices, DeviceID: deviceID})
+	return nil
 }
 
 func (a *API) setScreenOff(deviceID string, off bool) error {

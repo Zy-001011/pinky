@@ -570,7 +570,7 @@ GitHub DIYgod/pinky#231; the gateway's side, and when a window unlocks a phone, 
 
 ## Runtime logs and automatic unlock (2026-11-28)
 
-- **Runtime logs.** ⋯ under the mirror opens the phone's recent log: Android logcat, or an iPhone's syslog from the moment it is opened (the phone keeps no older log). Filter, level, refresh and Save. Agents still use `phone_logs` for one app. See [device-logs.md](device-logs.md).
+- **Runtime logs.** The right-hand **Tasks** pane has a **Logs** tab (⋯ under the mirror opens it too): Android logcat, or an iPhone's syslog from the moment logs are turned on (the phone keeps no older log). Filter and Copy (the full filtered buffer, including lines scrolled out of view). Switching back to Tasks only hides the view; collecting continues until logs are turned off or the phone goes away. Another Pinky can read the same log over Remote agents (`GET /logs`). Agents still use `phone_logs` for one app. See [device-logs.md](device-logs.md).
 - **Unlock automatically** and **Enter the saved passcode automatically**, off by default, in Settings › Safety and per phone in Settings › Phones. The passcode stays in the keychain. This is separate from official **Unlock without asking**. See [auto-unlock.md](auto-unlock.md).
 
 ## Pinky on another computer (2026-11-28)

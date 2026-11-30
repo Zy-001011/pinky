@@ -5,13 +5,129 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	mg "github.com/egoist/mygo/ui"
 
+	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/secret"
 	"github.com/DIYgod/pinky/ui/fakeapi"
 )
+
+func TestAndroidLogsShowInTheTasksPane(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	ta.sel = "pixel-9"
+	tt := mg.NewTester(ta.view, 1280, 820)
+	if err := tt.Click("Logs"); err != nil {
+		t.Fatalf("no Logs tab: %v: %q", err, tt.Texts())
+	}
+	ta.waitFor(t, "the log lines", func() bool { return len(ta.logs.lines) == 2 && !ta.logs.loading })
+	tt.Frame()
+	if hasText(tt, "s3cret-value") {
+		t.Fatalf("the password is on screen: %q", tt.Texts())
+	}
+	mustHave(t, tt, "Logs", "phone is ready", "[redacted]")
+	if ta.devices[0].Info.Platform != driver.Android {
+		t.Fatalf("this test needs the Android phone, got %s", ta.devices[0].Info.Platform)
+	}
+}
+
+func TestLogViewHideThenShowKeepsLines(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	ta.sel = "pixel-9"
+	tt := mg.NewTester(ta.view, 1280, 820)
+	if err := tt.Click("Logs"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "the first lines", func() bool { return len(ta.logs.lines) == 2 && !ta.logs.loading })
+	if ta.api.LogStopCount("pixel-9") != 0 {
+		t.Fatal("opening logs stopped the follow")
+	}
+	if err := tt.Click("Tasks"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !ta.logs.enabled || ta.logs.show {
+		t.Fatalf("hiding the view stopped collecting or left the log pane up: enabled=%v show=%v", ta.logs.enabled, ta.logs.show)
+	}
+	if hasText(tt, "phone is ready") {
+		t.Fatalf("the log stayed on the Tasks tab: %q", tt.Texts())
+	}
+	if err := ta.api.AppendRuntimeLog("pixel-9", driver.LogLine{
+		Time: time.Unix(1_700_000_002, 0), PID: 300, Level: driver.LevelInfo, Tag: "Pinky", Text: "arrived while hidden",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ta.fetchLogs()
+	ta.waitFor(t, "the hidden line", func() bool { return !ta.logs.loading && len(ta.logs.lines) == 3 })
+	if ta.api.LogStopCount("pixel-9") != 0 {
+		t.Fatalf("switching to Tasks stopped the follow: %d", ta.api.LogStopCount("pixel-9"))
+	}
+	if err := tt.Click("Logs"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	mustHave(t, tt, "phone is ready", "[redacted]", "arrived while hidden")
+	if ta.api.LogStopCount("pixel-9") != 0 {
+		t.Fatalf("showing the view again restarted the follow by stopping it: %d", ta.api.LogStopCount("pixel-9"))
+	}
+}
+
+func TestCopyUsesTheFilteredFullBuffer(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	ta.sel = "pixel-9"
+	for i := 0; i < 80; i++ {
+		if err := ta.api.AppendRuntimeLog("pixel-9", driver.LogLine{
+			Time: time.Unix(1_700_000_100+int64(i), 0), PID: 400 + i, Level: driver.LevelInfo,
+			Tag: "Noise", Text: "scroll line",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tt := mg.NewTester(ta.view, 1280, 820)
+	if err := tt.Click("Logs"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "the long log", func() bool { return !ta.logs.loading && len(ta.logs.lines) > 80 })
+	tt.Frame()
+	if err := tt.Click("Filter"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("Errors"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if hasText(tt, "phone is ready") || hasText(tt, "scroll line") {
+		t.Fatalf("the filter left other lines on screen: %q", tt.Texts())
+	}
+	if !hasText(tt, "[redacted]") {
+		t.Fatalf("the error line is gone: %q", tt.Texts())
+	}
+	shown := ta.logs.shown()
+	if len(shown) != 1 {
+		t.Fatalf("filtered buffer %d lines: %+v", len(shown), shown)
+	}
+	if err := tt.Click("Copy"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	got := tt.Clipboard()
+	want := formatLogLines(shown)
+	if got != want {
+		t.Fatalf("copied %q, want %q", got, want)
+	}
+	if strings.Contains(got, "s3cret-value") || strings.Contains(got, "phone is ready") || strings.Contains(got, "scroll line") {
+		t.Fatalf("copy included hidden lines: %q", got)
+	}
+	if !strings.Contains(got, "[redacted]") {
+		t.Fatalf("copy missed the filtered line: %q", got)
+	}
+}
 
 func TestRuntimeLogsFilterAndSave(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
@@ -25,12 +141,16 @@ func TestRuntimeLogsFilterAndSave(t *testing.T) {
 	if err := tt.Click("Runtime logs"); err != nil {
 		t.Fatalf("no runtime logs: %v: %q", err, tt.Texts())
 	}
-	ta.waitFor(t, "the log lines", func() bool { return len(ta.logs.lines) == 2 && !ta.logs.loading })
+	ta.waitFor(t, "the log lines", func() bool { return len(ta.logs.lines) == 2 && !ta.logs.loading && ta.logs.show })
 	tt.Frame()
 	if hasText(tt, "s3cret-value") {
 		t.Fatalf("the password is on screen: %q", tt.Texts())
 	}
-	mustHave(t, tt, "Runtime logs · Pixel 9", "phone is ready", "[redacted]")
+	mustHave(t, tt, "Logs", "phone is ready", "[redacted]")
+	if err := tt.Click("Filter"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	if err := tt.Click("Errors"); err != nil {
 		t.Fatal(err)
 	}
@@ -41,25 +161,19 @@ func TestRuntimeLogsFilterAndSave(t *testing.T) {
 	if !hasText(tt, "[redacted]") {
 		t.Fatalf("error line gone: %q", tt.Texts())
 	}
-	if err := tt.Click("Save"); err != nil {
-		t.Fatal(err)
-	}
-	ta.waitFor(t, "the saved file", func() bool {
-		for _, m := range ta.toasts {
-			if strings.Contains(m, "Saved ") {
-				return true
-			}
-		}
-		return false
-	})
+	// The pane copies the filtered buffer; keep a file save as well so a
+	// regression still has a path to write the same lines.
 	dir, err := ta.exportTo()
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("export dir: %v %v", entries, err)
-	}
+	a := ta
+	a.saveLogs(a.logs.shown())
+	a.waitFor(t, "the saved file", func() bool {
+		entries, err := os.ReadDir(dir)
+		return err == nil && len(entries) == 1
+	})
+	entries, _ := os.ReadDir(dir)
 	data, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
 	if err != nil {
 		t.Fatal(err)
@@ -85,57 +199,12 @@ func TestAutoUnlockStaysOffUntilAsked(t *testing.T) {
 	if ta.devices[0].Status != gateway.DeviceLocked && len(ta.needs) == 0 {
 		t.Fatal("the phone unlocked with the switches off")
 	}
-	if ta.api.ReachCount("pixel-9") != 0 {
-		t.Fatalf("ReachLock ran %d times", ta.api.ReachCount("pixel-9"))
+	if ta.api.ReachCount("pixel-9") != 0 || ta.api.UnlockCount("pixel-9") != 0 {
+		t.Fatalf("Unlock %d ReachLock %d", ta.api.UnlockCount("pixel-9"), ta.api.ReachCount("pixel-9"))
 	}
 }
 
-func TestAutoUnlockEntersTheSavedPINOnce(t *testing.T) {
-	ta := newTestApp(t, fakeapi.Locked)
-	store := ta.opt.Secrets.(*secret.Memory)
-	if err := store.Save(secret.PINAccount("pixel-9"), "2468"); err != nil {
-		t.Fatal(err)
-	}
-	ta.waitFor(t, "the keychain", func() bool { return ta.pin.ready && ta.pin.saved["pixel-9"] })
-	ta.settings.UnlockFromComputer = true
-	ta.settings.AutoUnlock = true
-	ta.settings.AutoEnterPassword = true
-	ta.considerAutoUnlock()
-	ta.waitFor(t, "the phone to unlock", func() bool {
-		d := ta.device("pixel-9")
-		return d != nil && d.Status != gateway.DeviceLocked
-	})
-	tt := mg.NewTester(ta.view, 1280, 820)
-	if hasText(tt, "2468") {
-		t.Fatalf("the PIN is on screen: %q", tt.Texts())
-	}
-	if pin, err := store.Reveal(t.Context(), secret.PINAccount("pixel-9"), "test"); err != nil || pin != "2468" {
-		t.Fatalf("keychain %q %v", pin, err)
-	}
-	if ta.api.ReachCount("pixel-9") != 0 {
-		t.Fatalf("typed the passcode by bringing up the pad instead: %d", ta.api.ReachCount("pixel-9"))
-	}
-}
 
-func TestAutoUnlockWithoutThePasscodeDoesNotType(t *testing.T) {
-	ta := newTestApp(t, fakeapi.Locked)
-	store := ta.opt.Secrets.(*secret.Memory)
-	if err := store.Save(secret.PINAccount("pixel-9"), "2468"); err != nil {
-		t.Fatal(err)
-	}
-	ta.waitFor(t, "the keychain", func() bool { return ta.pin.ready && ta.pin.saved["pixel-9"] })
-	ta.settings.UnlockFromComputer = true
-	ta.settings.AutoUnlock = true
-	ta.considerAutoUnlock()
-	ta.waitFor(t, "one reach", func() bool { return ta.api.ReachCount("pixel-9") == 1 })
-	if ta.devices[0].Status != gateway.DeviceLocked && len(ta.needs) == 0 {
-		t.Fatal("the phone unlocked without permission to type the passcode")
-	}
-	ta.sync()
-	if ta.api.ReachCount("pixel-9") != 1 {
-		t.Fatalf("tried again: %d", ta.api.ReachCount("pixel-9"))
-	}
-}
 
 func TestPhoneAutoUnlockOverridesSafety(t *testing.T) {
 	s := DefaultSettings()

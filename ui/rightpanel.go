@@ -39,11 +39,15 @@ func (a *app) rightPanel(c *mg.Context) {
 		}
 		// Tasks slides down as a request arrives over it in Needs you, and
 		// back up as the request goes.
-		mg.Column(c.Key("tasks")).Label(locales.TasksSection()).Transition(slide()).Children(func() {
-			sectionLabel(c, locales.TasksSection())
+		mg.Column(c.Key("tasks")).Label(paneTitle(a.logs.show)).Transition(slide()).Children(func() {
+			a.tasksOrLogsHeader(c)
 			mg.Column(c).Gap(8).Children(func() {
-				a.askBox(c)
-				a.taskList(c)
+				if a.logs.show {
+					a.logsPanel(c)
+				} else {
+					a.askBox(c)
+					a.taskList(c)
+				}
 			})
 		})
 		a.scheduledSection(c)
@@ -650,4 +654,58 @@ func (a *app) taskRow(c *mg.Context, t gateway.TaskView, d gateway.DeviceView) {
 		).Grow(1).MinWidth(0).SingleLine()
 		mg.Text(c, a.stepWord(t, d)).FontSize(fsCaption).TextColor(p.ink3).Shrink(0)
 	})
+}
+
+// tasksOrLogsHeader is the Tasks pane title and the switch that shows
+// either the task list or the phone's runtime log. Switching to Tasks
+// only hides the log view; collecting goes on until logs are turned off
+// or the phone goes away.
+func (a *app) tasksOrLogsHeader(c *mg.Context) {
+	title := locales.TasksSection()
+	if a.logs.show {
+		title = locales.LogsSection()
+	}
+	mg.Row(c).Gap(8).AlignItems(mg.Center).Margin(0, 0, sp2, 0).Children(func() {
+		sectionLabel(c, title).Grow(1).MinWidth(0)
+		d := a.device(a.sel)
+		ok := d != nil && a.logsSupported(*d)
+		for _, tab := range []struct {
+			key   string
+			on    bool
+			label string
+			click func()
+		}{
+			{"tasks", !a.logs.show, locales.TasksSection(), func() { a.hideLogView() }},
+			{"logs", a.logs.show, locales.LogsSection(), func() {
+				if d != nil && ok {
+					a.showLogPanel(*d)
+				}
+			}},
+		} {
+			tab := tab
+			opt := btnOpt{small: true}
+			if tab.on {
+				opt.kind = btnPrimary
+			}
+			b := button(c.Key("pane-"+tab.key), tab.label, opt)
+			if tab.key == "logs" && !ok {
+				b.Disabled(true)
+				if d == nil {
+					b.Tooltip(locales.PhoneRuntimeLogsNone())
+				} else {
+					b.Tooltip(locales.PhoneRuntimeLogsNone())
+				}
+			}
+			if b.Clicked() {
+				tab.click()
+			}
+		}
+	})
+}
+
+func paneTitle(logs bool) string {
+	if logs {
+		return locales.LogsSection()
+	}
+	return locales.TasksSection()
 }
