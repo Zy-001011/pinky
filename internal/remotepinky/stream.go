@@ -122,7 +122,30 @@ func DialStream(ctx context.Context, mcpURL, token, deviceID string) (driver.Str
 		return nil, err
 	}
 	go s.readLoop()
+	go s.pingLoop()
 	return s, nil
+}
+
+// pingEvery is how often this client pings /mirror/ws, matching the official
+// web page (internal/webmirror/page.html). The server closes a socket it
+// has not heard from for 90s (webmirror idleTimeout). Without these pings,
+// a Windows Pinky watching a Mac phone is cut off every 90 seconds and the
+// picture looks like a frequent disconnect.
+var pingEvery = 20 * time.Second
+
+func (s *packetStream) pingLoop() {
+	t := time.NewTicker(pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+			if err := s.send(clientMsg{Type: "ping"}); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func (s *packetStream) readHello(ctx context.Context) error {

@@ -43,6 +43,10 @@ type LogsRequest struct {
 	Filter string // keep lines whose tag or text contains it
 	Level  string // keep lines of this level or more severe
 	Limit  int    // lines or reports; 0 means the default
+	// Source is native (default): the app's process log; or frontend:
+	// its JS / WebView console (inspector lines when attached, plus
+	// process-log console lines already stored). Ignored for crashes.
+	Source string
 }
 
 // Kinds of phone_logs.
@@ -97,6 +101,13 @@ func (s *Session) Logs(ctx context.Context, req LogsRequest) *Result {
 	if name == "" {
 		return errResult(ErrInvalidArgument, "app is required: the name or id of the app whose logs to read, as phone_apps lists it.")
 	}
+	src, res := parseLogSource(req.Source)
+	if res != nil {
+		return res
+	}
+	if kind == LogsKindCrashes && src == driver.LogSourceFrontend {
+		return errResult(ErrInvalidArgument, "source frontend applies only to kind logs, not crashes.")
+	}
 	l, res := s.acquire(req.Device)
 	if res != nil {
 		return res
@@ -145,7 +156,7 @@ func (s *Session) Logs(ctx context.Context, req LogsRequest) *Result {
 	orig := app.Original()
 	sa := screen.App{ID: orig.ID, Name: orig.Name}
 	label := appLabel(screen.App{ID: app.ID, Name: app.Name})
-	args := argsJSON(map[string]any{"app": app.ID, "kind": kind, "since": req.Since, "filter": req.Filter, "level": string(level), "limit": limit})
+	args := argsJSON(map[string]any{"app": app.ID, "kind": kind, "source": src.String(), "since": req.Since, "filter": req.Filter, "level": string(level), "limit": limit})
 	what := "read the logs of " + label
 	start := time.Now()
 	refuse := func(res *Result) *Result {
@@ -186,21 +197,43 @@ func (s *Session) Logs(ctx context.Context, req LogsRequest) *Result {
 		g.recordLogs(l, args, fmt.Sprintf("Read %s of %s", count(len(reports), "crash report"), label), res, start)
 		return g.finish(l, res)
 	}
-	q.Filter, q.Level = req.Filter, level
+	q.Filter, q.Level, q.Source = req.Filter, level, src
 	g.mu.Lock()
 	l.logsRead = true
 	g.mu.Unlock()
 	if r, ok := dev.(driver.AgentLogRefs); ok {
 		r.HoldAgentLogs(app.ID)
 	}
-	lr, err := lg.AppLogs(ctx, q)
-	if err != nil {
-		res := g.filesError(l, err)
-		g.recordLogs(l, args, "Failed: "+what, res, start)
-		return g.finish(l, res)
+	var lr driver.LogResult
+	var front driver.FrontendStatus
+	if src == driver.LogSourceFrontend {
+		view, err := g.PersonAppLogs(ctx, d.id, q)
+		if err != nil {
+			res := g.filesError(l, err)
+			g.recordLogs(l, args, "Failed: "+what, res, start)
+			return g.finish(l, res)
+		}
+		lr, front = view.LogResult, view.Frontend
+	} else {
+		native := q
+		native.Source = ""
+		var err error
+		lr, err = lg.AppLogs(ctx, native)
+		if err != nil {
+			res := g.filesError(l, err)
+			g.recordLogs(l, args, "Failed: "+what, res, start)
+			return g.finish(l, res)
+		}
+		if c := g.captureOf(d.id); c != nil {
+			front = c.frontStatus()
+		}
 	}
 	_, listens := dev.(driver.LogListener)
-	res = linesResult(lr, label, since, now, listens)
+	res = linesResult(lr, label, since, now, listens && src != driver.LogSourceFrontend)
+	attachFrontendStatus(res, front)
+	if src == driver.LogSourceFrontend {
+		res = applyFrontendLogMessage(res, label, since, now, front, len(lr.Lines))
+	}
 	g.recordLogs(l, args, fmt.Sprintf("Read %s of %s", count(len(lr.Lines), "log line"), label), res, start)
 	return g.finish(l, res)
 }
@@ -516,4 +549,66 @@ func crashesResult(reports []driver.CrashReport, label string, since, now time.T
 		res.Message += fmt.Sprintf(" %d reports show only their first lines, to keep the result short.", short)
 	}
 	return res
+}
+
+// parseLogSource accepts native (default) or frontend; anything else is
+// an error, not silently treated as native.
+func parseLogSource(s string) (driver.LogSource, *Result) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "native":
+		return driver.LogSourceNative, nil
+	case "frontend":
+		return driver.LogSourceFrontend, nil
+	default:
+		return "", errResult(ErrInvalidArgument, "source must be native or frontend.")
+	}
+}
+
+func attachFrontendStatus(res *Result, st driver.FrontendStatus) {
+	if res == nil {
+		return
+	}
+	v := st.Available
+	res.FrontendAvailable = &v
+	res.FrontendReason = st.Reason
+}
+
+// applyFrontendLogMessage replaces an empty "No log lines" success when
+// the JS console could not be attached, and clarifies an empty but
+// attached console.
+func applyFrontendLogMessage(res *Result, label string, since, now time.Time, st driver.FrontendStatus, n int) *Result {
+	if res == nil {
+		return res
+	}
+	if !st.Available && n == 0 {
+		res.Message = frontendUnavailableMessage(label, st.Reason)
+		return res
+	}
+	if st.Available && n == 0 {
+		res.Message = fmt.Sprintf("No frontend console lines of %s since %s. A console is attached; make the app log, then call phone_logs again with source frontend.", label, when(since, now))
+	} else if n > 0 {
+		// Keep the count, but say these are frontend lines.
+		res.Message = strings.Replace(res.Message, "log line", "frontend console line", 1)
+		res.Message = strings.Replace(res.Message, "log lines", "frontend console lines", 1)
+	}
+	return res
+}
+
+func frontendUnavailableMessage(label, reason string) string {
+	switch reason {
+	case driver.FrontendNeedDebugging:
+		return fmt.Sprintf("Frontend console of %s is not available (need_debugging): use a debug build, or call WebView.setWebContentsDebuggingEnabled(true) in the app, then open the WebView. This is not an empty log.", label)
+	case driver.FrontendNeedWebInspector:
+		return fmt.Sprintf("Frontend console of %s is not available (need_web_inspector): turn on Settings > Safari > Advanced > Web Inspector on the iPhone, then reconnect the phone. This is not an empty log.", label)
+	case driver.FrontendNeedInspectable:
+		return fmt.Sprintf("Frontend console of %s is not available (need_inspectable): on iOS 16.4 or later the app must set WKWebView.isInspectable, or be a development build from Xcode. This is not an empty log.", label)
+	case driver.FrontendNoWebView:
+		return fmt.Sprintf("Frontend console of %s is not available (no_webview): the app is not running or has no WebView Pinky can attach to. This is not an empty log.", label)
+	case driver.FrontendUnsupported:
+		return fmt.Sprintf("Frontend console of %s is not available (unsupported) on this phone. This is not an empty log.", label)
+	}
+	if reason != "" {
+		return fmt.Sprintf("Frontend console of %s is not available (%s). This is not an empty log.", label, reason)
+	}
+	return fmt.Sprintf("Frontend console of %s is not available: Pinky could not attach to a JS / WebView console. This is not an empty log.", label)
 }

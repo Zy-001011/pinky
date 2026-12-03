@@ -88,7 +88,7 @@ func (h *HTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.authorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="pinky"`)
-		http.Error(w, "Pinky needs the agent token: send Authorization: Bearer <token>.", http.StatusUnauthorized)
+		http.Error(w, "Pinky needs the agent token: send Authorization: Bearer <token>. If this is another computer on the network, open Pinky there, open Settings › Agents, and pair again; a 401 means this token is missing or no longer accepted.", http.StatusUnauthorized)
 		return
 	}
 	if p := path.Clean(r.URL.Path); p == PhonesPath || p == PhonesPath+"/" {

@@ -137,6 +137,22 @@ type Result struct {
 	Log        string       // phone_logs: the log lines or crash reports, as text
 	Switches   []SwitchView // phone_device
 	About      *PhoneAbout  // phone_device's read: the phone's model, system, battery and storage
+	// TextVerified is set after phone_type: true when the field's text
+	// could be read back, false when it could not (often a WebView) or
+	// the field hides its text. Agents must confirm a false value on
+	// the screen.
+	TextVerified *bool
+	// Moved is set after phone_swipe and phone_drag: whether the
+	// screen's visible labels changed. False often means a covering
+	// sheet bounced the list back, or the finger did not travel far
+	// enough.
+	Moved *bool
+	// FrontendAvailable and FrontendReason are set by phone_logs:
+	// whether a JS / WebView console could be attached for that app.
+	FrontendAvailable *bool
+	FrontendReason    string
+	// Foreground is the app in front, when phone_apps can name it.
+	Foreground *driver.App
 
 	// outOfTime: the call's budget ran out before the screen could be
 	// read (outOfTimeBeforeAction, outOfTimeAfterAction).
@@ -434,6 +450,9 @@ func (s *Session) acquireFor(ref string, input bool) (*lease, *Result) {
 	}
 	var l *lease
 	if ref != "" {
+		if hint := remoteDeviceHint(ref); hint != "" {
+			return nil, errResult(ErrInvalidArgument, "%s", hint)
+		}
 		d := g.findDeviceLocked(ref)
 		if d == nil {
 			return nil, errResult(ErrInvalidArgument, "No phone matches %q. Connected phones: %s.", ref, g.deviceListLocked())
@@ -654,6 +673,10 @@ func (s *Session) Connect(ctx context.Context, req ConnectRequest) *Result {
 	}
 	var d *device
 	if req.Device != "" {
+		if hint := remoteDeviceHint(req.Device); hint != "" {
+			g.mu.Unlock()
+			return errResult(ErrInvalidArgument, "%s", hint)
+		}
 		if d = g.findDeviceLocked(req.Device); d == nil {
 			list := g.deviceListLocked()
 			g.mu.Unlock()
@@ -1887,6 +1910,15 @@ func (s *Session) Apps(ctx context.Context, req AppsRequest) *Result {
 	if len(out) == 0 {
 		res.Message = "No apps match."
 	}
+	if fg, err := g.ForegroundApp(ctx, l.dev.id); err == nil && fg.App.ID != "" {
+		a := fg.App
+		res.Foreground = &a
+		name := a.Name
+		if name == "" {
+			name = a.ID
+		}
+		res.Message = strings.TrimSpace(res.Message + fmt.Sprintf(" In front: %s (%s).", name, a.ID))
+	}
 	return g.finish(l, res)
 }
 
@@ -2251,6 +2283,9 @@ func (s *Session) Batch(ctx context.Context, req BatchRequest) *Result {
 	case n < total && last.unchanged:
 		out.Message = fmt.Sprintf("Stopped at step %d of %d: the switch it tapped is as it was. Not done: %s.",
 			n, total, stepSpan(n+1, total))
+	case n < total && last.Error != "":
+		out.Message = fmt.Sprintf("Stopped at step %d of %d (%s): %s. Not done: %s.",
+			n, total, last.Error, last.Message, stepSpan(n+1, total))
 	case n < total:
 		out.Message = fmt.Sprintf("Stopped at step %d of %d.", n, total)
 	}

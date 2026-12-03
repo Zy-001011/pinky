@@ -368,3 +368,61 @@ func TestParseSince(t *testing.T) {
 		}
 	}
 }
+
+func TestPhoneLogsFrontendSource(t *testing.T) {
+	ctx := context.Background()
+	g, dev := newLogsGateway(t)
+	dev.SetDevBuild(crashTest, true)
+	s, _ := connect(t, g, "Test Crash Test")
+	now := time.Now()
+	if err := g.appLogs.Append("pixel", crashTest, driver.LogSourceFrontend, []driver.LogLine{
+		fake.LogLineAt(now, driver.LevelInfo, "console", "hello from js"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res := s.Logs(ctx, LogsRequest{App: "Crash Test", Source: "frontend", Since: "1m"})
+	mustStatus(t, res, StatusSettled)
+	if !strings.Contains(res.Log, "hello from js") {
+		t.Fatalf("frontend log %q", res.Log)
+	}
+	if !strings.Contains(res.Message, "frontend console") {
+		t.Fatalf("message %q", res.Message)
+	}
+	if strings.Contains(res.Message, "This is not an empty log") {
+		t.Fatalf("available lines treated as missing: %q", res.Message)
+	}
+}
+
+func TestPhoneLogsFrontendUnavailable(t *testing.T) {
+	g, dev := newLogsGateway(t)
+	dev.SetDevBuild(crashTest, true)
+	s, _ := connect(t, g, "Test Crash Test")
+	res := s.Logs(context.Background(), LogsRequest{App: "Crash Test", Source: " frontend "})
+	mustStatus(t, res, StatusSettled)
+	if res.Log != "" {
+		t.Fatalf("expected no lines, got %q", res.Log)
+	}
+	if res.FrontendAvailable == nil || *res.FrontendAvailable {
+		t.Fatalf("frontend_available %+v", res.FrontendAvailable)
+	}
+	if !strings.Contains(res.Message, "not an empty log") {
+		t.Fatalf("message %q", res.Message)
+	}
+	if strings.HasPrefix(res.Message, "No log lines of") {
+		t.Fatalf("looks like an empty native success: %q", res.Message)
+	}
+}
+
+func TestPhoneLogsSourceRejected(t *testing.T) {
+	g, dev := newLogsGateway(t)
+	dev.SetDevBuild(crashTest, true)
+	s, _ := connect(t, g, "Test Crash Test")
+	res := s.Logs(context.Background(), LogsRequest{App: "Crash Test", Source: "syslog"})
+	if res.Error != ErrInvalidArgument || !strings.Contains(res.Message, "source must be native or frontend") {
+		t.Fatalf("bad source: %+v", res)
+	}
+	res = s.Logs(context.Background(), LogsRequest{App: "Crash Test", Kind: "crashes", Source: "frontend"})
+	if res.Error != ErrInvalidArgument || !strings.Contains(res.Message, "kind logs") {
+		t.Fatalf("crashes+frontend: %+v", res)
+	}
+}

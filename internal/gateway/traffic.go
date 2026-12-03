@@ -442,6 +442,9 @@ func trafficLine(r traffic.Request, steps []StepView, loc *time.Location) string
 		// Repeated blocked connections to the host, kept as one row.
 		fmt.Fprintf(&b, " · %d connections, the last at %s", n, r.Latest().In(loc).Format("15:04:05.000"))
 	}
+	if typ := traffic.ResourceType(r); typ != "" && typ != traffic.ResourceUnknown {
+		fmt.Fprintf(&b, " · %s", typ)
+	}
 	return b.String()
 }
 

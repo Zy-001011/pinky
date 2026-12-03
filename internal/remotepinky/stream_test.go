@@ -2,10 +2,13 @@ package remotepinky
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"golang.org/x/net/websocket"
 
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
@@ -122,3 +125,66 @@ func (s dialSource) Touch(_ string, a driver.TouchAction, p screen.Point) error 
 func (s dialSource) Key(string, driver.Key) error { return nil }
 
 var _ webmirror.Source = dialSource{}
+
+func TestDialStreamPingsToKeepTheMirrorAlive(t *testing.T) {
+	old := pingEvery
+	pingEvery = 40 * time.Millisecond
+	t.Cleanup(func() { pingEvery = old })
+
+	pings := make(chan struct{}, 8)
+	hs := httptest.NewServer(websocket.Server{
+		Handshake: func(cfg *websocket.Config, r *http.Request) error {
+			if r.Header.Get("Authorization") != "Bearer agent-token" {
+				return http.ErrAbortHandler
+			}
+			return nil
+		},
+		Handler: func(ws *websocket.Conn) {
+			defer ws.Close()
+			var h hello
+			if err := websocket.JSON.Receive(ws, &h); err != nil {
+				return
+			}
+			_ = websocket.JSON.Send(ws, serverMsg{Type: "devices", Device: h.Device, Control: true})
+			_ = websocket.JSON.Send(ws, serverMsg{Type: "config", Codec: "h264", Width: 640, Height: 360})
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				_ = ws.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+				var raw []byte
+				if err := websocket.Message.Receive(ws, &raw); err != nil {
+					return
+				}
+				var m clientMsg
+				if json.Unmarshal(raw, &m) != nil {
+					continue
+				}
+				if m.Type == "ping" {
+					select {
+					case pings <- struct{}{}:
+					default:
+					}
+				}
+			}
+		},
+	})
+	t.Cleanup(hs.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s, err := DialStream(ctx, hs.URL+"/mcp", "agent-token", "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	got := 0
+	wait := time.After(1500 * time.Millisecond)
+	for got < 2 {
+		select {
+		case <-pings:
+			got++
+		case <-wait:
+			t.Fatalf("got %d pings, want at least 2; the Mac /mirror/ws server would close this socket after 90s of silence", got)
+		}
+	}
+}

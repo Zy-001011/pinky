@@ -32,6 +32,10 @@ type Action struct {
 	Direction  string // up, down, left or right: where the finger moves
 	From, To   *screen.Point
 	DurationMS int
+	// Distance is how far a direction swipe travels, as a fraction of
+	// the swipe axis (the element's or screen's height for up/down,
+	// width for left/right). 0 uses the default (0.6). Range 0.2–1.
+	Distance float64
 	// Scale and Rotation shape a pinch: Scale 2 spreads the fingers to
 	// twice their distance (zoom in), 0.5 brings them to half (zoom out),
 	// 0 leaves it (as 1); Rotation turns them by that many degrees,
@@ -118,6 +122,9 @@ func (a Action) check() *Result {
 	case "swipe":
 		if a.DurationMS != 0 && (a.DurationMS < 80 || a.DurationMS > 1200) {
 			return bad("duration_ms must be between 80 and 1200.")
+		}
+		if a.Distance != 0 && (a.Distance < 0.2 || a.Distance > 1) {
+			return bad("distance must be between 0.2 and 1 (a fraction of the swipe axis), or omitted for the default.")
 		}
 		hasDir := a.Direction != ""
 		hasPts := a.From != nil || a.To != nil
@@ -243,6 +250,9 @@ func (a Action) args(c Call) string {
 	}
 	if a.DurationMS != 0 {
 		m["duration_ms"] = a.DurationMS
+		if a.Distance > 0 {
+			m["distance"] = a.Distance
+		}
 	}
 	if a.Scale != 0 {
 		m["scale"] = a.Scale
@@ -1037,7 +1047,7 @@ func (g *Gateway) prepare(ctx context.Context, l *lease, a Action, cur *screen.S
 			if a.list != nil {
 				p.from, p.to = listSwipeLine(area, a.Direction, a.list.travel, a.list.lane)
 			} else {
-				p.from, p.to = swipeLine(area, a.Direction)
+				p.from, p.to = swipeLineDistance(area, a.Direction, a.Distance)
 			}
 		}
 		p.input.Move = screen.Point{X: p.to.X - p.from.X, Y: p.to.Y - p.from.Y}
@@ -1162,17 +1172,60 @@ func listSwipeLine(area screen.Rect, dir string, travel, lane int) (from, to scr
 // swipeLine returns a swipe across the middle of area, where direction is
 // where the finger moves: "up" scrolls content down.
 func swipeLine(area screen.Rect, dir string) (from, to screen.Point) {
+	return swipeLineDistance(area, dir, 0)
+}
+
+// swipeLineDistance is swipeLine with a travel fraction of the axis.
+// distance 0 (and anything outside 0.2–1) uses the default 0.6, which
+// matches the older 3/10-from-centre line.
+func swipeLineDistance(area screen.Rect, dir string, distance float64) (from, to screen.Point) {
+	if distance < 0.2 || distance > 1 {
+		distance = 0.6
+	}
 	c := area.Center()
-	dy, dx := area.H*3/10, area.W*3/10
+	dy := int(float64(area.H) * distance / 2)
+	dx := int(float64(area.W) * distance / 2)
+	if dy < 1 {
+		dy = 1
+	}
+	if dx < 1 {
+		dx = 1
+	}
+	clampY := func(y int) int {
+		lo, hi := area.Y+1, area.Y+area.H-2
+		if hi < lo {
+			return c.Y
+		}
+		if y < lo {
+			return lo
+		}
+		if y > hi {
+			return hi
+		}
+		return y
+	}
+	clampX := func(x int) int {
+		lo, hi := area.X+1, area.X+area.W-2
+		if hi < lo {
+			return c.X
+		}
+		if x < lo {
+			return lo
+		}
+		if x > hi {
+			return hi
+		}
+		return x
+	}
 	switch dir {
 	case "up":
-		return screen.Point{X: c.X, Y: c.Y + dy}, screen.Point{X: c.X, Y: c.Y - dy}
+		return screen.Point{X: c.X, Y: clampY(c.Y + dy)}, screen.Point{X: c.X, Y: clampY(c.Y - dy)}
 	case "down":
-		return screen.Point{X: c.X, Y: c.Y - dy}, screen.Point{X: c.X, Y: c.Y + dy}
+		return screen.Point{X: c.X, Y: clampY(c.Y - dy)}, screen.Point{X: c.X, Y: clampY(c.Y + dy)}
 	case "left":
-		return screen.Point{X: c.X + dx, Y: c.Y}, screen.Point{X: c.X - dx, Y: c.Y}
+		return screen.Point{X: clampX(c.X + dx), Y: c.Y}, screen.Point{X: clampX(c.X - dx), Y: c.Y}
 	}
-	return screen.Point{X: c.X - dx, Y: c.Y}, screen.Point{X: c.X + dx, Y: c.Y}
+	return screen.Point{X: clampX(c.X - dx), Y: c.Y}, screen.Point{X: clampX(c.X + dx), Y: c.Y}
 }
 
 // tapPoint is where a tap on the element t by ref lands: its centre, unless
@@ -2101,6 +2154,21 @@ func (g *Gateway) executeOn(ctx context.Context, l *lease, c Call, a Action, p *
 	}
 	if inputNote != "" {
 		res.Message = strings.TrimSpace(res.Message + " " + inputNote)
+	}
+	if a.Tool == "type" {
+		res.TextVerified = typeTextVerified(inputNote)
+	}
+	if (a.Tool == "swipe" || a.Tool == "drag") && !early {
+		moved := screenLabels(from) != screenLabels(next)
+		res.Moved = &moved
+		if !moved {
+			res.Message = strings.TrimSpace(res.Message + " The screen's labels did not change after this swipe; a covering sheet may have bounced the list back, or the finger did not travel far enough. Observe, dismiss any overlay, or pass a larger distance (0.2 to 1).")
+		}
+	}
+	if a.Tool == "tap" {
+		if note := largeTargetNote(p, next); note != "" {
+			res.Message = strings.TrimSpace(res.Message + " " + note)
+		}
 	}
 	if n := unflipped(a, p, next); n != "" {
 		res.Message = strings.TrimSpace(res.Message + " " + n)

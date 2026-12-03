@@ -61,6 +61,18 @@ func StatusLine(res *gateway.Result) string {
 	if res.Setup != "" {
 		parts = append(parts, "setup: "+res.Setup)
 	}
+	if res.TextVerified != nil {
+		parts = append(parts, fmt.Sprintf("text_verified: %v", *res.TextVerified))
+	}
+	if res.Moved != nil {
+		parts = append(parts, fmt.Sprintf("moved: %v", *res.Moved))
+	}
+	if res.FrontendAvailable != nil {
+		parts = append(parts, fmt.Sprintf("frontend_available: %v", *res.FrontendAvailable))
+	}
+	if res.FrontendReason != "" {
+		parts = append(parts, "frontend_reason: "+res.FrontendReason)
+	}
 	if res.Scan != nil {
 		parts = append(parts, fmt.Sprintf("pages: %d", res.Scan.Pages))
 		parts = append(parts, "stop: "+res.Scan.Stop)
@@ -135,6 +147,13 @@ func writeResult(b *strings.Builder, res *gateway.Result, indent string) {
 		default:
 			line(sw.Name + ": " + switchValue(sw.Value))
 		}
+	}
+	if a := res.Foreground; a != nil {
+		name := a.Name
+		if name == "" {
+			name = a.ID
+		}
+		line(fmt.Sprintf("in front: %s (%s)", name, a.ID))
 	}
 	if len(res.Apps) > 0 {
 		for _, a := range res.Apps {
