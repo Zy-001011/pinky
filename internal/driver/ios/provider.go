@@ -246,23 +246,36 @@ func (p *Provider) foundOnly(e goios.DeviceEntry) bool {
 
 // entries picks one usbmuxd entry per phone, sorted by UDID. A phone on USB
 // and Wi-Fi at once is listed twice; USB wins. Entries over the network
-// count only while Pinky uses phones over Wi-Fi, and not for phones the
-// person removed or ignored (wifi.go).
+// usually count only while Pinky uses phones over Wi-Fi, and not for phones
+// the person removed or ignored (wifi.go). When the setting is off, a
+// phone already in use that just lost its cable can still use a leftover
+// Network listing as a USB-loss fallback, without turning the setting on.
 func (p *Provider) entries(list []goios.DeviceEntry) []goios.DeviceEntry {
+	hasUSB := map[string]bool{}
+	for _, e := range list {
+		if p.Only != nil && !p.Only[e.Properties.SerialNumber] {
+			continue
+		}
+		if e.Properties.ConnectionType != "Network" {
+			hasUSB[e.Properties.SerialNumber] = true
+		}
+	}
+	p.noteCabled(hasUSB)
 	byID := map[string]goios.DeviceEntry{}
 	for _, e := range list {
 		if p.Only != nil && !p.Only[e.Properties.SerialNumber] {
 			continue
 		}
-		if e.Properties.ConnectionType == "Network" && !p.listedOverWiFi(e.Properties.SerialNumber) {
+		id := e.Properties.SerialNumber
+		if e.Properties.ConnectionType == "Network" && !p.includeNetworkEntry(id, hasUSB[id]) {
 			continue
 		}
-		id := e.Properties.SerialNumber
 		if prev, ok := byID[id]; ok && prev.Properties.ConnectionType == "USB" {
-			continue
+			continue // USB wins when it's listed both ways
 		}
 		byID[id] = e
 	}
+	p.clearNetworkFallback(hasUSB)
 	out := make([]goios.DeviceEntry, 0, len(byID))
 	for _, e := range byID {
 		out = append(out, e)

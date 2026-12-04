@@ -11,6 +11,13 @@ import (
 	"github.com/DIYgod/pinky/internal/screen"
 )
 
+func init() {
+	// Production waits usbGoneGrace before treating a missing USB listing
+	// as a disconnect. Tests that unplug a phone expect it offline on the
+	// next pass, unless they set the grace themselves.
+	usbGoneGrace = 0
+}
+
 // cowork is Claude Cowork as Pinky sees it: an agent on this computer
 // whose client runs several conversations over one MCP session, and moves
 // them all to a new session now and then.

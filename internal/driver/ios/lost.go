@@ -195,7 +195,10 @@ func (p *Provider) lostPhones(listed, cabled, netted map[string]bool) []driver.I
 	p.mu.Unlock()
 	w.mu.Lock()
 	if w.cabled == nil {
-		w.cabled, w.netted = map[string]time.Time{}, map[string]time.Time{}
+		w.cabled = map[string]time.Time{}
+	}
+	if w.netted == nil {
+		w.netted = map[string]time.Time{}
 	}
 	for id := range cabled {
 		w.cabled[id] = now

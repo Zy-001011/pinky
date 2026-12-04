@@ -466,10 +466,20 @@ func (g *Gateway) discover(ctx context.Context) {
 			}
 			if d.unlistedAt.IsZero() {
 				d.unlistedAt = now
+				if d.online && usbUnlistedGrace(d, now) {
+					g.log.Info("device unlisted; waiting to see if the cable comes back",
+						"device", id, "grace", usbGoneGrace)
+				}
 			}
 			switch {
 			case d.online:
-				gone = append(gone, d)
+				// A successful List that simply omits the phone is not the
+				// same as a failed listing (one hiccup must not unplug a
+				// phone that never left its cable). A USB session often
+				// vanishes from usbmuxd for a second or two and comes back.
+				if !usbUnlistedGrace(d, now) {
+					gone = append(gone, d)
+				}
 			case g.paused[id]:
 				// Paused: it stays on the list, and plugging it in from
 				// now resumes it (pause.go).
@@ -543,6 +553,33 @@ func (g *Gateway) discover(ctx context.Context) {
 // long enough for a phone that restarts while it is set up (Developer
 // Mode) to come back as itself. A variable for tests.
 var unopenedGrace = 2 * time.Minute
+
+// usbGoneGrace is how long an open phone on a cable stays listed online
+// after its provider stops listing it. usbmuxd can drop a phone for a
+// second or two (MuxReceivedUSBData lost data, a USB re-enumeration) and
+// list it again; marking it offline at once tore the session down and, in
+// practice, the phone sometimes took minutes to come back. Absences longer
+// than this still go offline. A variable for tests.
+var usbGoneGrace = 8 * time.Second
+
+// usbUnlistedGrace reports whether an online phone that this pass did not
+// list should stay online a little longer. Only a session opened over USB:
+// a Wi-Fi session that disappears is already held by the provider when the
+// phone sleeps, and this wait must not delay a real drop from the network.
+// The caller holds g.mu.
+func usbUnlistedGrace(d *device, now time.Time) bool {
+	if usbGoneGrace <= 0 || d.unlistedAt.IsZero() {
+		return false
+	}
+	over := d.over
+	if over == "" {
+		over = d.info.Connection
+	}
+	if over != "" && over != "usb" {
+		return false
+	}
+	return now.Sub(d.unlistedAt) < usbGoneGrace
+}
 
 // emulatorGrace is how long an Android emulator that its provider no
 // longer lists stays on the list, offline, before it is forgotten with its
