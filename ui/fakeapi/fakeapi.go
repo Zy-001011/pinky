@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/DIYgod/pinky/internal/applogstore"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/screen"
@@ -89,17 +91,20 @@ type Options struct {
 	// HoldSetup keeps a phone ConnectPhone plugs in at "USB debugging is
 	// off" until FinishSetup, rather than for a few seconds at Speed.
 	HoldSetup bool
+	// DataDir, when set, is where app log files are written. Empty uses a
+	// temporary folder for the life of the API.
+	DataDir string
 }
 
 // Input is one input the person sent through the mirror.
 type Input struct {
 	Device string
-	Kind   string // "touch", "touch2", "key", "text"
+	Kind   string // "touch", "touch2", "key", "text", "switch"
 	Action driver.TouchAction
 	Point  screen.Point
 	Point2 screen.Point // the second finger of "touch2"
 	Key    driver.Key
-	Text   string
+	Text   string // "switch": name=value
 }
 
 // API is the fake gateway. It is safe for concurrent use.
@@ -113,6 +118,7 @@ type API struct {
 	tasks     []*task
 	needs     []*need
 	history   []gateway.TaskView
+	deleted   []string // tasks DeleteTasks deleted
 	subs      map[chan gateway.Event]struct{}
 	inputs    []Input
 	nextID    int
@@ -144,11 +150,25 @@ type API struct {
 	wifiOff    bool             // iPhones over Wi-Fi turned off (wifi.go)
 	restarts   []string         // RestartDeviceService reasons (wifi.go)
 	restartErr error
+	quiet      bool          // restarts of the device service without a password allowed (wifi.go)
+	quietWhy   []string      // SetQuietRestart reasons
 	trusted    []string      // TrustPhone's phones (wifi.go)
 	dlErr      error         // what DownloadDiskImage fails with (iphone.go)
 	dlHold     chan struct{} // closed when held downloads go on (HoldDownload)
+	hlp        helperFake    // installing the iPhone helper (helper.go)
 	tn         *fakeTailnet  // Tailscale on this computer (tailnet.go)
 	virt       *virtualState // Simulators and emulators (virtual.go)
+
+	vit *vitalsState // phones' battery and storage (vitals.go)
+
+	uw unlockWindows // unlock without asking (unlockwindow.go)
+
+	logStore   *applogstore.Store
+	capturing  map[string]driver.App // device id -> selected app
+	capFollow  map[string]bool
+	capFlushed map[string]int // app key -> how many scripted lines already written
+	capFront   map[string]driver.FrontendStatus
+	capStopped int
 }
 
 type device struct {
@@ -173,6 +193,23 @@ type device struct {
 	updateAsks bool
 	way        string // iPhone: the connection the person chose
 	connecting string // the status line while the fake "opens" it (wifi.go)
+	paused     bool   // the person paused Pinky's connection to it (pause.go)
+	streams    int    // its streams open now, for DeviceView.Streaming
+	rotation   string // the screen's rotation the person set; "" is portrait
+	screenOff  bool   // its screen is off without a lock screen (SetScreenOff)
+	// unlockUntil is when its unlock window ends, zero without one, and
+	// unlockRefused whether the phone refused the PIN one entered
+	// (unlockwindow.go).
+	unlockUntil   time.Time
+	unlockRefused bool
+	logs          []driver.LogLine
+	appLogs       map[string][]driver.LogLine
+	front         driver.App
+	frontPID      int
+	logsErr       error
+	reached       int // ReachLock calls
+	unlocked      int // Unlock calls
+	logStopped    int // StopRuntimeLogs calls
 }
 
 type task struct {
@@ -209,7 +246,16 @@ func New(opt Options) *API {
 		opt.Scenario = OnePhone
 	}
 	a := &API{opt: opt, subs: map[chan gateway.Event]struct{}{}, shotCache: map[string]image.Image{},
-		agents: defaultAgents(), mediaFiles: map[string]string{}, unrecorded: map[string]bool{}, keepDays: 30}
+		agents: defaultAgents(), mediaFiles: map[string]string{}, unrecorded: map[string]bool{}, keepDays: 30,
+		capturing: map[string]driver.App{}, capFollow: map[string]bool{}, capFlushed: map[string]int{},
+		capFront: map[string]driver.FrontendStatus{}}
+	root := opt.DataDir
+	if root == "" {
+		root, _ = os.MkdirTemp("", "pinky-fake-applogs-")
+	}
+	if st, err := applogstore.Open(root); err == nil {
+		a.logStore = st
+	}
 	a.history = seedHistory(opt.Now())
 	a.Play(opt.Scenario)
 	return a
@@ -422,7 +468,17 @@ func (a *API) deviceView(d *device) gateway.DeviceView {
 	if running {
 		v.TaskID = d.task.view.ID
 	}
+	v.Paused = d.paused
+	v.Streaming = d.info.State == driver.StateOnline && !d.paused && d.streams > 0
+	if a.opt.Now().Before(d.unlockUntil) {
+		v.UnlockUntil = d.unlockUntil
+	}
+	v.UnlockRefused = d.unlockRefused
 	switch {
+	case d.paused:
+		v.Status, v.StatusLine = gateway.DeviceOffline, "Paused"
+		v.Info.State, v.Info.Setup, v.Info.Detail = driver.StateOffline, "", ""
+		v.Features = gateway.Features{}
 	case d.connecting != "":
 		v.Status, v.StatusLine = gateway.DeviceConnecting, d.connecting
 		v.Info.State = driver.StateOffline
@@ -434,8 +490,12 @@ func (a *API) deviceView(d *device) gateway.DeviceView {
 		v.Status, v.StatusLine = gateway.DeviceNeedsSetup, "Found on Wi-Fi"
 	case d.info.Setup == driver.SetupDeviceService && d.info.State == driver.StateNeedsSetup:
 		v.Status, v.StatusLine = gateway.DeviceNeedsSetup, "Lost on Wi-Fi"
+	case d.info.Setup == driver.SetupOwnHotspot && d.info.State == driver.StateNeedsSetup:
+		v.Status, v.StatusLine = gateway.DeviceNeedsSetup, "Lost on its hotspot"
 	case d.info.Setup == driver.SetupPhoneChanged && d.info.State == driver.StateNeedsSetup:
 		v.Status, v.StatusLine = gateway.DeviceNeedsSetup, "Not the same phone"
+	case d.info.Setup == driver.SetupMediaInUse && d.info.State == driver.StateNeedsSetup:
+		v.Status, v.StatusLine = gateway.DeviceNeedsSetup, "Camera or microphone in use"
 	case d.info.State != driver.StateOnline:
 		// Plugged in, waiting for a step, as the gateway lists such a phone
 		// (statusLocked), also while a task waits for it.
@@ -450,6 +510,8 @@ func (a *API) deviceView(d *device) gateway.DeviceView {
 		v.Status, v.StatusLine = gateway.DeviceWorking, d.statusLine
 	case d.locked:
 		v.Status, v.StatusLine = gateway.DeviceLocked, "Locked"
+	case d.screenOff:
+		v.Status, v.StatusLine, v.ScreenOff = gateway.DeviceIdle, "Screen off", true
 	default:
 		v.Status, v.StatusLine = gateway.DeviceIdle, "Idle"
 	}
@@ -590,6 +652,437 @@ func (a *API) Decide(needID string, d gateway.Decision, note string) error {
 	return nil
 }
 
+// RuntimeLogs is the phone's runtime log for the person. A phone with
+// no scripted lines gets two, one of which looks like a password, so the
+// client can show that it hides such values.
+func (a *API) RuntimeLogs(_ context.Context, deviceID string, q driver.LogQuery) (driver.LogResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return driver.LogResult{}, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.logsErr != nil {
+		return driver.LogResult{}, d.logsErr
+	}
+	lines := d.logs
+	if lines == nil {
+		lines = defaultRuntimeLogs()
+	}
+	var kept []driver.LogLine
+	for _, l := range lines {
+		if q.Keep(l) {
+			kept = append(kept, l)
+		}
+	}
+	return driver.LogResult{Lines: kept, Live: d.info.Platform == driver.IOS}, nil
+}
+
+func defaultRuntimeLogs() []driver.LogLine {
+	return []driver.LogLine{
+		{Time: time.Unix(1_700_000_000, 0), PID: 100, Level: driver.LevelInfo, Tag: "Pinky", Text: "phone is ready"},
+		{Time: time.Unix(1_700_000_001, 0), PID: 220, Level: driver.LevelError, Tag: "App", Text: "sign-in password=s3cret-value"},
+	}
+}
+
+const defaultLogAppID = "com.dinely.app"
+
+func defaultLogApp() driver.App {
+	return driver.App{ID: defaultLogAppID, Name: "Dinely"}
+}
+
+func defaultFrontendLog() driver.LogLine {
+	return driver.LogLine{
+		Time: time.Unix(1_700_000_003, 0), PID: 100, Level: driver.LevelInfo,
+		Tag: "chromium", Text: `[INFO:CONSOLE(1)] "cart ready"`,
+	}
+}
+
+func defaultOtherAppLogs() []driver.LogLine {
+	return []driver.LogLine{{
+		Time: time.Unix(1_700_000_004, 0), PID: 500, Level: driver.LevelInfo,
+		Tag: "Chatter", Text: "message from the other app",
+	}}
+}
+
+func defaultAppLogMap() map[string][]driver.LogLine {
+	dinely := append(defaultRuntimeLogs(), defaultFrontendLog())
+	return map[string][]driver.LogLine{
+		defaultLogAppID:   dinely,
+		"com.chatter.app": defaultOtherAppLogs(),
+	}
+}
+
+func (d *device) ensureAppLogs() {
+	if d.appLogs == nil {
+		d.appLogs = defaultAppLogMap()
+	}
+	if d.front.ID == "" {
+		d.front = defaultLogApp()
+		d.frontPID = 100
+	}
+}
+
+// AppendRuntimeLog adds a line to the phone's runtime log, seeding the
+// usual two scripted lines first when none were set.
+func (a *API) AppendRuntimeLog(deviceID string, line driver.LogLine) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.logs == nil {
+		d.logs = defaultRuntimeLogs()
+	}
+	d.logs = append(d.logs, line)
+	d.ensureAppLogs()
+	appID := d.front.ID
+	if appID == "" {
+		appID = defaultLogAppID
+	}
+	d.appLogs[appID] = append(d.appLogs[appID], line)
+	if _, ok := a.capturing[d.info.ID]; ok {
+		a.flushAppLogsLocked(d, appID)
+	}
+	return nil
+}
+
+// StopRuntimeLogs ends a follow, as the gateway does when the person
+// turns logs off.
+func (a *API) StopRuntimeLogs(deviceID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if d := a.device(deviceID); d != nil {
+		d.logStopped++
+	}
+}
+
+// AppRuntimeLogs is one app's process log for the person. Source is not
+// applied here: the pane filters native vs frontend from the same buffer.
+func (a *API) AppRuntimeLogs(_ context.Context, deviceID string, q driver.LogQuery) (driver.LogResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return driver.LogResult{}, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.logsErr != nil {
+		return driver.LogResult{}, d.logsErr
+	}
+	d.ensureAppLogs()
+	lines := d.appLogs[q.App.ID]
+	if q.App.ID == "" {
+		return driver.LogResult{}, fmt.Errorf("fakeapi: no app")
+	}
+	var kept []driver.LogLine
+	for _, l := range lines {
+		if q.Keep(l) {
+			kept = append(kept, l)
+		}
+	}
+	return driver.LogResult{Lines: kept, Live: d.info.Platform == driver.IOS}, nil
+}
+
+func capKey(deviceID, appID string) string { return deviceID + "\x1f" + appID }
+
+func (a *API) flushAppLogsLocked(d *device, appID string) {
+	if a.logStore == nil || d == nil || appID == "" {
+		return
+	}
+	d.ensureAppLogs()
+	lines := d.appLogs[appID]
+	key := capKey(d.info.ID, appID)
+	already := a.capFlushed[key]
+	if already > len(lines) {
+		already = 0
+	}
+	var native, front []driver.LogLine
+	for _, l := range lines[already:] {
+		l.Text = driver.RedactLogText(l.Text)
+		l.Tag = driver.RedactLogText(l.Tag)
+		if driver.IsFrontendLog(l) {
+			front = append(front, l)
+		} else {
+			native = append(native, l)
+		}
+	}
+	a.capFlushed[key] = len(lines)
+	_ = a.logStore.Append(d.info.ID, appID, driver.LogSourceNative, native)
+	_ = a.logStore.Append(d.info.ID, appID, driver.LogSourceFrontend, front)
+	st := a.capFront[d.info.ID]
+	if len(front) > 0 || st.Available {
+		st.Available = true
+		st.Reason = ""
+	} else if st.Reason == "" {
+		st.Reason = driver.FrontendNeedDebugging
+	}
+	a.capFront[d.info.ID] = st
+}
+
+// StartAppLogCapture begins writing the selected app's lines to files
+// while an agent task is running. It is a no-op while the phone is idle.
+func (a *API) StartAppLogCapture(_ context.Context, deviceID string, app driver.App, follow bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.task == nil || isFinished(d.task.view.State) {
+		return nil
+	}
+	d.ensureAppLogs()
+	if app.ID == "" {
+		app = d.front
+	}
+	a.capturing[deviceID] = app
+	a.capFollow[deviceID] = follow
+	if app.ID != "" {
+		a.flushAppLogsLocked(d, app.ID)
+	}
+	return nil
+}
+
+// StopAppLogCapture ends the person's file-backed follow.
+func (a *API) StopAppLogCapture(deviceID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.capturing, deviceID)
+	delete(a.capFollow, deviceID)
+	a.capStopped++
+}
+
+// AppLogDir is the folder of one app's files.
+func (a *API) AppLogDir(deviceID, appID string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.logStore == nil || deviceID == "" || appID == "" {
+		return ""
+	}
+	return a.logStore.AppDir(deviceID, appID)
+}
+
+// AppLogFile is today's file for one app and source.
+func (a *API) AppLogFile(deviceID, appID string, source driver.LogSource) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.logStore == nil || deviceID == "" || appID == "" {
+		return ""
+	}
+	return a.logStore.File(deviceID, appID, source, time.Now())
+}
+
+// AppLogCaptureStopCount is how many times the person's file-backed
+// follow was stopped, for tests.
+func (a *API) AppLogCaptureStopCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.capStopped
+}
+
+// AppLogCapturing reports whether file-backed collection is running.
+func (a *API) AppLogCapturing(deviceID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.capturing[deviceID]
+	return ok
+}
+
+// StartAgentTask puts an AI-agent task on the phone, leaving Idle, and
+// starts file-backed log capture the way the gateway does on a lease.
+func (a *API) StartAgentTask(deviceID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.task == nil || isFinished(d.task.view.State) {
+		a.newTask(d, "Agent task", "Agent task")
+	}
+	d.ensureAppLogs()
+	app := d.front
+	a.capturing[deviceID] = app
+	a.capFollow[deviceID] = true
+	if app.ID != "" {
+		a.flushAppLogsLocked(d, app.ID)
+	}
+	return nil
+}
+
+// EndAgentTask ends the running agent task, returns the phone to Idle,
+// and stops file-backed log capture.
+func (a *API) EndAgentTask(deviceID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return
+	}
+	if d.task != nil && !isFinished(d.task.view.State) {
+		a.finishLocked(d.task, gateway.TaskDone)
+	}
+	if _, ok := a.capturing[deviceID]; ok {
+		delete(a.capturing, deviceID)
+		delete(a.capFollow, deviceID)
+		a.capStopped++
+	}
+}
+
+// PersonAppLogs reads the persisted lines for the pane.
+func (a *API) PersonAppLogs(_ context.Context, deviceID string, q driver.LogQuery) (gateway.AppLogView, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return gateway.AppLogView{}, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	if d.logsErr != nil {
+		return gateway.AppLogView{}, d.logsErr
+	}
+	if q.App.ID == "" {
+		return gateway.AppLogView{}, fmt.Errorf("fakeapi: no app")
+	}
+	d.ensureAppLogs()
+	if _, ok := a.capturing[deviceID]; !ok {
+		a.capturing[deviceID] = q.App
+	}
+	a.flushAppLogsLocked(d, q.App.ID)
+	out := gateway.AppLogView{Frontend: a.capFront[deviceID]}
+	if a.logStore != nil {
+		out.Dir = a.logStore.AppDir(deviceID, q.App.ID)
+		lines, dropped, err := a.logStore.Read(deviceID, q.App.ID, q.Source, q.Since, q.Max)
+		if err != nil {
+			return out, err
+		}
+		var kept []driver.LogLine
+		for _, l := range lines {
+			if q.Keep(l) {
+				kept = append(kept, l)
+			}
+		}
+		out.Lines, out.Dropped = kept, dropped
+	}
+	out.Live = true
+	return out, nil
+}
+
+// SetFrontendStatus is for tests of the empty-state reason.
+func (a *API) SetFrontendStatus(deviceID string, st driver.FrontendStatus) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.capFront == nil {
+		a.capFront = map[string]driver.FrontendStatus{}
+	}
+	a.capFront[deviceID] = st
+}
+
+// DeviceApps lists the scripted apps on one phone, for the log pane.
+func (a *API) DeviceApps(_ context.Context, deviceID string) ([]gateway.InstalledApp, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return nil, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.ensureAppLogs()
+	return []gateway.InstalledApp{
+		{ID: defaultLogAppID, Name: "Dinely", Phone: d.info.Name},
+		{ID: "com.chatter.app", Name: "Chatter", Phone: d.info.Name},
+	}, nil
+}
+
+// ForegroundApp is the app in front on a fake phone, Dinely by default.
+func (a *API) ForegroundApp(_ context.Context, deviceID string) (gateway.FrontApp, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return gateway.FrontApp{}, fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.ensureAppLogs()
+	return gateway.FrontApp{App: d.front, PID: d.frontPID}, nil
+}
+
+// SetForegroundApp is for tests that change the app in front.
+func (a *API) SetForegroundApp(deviceID string, app driver.App, pid int) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.ensureAppLogs()
+	d.front = app
+	d.frontPID = pid
+	return nil
+}
+
+// AppendAppLog adds a line to one app's log, seeding the defaults first.
+func (a *API) AppendAppLog(deviceID, appID string, line driver.LogLine) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.ensureAppLogs()
+	d.appLogs[appID] = append(d.appLogs[appID], line)
+	return nil
+}
+
+// LogStopCount is how many times StopRuntimeLogs ran for a phone, for tests.
+func (a *API) LogStopCount(deviceID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return 0
+	}
+	return d.logStopped
+}
+
+// UnlockCount is how many times Unlock ran for a phone, for tests.
+func (a *API) UnlockCount(deviceID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return 0
+	}
+	return d.unlocked
+}
+
+// ReachCount is how many times ReachLock ran for a phone, for tests.
+func (a *API) ReachCount(deviceID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	if d == nil {
+		return 0
+	}
+	return d.reached
+}
+
+// ReachLock brings up the lock screen without typing a passcode and
+// without unlocking a phone that is still locked.
+func (a *API) ReachLock(deviceID string) error {
+	a.mu.Lock()
+	d := a.device(deviceID)
+	if d == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.reached++
+	locked := d.locked
+	a.mu.Unlock()
+	if locked {
+		return fmt.Errorf("the passcode screen is up: %w", driver.ErrPINNotEntered)
+	}
+	return nil
+}
+
 // Unlock implements gateway.API.
 func (a *API) Unlock(deviceID string) error {
 	a.mu.Lock()
@@ -606,12 +1099,52 @@ func (a *API) Unlock(deviceID string) error {
 			break
 		}
 	}
-	d.locked = false
+	d.locked, d.unlockRefused = false, false
+	d.unlocked++
 	a.mu.Unlock()
 	if n != nil {
 		n.decision <- decision{d: gateway.AllowOnce}
 	}
 	a.emit(gateway.Event{Kind: gateway.EventNeeds, DeviceID: deviceID})
+	a.emit(gateway.Event{Kind: gateway.EventDevices, DeviceID: deviceID})
+	return nil
+}
+
+// Wake implements gateway.API: the screen turns on.
+func (a *API) Wake(deviceID string) error {
+	return a.setScreenOff(deviceID, false)
+}
+
+// SetScreenOff turns the device's screen off or on, without a lock screen,
+// as an Android TV in standby (DeviceView.ScreenOff).
+func (a *API) SetScreenOff(deviceID string, off bool) error {
+	return a.setScreenOff(deviceID, off)
+}
+
+// SetLocked locks or unlocks the phone, as when its screen turns off and
+// a lock screen comes up.
+func (a *API) SetLocked(deviceID string, locked bool) error {
+	a.mu.Lock()
+	d := a.device(deviceID)
+	if d == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.locked = locked
+	a.mu.Unlock()
+	a.emit(gateway.Event{Kind: gateway.EventDevices, DeviceID: deviceID})
+	return nil
+}
+
+func (a *API) setScreenOff(deviceID string, off bool) error {
+	a.mu.Lock()
+	d := a.device(deviceID)
+	if d == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	}
+	d.screenOff = off
+	a.mu.Unlock()
 	a.emit(gateway.Event{Kind: gateway.EventDevices, DeviceID: deviceID})
 	return nil
 }
@@ -763,7 +1296,38 @@ func (a *API) Stream(ctx context.Context, deviceID string, opt driver.StreamOpti
 	if opt.MaxFPS > 0 && opt.MaxFPS < fps {
 		fps = opt.MaxFPS
 	}
-	return startStream(ctx, a.opt.FFmpeg, codec, src, w, h, fps)
+	s, err := startStream(ctx, a.opt.FFmpeg, codec, src, w, h, fps)
+	if err != nil {
+		return nil, err
+	}
+	return a.counted(d, s), nil
+}
+
+// countedStream counts itself among its phone's open streams until it
+// closes, as the gateway's Streaming does.
+type countedStream struct {
+	driver.Stream
+	once sync.Once
+	done func()
+}
+
+func (s *countedStream) Close() error {
+	s.once.Do(s.done)
+	return s.Stream.Close()
+}
+
+func (a *API) counted(d *device, s driver.Stream) driver.Stream {
+	a.mu.Lock()
+	d.streams++
+	id := d.info.ID
+	a.mu.Unlock()
+	a.emit(gateway.Event{Kind: gateway.EventDevices, DeviceID: id})
+	return &countedStream{Stream: s, done: func() {
+		a.mu.Lock()
+		d.streams--
+		a.mu.Unlock()
+		a.emit(gateway.Event{Kind: gateway.EventDevices, DeviceID: id})
+	}}
 }
 
 // Touch implements gateway.API. Input from the person pauses the agent.
@@ -875,3 +1439,39 @@ func cloneTask(t gateway.TaskView) gateway.TaskView {
 var errStopped = errors.New("fakeapi: scenario stopped")
 
 var _ gateway.API = (*API)(nil)
+
+// DeviceSwitch is the gateway's read of a phone's switch, for the Rotate
+// row of ⋯ under the mirror. Only the rotation is kept.
+func (a *API) DeviceSwitch(ctx context.Context, deviceID, name string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.device(deviceID)
+	switch {
+	case d == nil:
+		return "", fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
+	case d.info.State != driver.StateOnline:
+		return "", fmt.Errorf("fakeapi: %s: %w", d.info.Name, driver.ErrOffline)
+	case name != driver.SwitchRotation:
+		return "", fmt.Errorf("fakeapi: %s: %w", name, driver.ErrUnsupported)
+	case d.rotation == "":
+		return driver.RotationPortrait, nil
+	}
+	return d.rotation, nil
+}
+
+// SetDeviceSwitch is the person turning the screen from ⋯ under the
+// mirror: their input, which pauses the agent like a touch.
+func (a *API) SetDeviceSwitch(ctx context.Context, deviceID, name, value string) error {
+	if name != driver.SwitchRotation {
+		return fmt.Errorf("fakeapi: %s: %w", name, driver.ErrUnsupported)
+	}
+	if err := a.input(Input{Device: deviceID, Kind: "switch", Text: name + "=" + value}); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	if d := a.device(deviceID); d != nil {
+		d.rotation = value
+	}
+	a.mu.Unlock()
+	return nil
+}

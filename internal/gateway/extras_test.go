@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,19 +23,47 @@ import (
 type extraDev struct {
 	*demo.Device
 
-	mu       sync.Mutex
-	pin      string
-	entered  []string // PINs entered
-	screenOn bool
-	wakes    int
-	files    map[string]memFile
-	pushes   int
-	bgs      []*bgDisplay
-	refuse   map[string]bool // apps that will not run on a background display
-	bgErr    error           // OpenBackground fails with it
+	mu             sync.Mutex
+	pin            string
+	entered        []string // PINs entered
+	reached        int      // ReachLock calls
+	runtime        []driver.LogLine
+	runtimeStopped int
+	appLogs        map[string][]driver.LogLine
+	front          driver.App
+	frontPID       int
+	personLogs     map[string]int
+	agentLogs      map[string]bool
+	stopAgents     int
+	frontConsole   map[string][]driver.LogLine
+	frontReason    string
+	screenOn       bool
+	wakes          int
+	files          map[string]memFile
+	pushes         int
+	bgs            []*bgDisplay
+	refuse         map[string]bool // apps that will not run on a background display
+	bgErr          error           // OpenBackground fails with it
+	// bgOpening, when set, runs while OpenBackground opens a display, as
+	// the person may touch the phone during the seconds that takes.
+	bgOpening func()
 
 	pkgs      map[string]driver.Package // phone_app: a file holding a key is that package
 	installed map[string]string         // phone_app: scripted packages installed, id to version
+	devBuilds map[string]bool           // DevBuild: development builds, by app id
+	devErr    error                     // DevBuild fails with it
+	devAsked  []string                  // DevBuild: the app ids asked about
+
+	conn atomic.Value // string: Info's Connection, when set
+}
+
+// Info implements driver.Device; it takes no lock, as callers may hold x.mu.
+func (x *extraDev) Info() driver.Info {
+	info := x.Device.Info()
+	if c, _ := x.conn.Load().(string); c != "" {
+		info.Connection = c
+	}
+	return info
 }
 
 type memFile struct {
@@ -79,6 +108,56 @@ func (x *extraDev) Unlock(_ context.Context, pin string) error {
 	}
 	x.SetLocked(false)
 	return nil
+}
+
+func (x *extraDev) ReachLock(context.Context) error {
+	x.mu.Lock()
+	x.reached++
+	x.mu.Unlock()
+	locked, err := x.Locked(context.Background())
+	if err != nil || !locked {
+		return err
+	}
+	return fmt.Errorf("the passcode screen is up: %w", driver.ErrPINNotEntered)
+}
+
+func (x *extraDev) RuntimeLogs(context.Context, driver.LogQuery) (driver.LogResult, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return driver.LogResult{Lines: append([]driver.LogLine(nil), x.runtime...)}, nil
+}
+
+func (x *extraDev) StopRuntimeLogs() {
+	x.mu.Lock()
+	x.runtimeStopped++
+	x.runtime = nil
+	x.mu.Unlock()
+}
+
+func (x *extraDev) AppLogs(_ context.Context, q driver.LogQuery) (driver.LogResult, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	var lines []driver.LogLine
+	if x.appLogs != nil {
+		lines = append([]driver.LogLine(nil), x.appLogs[q.App.ID]...)
+	}
+	var kept []driver.LogLine
+	for _, l := range lines {
+		if q.Keep(l) {
+			kept = append(kept, l)
+		}
+	}
+	return driver.LogResult{Lines: kept}, nil
+}
+
+func (x *extraDev) AppCrashes(context.Context, driver.LogQuery) ([]driver.CrashReport, error) {
+	return nil, nil
+}
+
+func (x *extraDev) ForegroundApp(context.Context) (driver.App, int, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.front, x.frontPID, nil
 }
 
 func (x *extraDev) ListFiles(context.Context) ([]driver.FileInfo, error) {
@@ -129,6 +208,12 @@ func (x *extraDev) Push(_ context.Context, p string, r io.Reader, size int64, mt
 }
 
 func (x *extraDev) OpenBackground(context.Context, driver.BackgroundOptions) (driver.Device, error) {
+	x.mu.Lock()
+	opening := x.bgOpening
+	x.mu.Unlock()
+	if opening != nil {
+		opening()
+	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.bgErr != nil {
@@ -190,14 +275,89 @@ type extraProvider struct {
 func (p extraProvider) Open(context.Context, string) (driver.Device, error) { return p.x, nil }
 
 var (
-	_ driver.Waker        = (*extraDev)(nil)
-	_ driver.Unlocker     = (*extraDev)(nil)
-	_ driver.Files        = (*extraDev)(nil)
-	_ driver.Backgrounder = (*extraDev)(nil)
+	_ driver.Waker         = (*extraDev)(nil)
+	_ driver.Unlocker      = (*extraDev)(nil)
+	_ driver.ReachLocker   = (*extraDev)(nil)
+	_ driver.RuntimeLogger = (*extraDev)(nil)
+	_ driver.Files         = (*extraDev)(nil)
+	_ driver.Backgrounder  = (*extraDev)(nil)
 )
 
 // newExtraGateway runs a gateway on one extraDev, with history in a
 // temporary folder.
+
+func (x *extraDev) HoldPersonLogs(appID string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.personLogs == nil {
+		x.personLogs = map[string]int{}
+	}
+	x.personLogs[appID]++
+}
+
+func (x *extraDev) ReleasePersonLogs(appID string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.personLogs == nil {
+		return
+	}
+	n := x.personLogs[appID] - 1
+	if n <= 0 {
+		delete(x.personLogs, appID)
+		return
+	}
+	x.personLogs[appID] = n
+}
+
+func (x *extraDev) HasPersonLogs() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for _, n := range x.personLogs {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (x *extraDev) HoldAgentLogs(appID string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.agentLogs == nil {
+		x.agentLogs = map[string]bool{}
+	}
+	x.agentLogs[appID] = true
+}
+
+func (x *extraDev) StopAppLogs() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.stopAgents++
+	x.agentLogs = nil
+	if len(x.personLogs) == 0 {
+		// A task-ended stop must not wipe the scripted lines the person's
+		// capture still reads.
+	}
+}
+
+func (x *extraDev) WatchFrontendConsole(_ context.Context, app driver.App, emit func(driver.LogLine)) (driver.FrontendStatus, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.frontReason != "" {
+		return driver.FrontendStatus{Reason: x.frontReason}, nil
+	}
+	lines := x.frontConsole[app.ID]
+	if len(lines) == 0 {
+		return driver.FrontendStatus{Reason: driver.FrontendNeedDebugging}, nil
+	}
+	if emit != nil {
+		for _, l := range lines {
+			emit(l)
+		}
+	}
+	return driver.FrontendStatus{Available: true}, nil
+}
+
 func newExtraGateway(t *testing.T, x *extraDev, opts ...func(*Options)) *Gateway {
 	t.Helper()
 	pol := testPolicy(t)

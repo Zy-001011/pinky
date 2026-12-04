@@ -64,6 +64,9 @@ type SimProvider struct {
 	build    simBuild             // the WebDriverAgent build for the current Xcode
 	starting map[string]time.Time // by UDID: booted by StartVirtual, until listed as booted
 
+	brandMu sync.Mutex
+	brandOf string // the Products folder brandBuild last looked at
+
 	// For tests.
 	findXcodeFn func() (xcode, error)
 	simctlFn    func(ctx context.Context, args ...string) ([]byte, error)
@@ -471,7 +474,7 @@ func (p *SimProvider) helperState(x xcode) (driver.State, string, string) {
 		p.startBuildLocked(x)
 	}
 	return driver.StateNeedsSetup, driver.SetupPreparing,
-		"Pinky is building the WebDriverAgent helper for Simulators with Xcode " + x.Version + ", once per Xcode version; it takes a minute or two."
+		"Pinky is building WebDriverAgent for Simulators with Xcode " + x.Version + ", once per Xcode version; it takes a minute or two."
 }
 
 // startBuildLocked builds WebDriverAgent in the background. Under p.mu.
@@ -479,6 +482,7 @@ func (p *SimProvider) startBuildLocked(x xcode) {
 	b := &p.build
 	b.running, b.err = true, nil
 	key := b.key
+	log := p.logger()
 	build := p.buildFn
 	if build == nil {
 		dir := p.Dir
@@ -486,10 +490,9 @@ func (p *SimProvider) startBuildLocked(x xcode) {
 			if dir == "" {
 				return "", errors.New("Pinky has no folder to build WebDriverAgent in")
 			}
-			return buildWDA(ctx, dir, x, simArch(), &http.Client{Timeout: 2 * time.Minute})
+			return buildWDA(ctx, dir, x, simArch(), &http.Client{Timeout: 2 * time.Minute}, log)
 		}
 	}
-	log := p.logger()
 	log.Info("ios simulator: building WebDriverAgent", "xcode", x.Version, "build", x.Build, "wda", wdaVersion)
 	go func() {
 		start := time.Now()
@@ -550,6 +553,7 @@ func (p *SimProvider) Open(ctx context.Context, id string) (driver.Device, error
 	p.mu.Lock()
 	products := p.build.products
 	p.mu.Unlock()
+	p.brandBuild(ctx, x, products)
 	run, err := startRun(x, products, id, filepath.Join(p.Dir, "runs"))
 	if err != nil {
 		if errors.Is(err, errBuildGone) {
@@ -581,6 +585,33 @@ func (p *SimProvider) Open(ctx context.Context, id string) (driver.Device, error
 	d.appsFn = apps.list
 	p.logger().Info("ios simulator: WebDriverAgent started", "udid", id, "took", time.Since(start).Round(time.Millisecond))
 	return &simPhone{WDADevice: d, run: run}, nil
+}
+
+// brandBuild gives the runner in a build Pinky's name and icon
+// (helperbrand.go), once per build and before a run installs it: builds
+// this Pinky makes, and those an earlier Pinky made without. A runner it
+// could not brand works as well, under WebDriverAgent's name.
+func (p *SimProvider) brandBuild(ctx context.Context, x xcode, products string) {
+	p.brandMu.Lock()
+	defer p.brandMu.Unlock()
+	if products == "" || products == p.brandOf {
+		return
+	}
+	p.brandOf = products
+	app := runnerAppIn(products)
+	if app == "" {
+		return
+	}
+	start := time.Now()
+	changed, err := brandRunner(ctx, x, app)
+	switch {
+	case err != nil && ctx.Err() != nil:
+		p.brandOf = "" // the open gave up; the next one tries again
+	case err != nil:
+		p.logger().Warn("ios simulator: could not give the WDA runner Pinky's name and icon", "err", err)
+	case changed:
+		p.logger().Info("ios simulator: gave the WDA runner Pinky's name and icon", "took", time.Since(start).Round(time.Millisecond))
+	}
 }
 
 // errBuildGone is a build that went from its folder.
@@ -628,7 +659,7 @@ func (a *simApps) list(ctx context.Context) ([]driver.App, error) {
 	if err != nil {
 		return nil, err
 	}
-	apps, err := parseSimApps(b)
+	apps, err := parseSimApps(b, simLanguages(a.p.deviceSet(), a.udid))
 	if err != nil {
 		return nil, err
 	}
@@ -638,11 +669,14 @@ func (a *simApps) list(ctx context.Context) ([]driver.App, error) {
 
 // parseSimApps reads `simctl listapps`, a property list of apps by bundle
 // id. WebDriverAgent's runner is left out, as Pinky's helper, and so are
-// hidden apps.
-func parseSimApps(b []byte) ([]driver.App, error) {
+// hidden apps. Apps are named as the home screen names them in the first of
+// the Simulator's languages they have (langs, AppleLanguages), with their
+// Info.plist's names as aliases.
+func parseSimApps(b []byte, langs []string) ([]driver.App, error) {
 	var m map[string]struct {
 		DisplayName     string `plist:"CFBundleDisplayName"`
 		Name            string `plist:"CFBundleName"`
+		Path            string `plist:"Path"`
 		ApplicationType string `plist:"ApplicationType"`
 		IsHidden        any    `plist:"IsHidden"` // "1" in simctl's text, else a number or boolean
 	}
@@ -657,11 +691,9 @@ func parseSimApps(b []byte) ([]driver.App, error) {
 		if h := fmt.Sprint(a.IsHidden); h == "1" || h == "true" {
 			continue // not on the home screen, as CarPlay
 		}
-		name := a.DisplayName
-		if name == "" {
-			name = a.Name
-		}
-		apps = append(apps, driver.App{ID: id, Name: name, System: a.ApplicationType == "System"})
+		app := driver.App{ID: id, System: a.ApplicationType == "System"}
+		app.Name, app.Aliases = appNames(localizedAppName(a.Path, langs), a.DisplayName, a.Name)
+		apps = append(apps, app)
 	}
 	sort.Slice(apps, func(i, j int) bool { return apps[i].ID < apps[j].ID })
 	return apps, nil

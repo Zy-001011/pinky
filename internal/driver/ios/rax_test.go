@@ -1,10 +1,12 @@
 package ios
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/DIYgod/pinky/internal/policy"
 	"github.com/DIYgod/pinky/internal/screen"
 	"howett.net/plist"
 )
@@ -191,7 +193,11 @@ func TestRAXScreenElements(t *testing.T) {
 	host.Traits = traitRemoteHost
 	els = append(els, host, el(web, 0, xcLink, "Read more", axpRect{10, 20, 100, 30}))
 
-	got, keyboard := raxScreenElements(els, 3, 1125, 2436, "com.apple.Preferences")
+	got, keyboard, kbFrame := raxScreenElements(els, 3, 1125, 2436, "com.apple.Preferences")
+	// The keyboard's frame is the box of its keys, placed by their host.
+	if want := (screen.Rect{X: 9, Y: 1587, W: 206, H: 126}); kbFrame != want {
+		t.Errorf("keyboard frame %+v, want %+v", kbFrame, want)
+	}
 	if !keyboard {
 		t.Error("keyboard not detected")
 	}
@@ -244,7 +250,7 @@ func TestRAXScreenElementsWebContent(t *testing.T) {
 	for i := 1; i <= 8; i++ {
 		els = append(els, el(web, xcLink, axpRoleButton, string(rune('0'+i)), axpRect{float64(10 * i), 600, 8, 20}))
 	}
-	got, keyboard := raxScreenElements(els, 3, 1206, 2622, "com.apple.mobilesafari")
+	got, keyboard, _ := raxScreenElements(els, 3, 1206, 2622, "com.apple.mobilesafari")
 	if keyboard {
 		t.Error("a page's one-digit links took for a keyboard")
 	}
@@ -337,6 +343,84 @@ func TestRAXLabel(t *testing.T) {
 		if got := raxLabel(c.e, c.role); got != c.want {
 			t.Errorf("raxLabel(%+v) = %q, want %q", c.e, got, c.want)
 		}
+	}
+}
+
+// TestRAXContent checks which part of a text field's label is typed text,
+// which the credentials rule leaves out (GitHub issue #67).
+func TestRAXContent(t *testing.T) {
+	for _, c := range []struct {
+		e    raxElement
+		role string
+		want string
+	}{
+		{raxElement{Type: xcTextView, Label: "Note", Value: "Bring the code review notes"}, screen.RoleInput, "Bring the code review notes"},
+		{raxElement{Type: xcTextField, Value: "github.com/codes"}, screen.RoleInput, "github.com/codes"},
+		// iOS 27 gives an empty field its placeholder as its value.
+		{raxElement{Type: xcTextField, Value: "Alarm", ValueText: "Alarm", Placeholder: "Alarm"}, screen.RoleInput, ""},
+		{raxElement{Type: xcTextField, Label: "Code", Value: "Code"}, screen.RoleInput, ""},
+		{raxElement{Type: xcSecureTextField, Label: "Password", Value: "••••"}, screen.RoleInput, ""},
+		{raxElement{AXRole: axpRoleTextField, Traits: traitSecureText, Label: "Password", Value: "••••"}, screen.RoleInput, ""},
+		{raxElement{Label: "Clock", ValueText: "3:51 AM"}, screen.RoleButton, ""},
+	} {
+		if got := raxContent(c.e, c.role); got != c.want {
+			t.Errorf("raxContent(%+v) = %q, want %q", c.e, got, c.want)
+		}
+	}
+}
+
+// TestRAXHint: a web page's password field with no label but its
+// placeholder is named by what is typed into it once it shows its text
+// (a "Show" switch makes it an ordinary field). The placeholder still names
+// it to the credentials rule, as the hint does on Android, on both ways of
+// reading the screen.
+func TestRAXHint(t *testing.T) {
+	cases := []struct {
+		label, value, placeholder string
+		want                      bool
+	}{
+		{"", "Zq7-patch-pw", "Password", true},
+		{"", "482913", "Verification code", true},
+		{"", "alice", "User name", false},
+		// A field with a label keeps being named by it.
+		{"Search", "password manager", "Password", false},
+		// An empty field shows its placeholder as its label already.
+		{"", "Password", "Password", true},
+	}
+	check := func(path string, els []screen.Element, value string, want bool) {
+		t.Helper()
+		for _, e := range els {
+			if e.Role == screen.RoleInput {
+				if got := policy.IsCredentialField(&e); got != want {
+					t.Errorf("%s, %q: credential field %v, want %v (%+v)", path, value, got, want, e)
+				}
+				return
+			}
+		}
+		t.Errorf("%s, %q: no field in %+v", path, value, els)
+	}
+	for _, c := range cases {
+		els := []raxElement{
+			{Object: &axpObject{PID: 5, ID: 100, IsApp: true}, Parent: -1, Label: "Safari", Frame: axpRect{0, 0, 375, 812}, HasFrame: true, Type: 1},
+			{Object: &axpObject{PID: 5, ID: 1}, Type: xcTextField, AXRole: axpRoleTextField, Label: c.label, Value: c.value, ValueText: c.value, Placeholder: c.placeholder,
+				Frame: axpRect{20, 200, 335, 44}, HasFrame: true, IsElement: true, Enabled: true, Visible: true},
+		}
+		got, _, _ := raxScreenElements(els, 3, 1125, 2436, "com.apple.mobilesafari")
+		check("remoteAX", got, c.value, c.want)
+
+		field := map[string]any{"type": "TextField", "value": c.value, "placeholderValue": c.placeholder,
+			"isEnabled": "1", "isVisible": "1", "isAccessible": "1", "rect": map[string]any{"x": 20, "y": 200, "width": 335, "height": 44}}
+		if c.label != "" {
+			field["label"] = c.label
+		}
+		b, _ := json.Marshal(map[string]any{"type": "Application", "label": "Safari", "isEnabled": "1", "isVisible": "1",
+			"rect": map[string]any{"x": 0, "y": 0, "width": 375, "height": 812}, "children": []any{field}})
+		var root wdaNode
+		if err := json.Unmarshal(b, &root); err != nil {
+			t.Fatal(err)
+		}
+		got, _, _ = wdaScreenElements(&root, 3, 1125, 2436, "com.apple.mobilesafari")
+		check("WDA", got, c.value, c.want)
 	}
 }
 

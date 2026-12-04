@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -20,7 +21,11 @@ import (
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/mcp"
 	"github.com/DIYgod/pinky/internal/policy"
+	"github.com/DIYgod/pinky/internal/secret"
+	"github.com/DIYgod/pinky/internal/tailnet"
 	"github.com/DIYgod/pinky/internal/telemetry"
+	"github.com/DIYgod/pinky/internal/update"
+	"github.com/DIYgod/pinky/internal/webmirror"
 	"github.com/DIYgod/pinky/ui"
 )
 
@@ -31,13 +36,20 @@ func runDaemon(args []string) error {
 	verbose := fs.Bool("v", false, "log debug messages")
 	noUpdates := fs.Bool("no-update-check", false, "do not look for new versions of Pinky")
 	httpAddr := fs.String("http", "", `also serve MCP over Streamable HTTP at this address, such as "`+ui.DefaultRemoteAddr+`"; each request needs the agent token (`+"`pinky token`"+`)`)
+	mirror := fs.Bool("mirror", false, "also show the phones in a web browser at "+webmirror.URL()+"; its secret link is printed to a terminal only")
+	mirrorControl := fs.Bool("mirror-control", false, "with --mirror, also let the browser use the phones; the control link is printed to a terminal only")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := wordsUsageError(fs); err != nil {
 		return err
 	}
 	c.Log = newLogger(os.Stderr, *verbose)
 	if dirs, err := api.DefaultDirs(); err == nil && dirs.Ensure() == nil {
 		crashes := captureCrashes(dirs, "daemon", c.Log)
-		defer crashes.Stop()
+		// Not a plain Stop: a panic runs deferred calls, and a Stop removed the
+		// crash file before the runtime wrote the panic to it.
+		defer func() { crashes.Exit(recover()) }()
 		c.Crashes = crashes
 	}
 
@@ -45,11 +57,23 @@ func runDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Once the gateway has closed, as the app's settings say then.
+	var restarting bool
+	defer func() {
+		s := loadSettings(filepath.Join(rg.Dirs.Config, "settings.json"), c.Log)
+		stopADBAtQuit(s.StopADBOnQuit, c.Fake, restarting, c.Log)
+	}()
 	defer rg.Close()
-	// Recording, retention, iPhones over Wi-Fi and usage statistics follow
+	// Agents' copies of Pinky's skill follow this version.
+	go refreshSkills(c.Log)
+	// Recording and its folder, retention, iPhones over Wi-Fi and usage statistics follow
 	// the app's settings, when there are any.
 	s := loadSettings(filepath.Join(rg.Dirs.Config, "settings.json"), c.Log)
+	if err := rg.G.SetRecordingsDir(s.RecordingsDir); err != nil {
+		c.Log.Warn("settings: recordings folder", "err", err)
+	}
 	rg.G.SetRecording(s.Record)
+	rg.G.SetSmallerRecordings(s.SmallerRecordings)
 	rg.G.SetRetention(s.KeepDays)
 	rg.G.SetWiFi(s.IOSWiFi)
 	tctx, tstop := context.WithCancel(context.Background())
@@ -73,6 +97,13 @@ func runDaemon(args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "MCP over HTTP at %s\n", rg.Remote.URL())
 	}
+	if *mirror {
+		if err := rg.Mirror.Set(true); err != nil {
+			return err
+		}
+		rg.Mirror.SetControl(*mirrorControl)
+		printMirrorLinks(os.Stderr, rg.Mirror.Server)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -87,6 +118,7 @@ func runDaemon(args []string) error {
 		go daemonUpdates(ctx, upd, c.Log)
 	}
 	err = rg.Serve(ctx)
+	restarting = update.Restarting(rg.Dirs.Config)
 	c.Log.Info("gateway stopping")
 	return err
 }
@@ -101,6 +133,10 @@ type gatewayConfig struct {
 	// PIN hands out a phone's saved PIN for unlocking from the computer;
 	// nil turns that off (the daemon has no one to confirm it).
 	PIN func(ctx context.Context, deviceID string) (string, error)
+	// UnlockWindowPIN hands out a phone's saved PIN for unlocking it without
+	// asking for a while (gateway.Options.UnlockWindowPIN); nil turns that
+	// off, as for PIN.
+	UnlockWindowPIN func(ctx context.Context, deviceID string, length time.Duration) (string, error)
 	// Crashes is the process's crash capture, for usage statistics.
 	Crashes *telemetry.Crashes
 }
@@ -131,6 +167,8 @@ type runningGateway struct {
 	Remote *remoteAgents
 	// MCP serves agents, over the socket and HTTP.
 	MCP *mcp.Server
+	// Mirror shows the phones in a web browser while the web mirror is on.
+	Mirror *webMirror
 
 	ln  net.Listener
 	srv *api.Server
@@ -178,8 +216,11 @@ func startGateway(c gatewayConfig) (*runningGateway, error) {
 		ApprovalTimeout: c.ApprovalTimeout, IdleTimeout: c.IdleTimeout, NoScreenshots: c.NoScreenshots,
 		// Fake phones cannot hurt anything, so agents need no first approval
 		// and socket clients may answer approvals (for scripted tests).
-		TrustNewAgents: c.Fake,
-		PIN:            c.PIN,
+		TrustNewAgents:  c.Fake,
+		PIN:             c.PIN,
+		UnlockWindowPIN: c.UnlockWindowPIN,
+		TrafficKeys:     trafficKeys(c.Fake),
+		TrafficTailnet:  trafficTailnet(c.Fake),
 	})
 	if err != nil {
 		ln.Close()
@@ -194,8 +235,13 @@ func startGateway(c gatewayConfig) (*runningGateway, error) {
 	m := mcp.New(g, version)
 	srv := &api.Server{Gateway: g, MCP: m, Token: tok, Trusted: c.Fake, Version: version, Log: log}
 	log.Info("gateway ready", "socket", dirs.Socket(), "data", dataDir, "devices", len(g.Devices()), "fake", c.Fake, "pid", os.Getpid())
-	return &runningGateway{Dirs: dirs, DataDir: dataDir, Policy: pol, G: g, Remote: newRemoteAgents(m, tok, log), MCP: m,
-		ln: ln, srv: srv, log: log}, nil
+	// Pinky runs again, however it started (quitmark.go).
+	gatewayUp(dirs, c.Fake, log)
+	remote := newRemoteAgents(m, tok, log)
+	mirror := newWebMirror(g, log)
+	remote.AttachMirror(mirror.Server)
+	return &runningGateway{Dirs: dirs, DataDir: dataDir, Policy: pol, G: g, Remote: remote, MCP: m,
+		Mirror: mirror, ln: ln, srv: srv, log: log}, nil
 }
 
 // Serve answers agents and clients on the socket until ctx ends.
@@ -208,6 +254,29 @@ func (r *runningGateway) Close() {
 	if r.Remote != nil {
 		r.Remote.Close()
 	}
+	if r.Mirror != nil {
+		r.Mirror.Close()
+	}
 	r.G.Close()
 	r.ln.Close()
+}
+
+// trafficKeys is where Pinky keeps its traffic certificate's private key:
+// the keychain on macOS; elsewhere, and for fake phones, a file in the
+// data folder that only this user reads (docs/notes/traffic-capture.md).
+// trafficTailnet reads Tailscale on this computer, so the traffic proxy
+// takes a phone at a Tailscale address only when it is a peer; fake
+// phones have none.
+func trafficTailnet(fake bool) func(context.Context) (tailnet.Status, error) {
+	if fake {
+		return nil
+	}
+	return tailnet.Read
+}
+
+func trafficKeys(fake bool) secret.Store {
+	if fake || runtime.GOOS != "darwin" || !secret.Supported(secret.System()) {
+		return nil
+	}
+	return secret.System()
 }

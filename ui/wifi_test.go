@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	mg "github.com/egoist/mygo/ui"
 
@@ -83,6 +84,7 @@ func TestSettingsWiFiSwitch(t *testing.T) {
 	if !ta.settings.IOSWiFi {
 		t.Fatal("iPhones over Wi-Fi are off by default")
 	}
+	tt.Scroll(640, 400, 0, 2000)
 	if err := tt.Click("Use iPhones and iPads over Wi-Fi"); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +93,7 @@ func TestSettingsWiFiSwitch(t *testing.T) {
 		t.Error("the setting stayed on")
 	}
 	tt.Frame()
+	tt.Scroll(640, 400, 0, 2000)
 	if err := tt.Click("Use iPhones and iPads over Wi-Fi"); err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +205,9 @@ func TestWiFiScreenshots(t *testing.T) {
 		ta.found.asking, ta.found.askFor = true, id
 		shoot("wifi-lost-dialog", 1280, 820)
 		ta.found.asking, ta.found.askFor = false, ""
+		ta.api.LoseOnOwnHotspot(id)
+		ta.waitFor(t, "the iPad on its hotspot", func() bool { d := ta.device(id); return d != nil && onOwnHotspot(*d) })
+		shoot("wifi-hotspot-page", 1280, 820)
 	}
 }
 
@@ -238,6 +244,19 @@ func TestConnectingPage(t *testing.T) {
 	ta.waitFor(t, "the iPad connecting", func() bool { d := ta.device(id); return d != nil && d.StatusLine == "Connecting" })
 	tt.Frame()
 	mustHave(t, tt, "Connecting to Sam's iPad…")
+	// A task moves the phone to the helper, and back.
+	ta.api.SetConnecting(id, "Switching to Pinky on the iPhone")
+	ta.waitFor(t, "the iPad switching", func() bool { d := ta.device(id); return d != nil && d.StatusLine == "Switching to Pinky on the iPhone" })
+	tt.Frame()
+	mustHave(t, tt, "Connecting to Sam's iPad through Pinky on the iPhone…")
+	ta.api.SetConnecting(id, "Switching to CoreDevice")
+	ta.waitFor(t, "the iPad switching back", func() bool { d := ta.device(id); return d != nil && d.StatusLine == "Switching to CoreDevice" })
+	tt.Frame()
+	mustHave(t, tt, "Moving Sam's iPad back to CoreDevice…")
+	inLanguage(t, "zh-Hans", tt)
+	tt.Frame()
+	mustHave(t, tt, "正在把 Sam's iPad 切回 CoreDevice…", "正在切换到 CoreDevice")
+	inLanguage(t, "en", tt)
 	ta.page, ta.set.sec = pageSettings, secPhones
 	tt.Frame()
 	mustHave(t, tt, "Connecting…")
@@ -298,6 +317,117 @@ func TestLostOnWiFiPage(t *testing.T) {
 	}
 }
 
+// TestLostOnWiFiCard: while an agent's task waits for a phone the device
+// service lost, the card Pinky opens by itself (and notifies) is in the
+// person's language, the flyout row says what to do, and the card has the
+// restart, which asks first; not when the page beside shows that phone
+// with its own.
+func TestLostOnWiFiCard(t *testing.T) {
+	defer func(os string) { guideOS = os }(guideOS)
+	guideOS = "darwin"
+	ta, id := foundApp(t, true)
+	ta.api.UseFoundPhone(id)
+	ta.api.LoseOnWiFi(id)
+	ta.waitFor(t, "the iPad lost", func() bool { d := ta.device(id); return d != nil && lostOnWiFi(*d) })
+	card := gateway.NeedView{ID: "setup:" + id, Kind: gateway.NeedSetup, DeviceID: id, DeviceName: "Sam's iPad",
+		Agent: "Claude Code", Title: "Restart the device service for Sam's iPad",
+		Detail:  "This computer's device service lost the phone on Wi-Fi, and only someone at the computer can restart it. Claude Code is waiting · Bookkeeping",
+		Created: time.Now()}
+	ta.setNeeds([]gateway.NeedView{card})
+	if len(ta.approvals()) != 0 {
+		t.Errorf("the floating panel shows the card: %+v", ta.approvals())
+	}
+	ta.sel = allPhones
+	tt := mg.NewTester(ta.rightPanel, 320, 820)
+	for _, lang := range testLanguages() {
+		inLanguage(t, lang, tt)
+		ta.setNeeds([]gateway.NeedView{card})
+		tt.Frame()
+		mustHave(t, tt, locales.GwSetupLostTitle("Sam's iPad"), locales.GwSetupLostDetail("Claude Code", "Bookkeeping"), locales.LostRestart())
+		if got := needShort(card); got != locales.FlyoutLost() {
+			t.Errorf("%s: the flyout row says %q", lang, got)
+		}
+	}
+	inLanguage(t, "en", tt)
+	ta.setNeeds([]gateway.NeedView{card})
+	tt.Frame()
+	if err := tt.Click("Restart device service…"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	mustHave(t, tt, "Restart the device service?")
+	if len(ta.api.Restarts()) != 0 {
+		t.Fatal("restarted before the person confirmed")
+	}
+	if err := tt.Click("Restart"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "the restart", func() bool { return len(ta.api.Restarts()) == 1 && !ta.found.restarting })
+
+	// The page beside shows the phone, with the restart: the card has none.
+	ta.api.LoseOnWiFi(id)
+	ta.waitFor(t, "lost again", func() bool { d := ta.device(id); return d != nil && lostOnWiFi(*d) })
+	ta.sel = id
+	ta.setNeeds([]gateway.NeedView{card})
+	tt.Frame()
+	if hasText(tt, locales.LostRestart()) {
+		t.Errorf("the card repeats the page's restart: %q", tt.Texts())
+	}
+}
+
+// TestOwnHotspotPage: an iPhone this Mac does not reach because the Mac is
+// on the phone's own Personal Hotspot (#235) says so, and what brings it
+// back, on its page, in its status line and in Add phone › iPhone, in each
+// of the client's languages; none of them offers the restart of the device
+// service, which does not help there.
+func TestOwnHotspotPage(t *testing.T) {
+	defer func(os string) { guideOS = os }(guideOS)
+	guideOS = "darwin"
+	ta, id := foundApp(t, true)
+	ta.api.UseFoundPhone(id)
+	ta.api.LoseOnOwnHotspot(id)
+	ta.waitFor(t, "the iPad on its hotspot", func() bool { d := ta.device(id); return d != nil && onOwnHotspot(*d) })
+	ta.sel = id
+	tt := mg.NewTester(ta.view, 1280, 820)
+	noRestart := func(tt *mg.Tester, where string) {
+		t.Helper()
+		for _, s := range []string{locales.LostRestart(), locales.LostRestartNote(), locales.LostRestartNoteQuiet(), locales.LostManual(), "sudo killall usbmuxd"} {
+			if hasText(tt, s) {
+				t.Errorf("%s offers the restart, which does not help on the hotspot (%q): %q", where, s, tt.Texts())
+			}
+		}
+	}
+	tt.Frame()
+	mustHave(t, tt, "This Mac can't reach Sam's iPad on its Personal Hotspot", locales.LostHotspotDetail("Sam's iPad"),
+		"Lost on its hotspot") // the sidebar's status line
+	noRestart(tt, "the page")
+	if lostOnWiFi(*ta.device(id)) {
+		t.Error("the phone on its hotspot reads as lost on Wi-Fi")
+	}
+	for _, lang := range testLanguages() {
+		inLanguage(t, lang, tt)
+		tt.Frame()
+		mustHave(t, tt, locales.LostHotspotTitle("Sam's iPad"), locales.LostHotspotDetail("Sam's iPad"), locales.GwStatusLostOnHotspot())
+		noRestart(tt, lang+": the page")
+	}
+	inLanguage(t, "zh-Hans", tt)
+	tt.Frame()
+	mustHave(t, tt, "个人热点上找不到") // the gateway's status line, translated
+	inLanguage(t, "en", tt)
+
+	// Add phone › iPhone follows the phone, which waits at Pinky's step.
+	ta.page = pageAddPhone
+	ta.add.reset(ta.app)
+	ta.add.step = "iphone"
+	at := mg.NewTester(ta.view, 1280, 1100)
+	for _, lang := range testLanguages() {
+		inLanguage(t, lang, at)
+		at.Frame()
+		mustHave(t, at, locales.LostHotspotTitle("Sam's iPad"), locales.LostHotspotDetail("Sam's iPad"))
+		noRestart(at, lang+": Add phone")
+	}
+}
+
 // TestChangedOnWiFiPage: the page of an Android phone whose connection over
 // the network lacks Pinky's mark says so; Trust this phone asks first, and
 // only then tells the gateway.
@@ -342,5 +472,67 @@ func TestFoundAndroidWords(t *testing.T) {
 	d.Info.Platform = driver.IOS
 	if got := foundLine(d); got != "Pixel 8a · iOS 17" {
 		t.Errorf("foundLine = %q", got)
+	}
+}
+
+// TestQuietRestartSwitch: on a Mac, Settings › Phones has the switch that
+// lets Pinky restart the device service without a password, off at first.
+// Turning it on and off each go to the gateway with the reason macOS shows
+// in its request for the password; declined, it stays as it was, without
+// a notice. Once on, the lost phone's page says no password is needed.
+func TestQuietRestartSwitch(t *testing.T) {
+	defer func(os string) { guideOS = os }(guideOS)
+	guideOS = "darwin"
+	ta, id := foundApp(t, true)
+	ta.settings.IOSWiFi = true
+	ta.page, ta.set.sec = pageSettings, secPhones
+	tt := mg.NewTester(ta.view, 1280, 1600)
+	tt.Frame()
+	mustHave(t, tt, locales.SettingsPhonesQuietRestart(), locales.SettingsPhonesQuietRestartDesc())
+	if ta.quietAllowed() {
+		t.Fatal("allowed before the person turned it on")
+	}
+
+	ta.api.SetRestartError(fmt.Errorf("x: %w", driver.ErrCanceled))
+	if err := tt.Click(locales.SettingsPhonesQuietRestart()); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "the declined change", func() bool { return len(ta.api.QuietReasons()) == 1 && !ta.found.quietBusy })
+	if ta.quietAllowed() || len(ta.toasts) != 0 {
+		t.Fatalf("declined: allowed %v, toasts %q", ta.quietAllowed(), ta.toasts)
+	}
+
+	ta.api.SetRestartError(nil)
+	tt.Frame()
+	if err := tt.Click(locales.SettingsPhonesQuietRestart()); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "allowed", func() bool { return len(ta.api.QuietReasons()) == 2 && !ta.found.quietBusy })
+	if got := ta.api.QuietReasons()[1]; got != locales.SettingsPhonesQuietRestartOnReason() || !ta.quietAllowed() {
+		t.Fatalf("reason %q, allowed %v", got, ta.quietAllowed())
+	}
+
+	ta.api.UseFoundPhone(id)
+	ta.api.LoseOnWiFi(id)
+	ta.waitFor(t, "the iPad lost", func() bool { d := ta.device(id); return d != nil && lostOnWiFi(*d) })
+	ta.page, ta.sel = pagePhones, id
+	tt.Frame()
+	mustHave(t, tt, locales.LostRestartNoteQuiet())
+
+	ta.page = pageSettings
+	tt.Frame()
+	if err := tt.Click(locales.SettingsPhonesQuietRestart()); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "turned off", func() bool { return len(ta.api.QuietReasons()) == 3 && !ta.found.quietBusy })
+	if got := ta.api.QuietReasons()[2]; got != locales.SettingsPhonesQuietRestartOffReason() || ta.quietAllowed() {
+		t.Fatalf("reason %q, allowed %v", got, ta.quietAllowed())
+	}
+
+	// Elsewhere than on a Mac, no switch.
+	guideOS = "linux"
+	tt.Frame()
+	if hasText(tt, locales.SettingsPhonesQuietRestart()) {
+		t.Fatal("the switch shows off a Mac")
 	}
 }

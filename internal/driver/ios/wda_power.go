@@ -21,6 +21,16 @@ func (d *WDADevice) Unlock(ctx context.Context, pin string) error {
 	return unlock(ctx, &wdaPower{d: d}, pin)
 }
 
+// ReachLock implements driver.ReachLocker through WebDriverAgent, with the
+// same wake and swipe as Unlock and without typing a passcode.
+func (d *WDADevice) ReachLock(ctx context.Context) error {
+	unlocked, err := reachPad(ctx, &wdaPower{d: d})
+	if err != nil || unlocked {
+		return err
+	}
+	return fmt.Errorf("unlock: the passcode pad is up and nothing was entered: %w", driver.ErrPINNotEntered)
+}
+
 // lockState reads whether the phone needs its passcode: from lockdown, as
 // the CoreDevice path does, or from WDA on a simulator, which has no
 // lockdown, or when lockdown does not answer (over Wi-Fi it can fail, and
@@ -141,6 +151,19 @@ func (p *wdaPower) keypadShown(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+// pressPadButton implements powerPhone.
+func (p *wdaPower) pressPadButton(ctx context.Context) (bool, error) {
+	root, err := p.d.source(ctx)
+	if err != nil {
+		return false, err
+	}
+	b, ok := padButton(flattenWDA(root))
+	if !ok {
+		return false, nil
+	}
+	return true, p.d.Tap(ctx, frameCenter(b.Frame, p.d.scale), driver.TapOptions{})
+}
+
 // flattenWDA lists every visible node of WDA's tree as the remoteAX path
 // describes elements, for passcodePad.
 func flattenWDA(root *wdaNode) []raxElement {
@@ -226,4 +249,7 @@ func strokeRune(k keyStroke) (rune, bool) {
 	return 0, false
 }
 
-var _ driver.Unlocker = (*WDADevice)(nil)
+var (
+	_ driver.Unlocker    = (*WDADevice)(nil)
+	_ driver.ReachLocker = (*WDADevice)(nil)
+)

@@ -60,6 +60,9 @@ type netPhone struct {
 	// used away from home (SetAway); "" when it is not.
 	Node    string `json:"node,omitempty"`
 	Tailnet string `json:"tailnet,omitempty"`
+	// Manual reports that the person entered the Tailnet address by hand
+	// (SetAwayAt): Pinky reaches it without reading Tailscale here.
+	Manual bool `json:"manual,omitempty"`
 }
 
 func (n netPhone) port() int {
@@ -83,7 +86,9 @@ func joinAddr(host string, port int) string {
 }
 
 // netStore keeps the phones reached over the network in a file, or in
-// memory when it has no path.
+// memory when it has no path. The same file keeps the address each phone
+// paired over Wireless debugging was last connected at (pairedAddr), for
+// the reconnector.
 type netStore struct {
 	path string
 	logf func(string, ...any)
@@ -91,10 +96,22 @@ type netStore struct {
 	mu     sync.Mutex
 	loaded bool
 	phones []netPhone
+	paired []pairedAddr
 }
 
 type netFile struct {
-	Phones []netPhone `json:"phones"`
+	Phones []netPhone   `json:"phones"`
+	Paired []pairedAddr `json:"paired,omitempty"`
+}
+
+// pairedAddr is where a phone paired over Wireless debugging was last
+// connected, by its guid ("adb-<serial>-<suffix>"). The reconnector tries
+// that address again while the phone does not show up on mDNS, which some
+// phones (HyperOS) stop announcing while their screen is off, so that such
+// a phone comes back after Pinky or the adb server restarted.
+type pairedAddr struct {
+	GUID string `json:"guid"`
+	Addr string `json:"addr"`
 }
 
 func (s *netStore) loadLocked() {
@@ -120,6 +137,11 @@ func (s *netStore) loadLocked() {
 	for _, n := range f.Phones {
 		if n.ID != "" && (n.LAN != "" || n.Tailnet != "") {
 			s.phones = append(s.phones, n)
+		}
+	}
+	for _, a := range f.Paired {
+		if a.GUID != "" && isAddr(a.Addr) && !slices.ContainsFunc(s.paired, func(b pairedAddr) bool { return b.GUID == a.GUID }) {
+			s.paired = append(s.paired, a)
 		}
 	}
 }
@@ -178,7 +200,7 @@ func (s *netStore) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	b, err := json.MarshalIndent(netFile{Phones: s.phones}, "", "  ")
+	b, err := json.MarshalIndent(netFile{Phones: s.phones, Paired: s.paired}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -190,6 +212,75 @@ func (s *netStore) saveLocked() error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+// pairedAddr returns the address the paired phone guid was last connected
+// at, "" when none is kept.
+func (s *netStore) pairedAddr(guid string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	for _, a := range s.paired {
+		if a.GUID == guid {
+			return a.Addr
+		}
+	}
+	return ""
+}
+
+// pairedGUID returns the guid of the paired phone that was last connected
+// at an address, "" when none was.
+func (s *netStore) pairedGUID(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	for _, a := range s.paired {
+		if a.Addr == addr {
+			return a.GUID
+		}
+	}
+	return ""
+}
+
+// setPairedAddr keeps the address the paired phone guid was connected at
+// just now in place of the one before (Wireless debugging takes a new
+// port each time it comes on), and saves it; "" forgets it.
+func (s *netStore) setPairedAddr(guid, addr string) error {
+	if guid == "" || (addr != "" && !isAddr(addr)) {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	i := slices.IndexFunc(s.paired, func(a pairedAddr) bool { return a.GUID == guid })
+	switch {
+	case i >= 0 && s.paired[i].Addr == addr, i < 0 && addr == "":
+		return nil
+	case addr == "":
+		s.paired = slices.Delete(s.paired, i, i+1)
+	case i >= 0:
+		s.paired[i].Addr = addr
+	default:
+		s.paired = append(s.paired, pairedAddr{GUID: guid, Addr: addr})
+	}
+	return s.saveLocked()
+}
+
+// keepPaired forgets the addresses of the paired phones keep says no to:
+// those no longer paired with the adb server, or removed from Pinky.
+func (s *netStore) keepPaired(keep func(guid string) bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	n := len(s.paired)
+	s.paired = slices.DeleteFunc(s.paired, func(a pairedAddr) bool { return !keep(a.GUID) })
+	if len(s.paired) == n {
+		return nil
+	}
+	return s.saveLocked()
 }
 
 // --- the phone's side ---
@@ -383,9 +474,17 @@ func (p *Provider) connectWhenUp(ctx context.Context, serial string) error {
 // a while: the person may be away from it.
 func (p *Provider) waitConnected(ctx context.Context, serial string, trust bool) (driver.Info, error) {
 	var asking time.Time
+	gone := func() (driver.Info, error) {
+		return driver.Info{}, fmt.Errorf("android: adb connected to %s, but the phone did not come online: %w", serial, driver.ErrOffline)
+	}
 	for {
 		entries, err := p.cfg.Client.Devices(ctx)
 		if err != nil {
+			if timeUp(ctx, err) {
+				// The time ran out during the listing rather than
+				// between two: the phone did not come online all the same.
+				return gone()
+			}
 			return driver.Info{}, wrapErr(err)
 		}
 		for _, e := range entries {
@@ -409,9 +508,21 @@ func (p *Provider) waitConnected(ctx context.Context, serial string, trust bool)
 			}
 		}
 		if err := sleepCtx(ctx, pairPoll); err != nil {
-			return driver.Info{}, fmt.Errorf("android: adb connected to %s, but the phone did not come online: %w", serial, driver.ErrOffline)
+			return gone()
 		}
 	}
+}
+
+// timeUp reports whether err comes from ctx's time running out. A dial
+// bound by ctx's deadline can time out an instant before ctx says it is
+// done ("i/o timeout" while ctx.Err() is still nil), which made
+// TestSetAwayAtNoADB fail now and then on a busy computer.
+func timeUp(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	dl, ok := ctx.Deadline()
+	return ok && !time.Now().Before(dl)
 }
 
 // connectErr words a failed connection at an address: refused means the
@@ -615,6 +726,14 @@ func (t *netLink) reconnect(ctx context.Context, phones []netPhone, entries []ad
 		if n.Tailnet == "" || serialInUse(entries, n.tailSerial()) {
 			continue
 		}
+		if n.Manual {
+			// Entered by hand: Tailscale here may be missing, so a probe
+			// says whether the phone is there.
+			if !t.byHand(ctx, n) {
+				missing = true
+			}
+			continue
+		}
 		if st == nil {
 			s, err := p.tailnetStatus(ctx)
 			if err != nil {
@@ -815,6 +934,9 @@ func (t *netLink) refused(n netPhone) bool {
 func (t *netLink) why(n netPhone) (setup, detail string) {
 	if t.refused(n) {
 		return driver.SetupNetworkOff, "Its adb stopped listening on the network, as it does when the phone restarts: plug it in once and turn its Wi-Fi connection on again"
+	}
+	if n.LAN == "" && n.Manual {
+		return driver.SetupNetworkAway, "Not reachable at the tailnet address entered by hand now; Pinky tries again by itself"
 	}
 	if n.LAN == "" {
 		return driver.SetupNetworkAway, "Not reachable through Tailscale now; Pinky connects again by itself once Tailscale says the phone is online"

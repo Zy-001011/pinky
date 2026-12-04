@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -38,9 +39,7 @@ func screenAwake(state string) (bool, error) {
 
 // ScreenOn implements driver.Waker.
 func (d *Device) ScreenOn(ctx context.Context) (bool, error) {
-	d.svcMu.Lock()
-	svc := d.info2
-	d.svcMu.Unlock()
+	svc := d.infoSvc()
 	if svc == nil {
 		return false, fmt.Errorf("display info: %w", driver.ErrOffline)
 	}
@@ -62,6 +61,17 @@ func (d *Device) Wake(ctx context.Context) error {
 	return wake(ctx, devicePower{d})
 }
 
+// ReachLock implements driver.ReachLocker. It wakes the phone and swipes
+// up for the passcode pad, as Unlock does, and types nothing. It returns
+// nil when the phone is unlocked and ErrPINNotEntered when the pad is up.
+func (d *Device) ReachLock(ctx context.Context) error {
+	unlocked, err := reachPad(ctx, devicePower{d})
+	if err != nil || unlocked {
+		return err
+	}
+	return fmt.Errorf("unlock: the passcode pad is up and nothing was entered: %w", driver.ErrPINNotEntered)
+}
+
 // Unlock implements driver.Unlocker. It wakes the screen, swipes up from
 // the bottom edge for the passcode pad, checks that the pad is showing,
 // types the passcode on the virtual keyboard, checking before each key that
@@ -70,6 +80,11 @@ func (d *Device) Wake(ctx context.Context) error {
 // the phone is unlocked, or ErrLocked. It never types the passcode twice. A
 // phone that is already unlocked is only woken.
 func (d *Device) Unlock(ctx context.Context, pin string) error {
+	defer func() {
+		d.inputMu.Lock()
+		d.releaseKeyboard()
+		d.inputMu.Unlock()
+	}()
 	return unlock(ctx, devicePower{d}, pin)
 }
 
@@ -84,6 +99,10 @@ type powerPhone interface {
 	pressHome(ctx context.Context) error
 	swipeUp(ctx context.Context) error
 	keypadShown(ctx context.Context) (bool, error)
+	// pressPadButton taps the button of a Touch ID prompt that brings up
+	// the passcode pad ("Use Passcode"), when the locked screen shows such
+	// a prompt and no pad; it reports whether it tapped.
+	pressPadButton(ctx context.Context) (bool, error)
 	pressKey(ctx context.Context, k keyStroke) error
 	sleep(ctx context.Context, d time.Duration) error
 }
@@ -262,23 +281,40 @@ func reachPad(ctx context.Context, p powerPhone) (unlocked bool, err error) {
 		}
 	}
 	// Face ID can unlock the phone on the way, if its owner is there. A
-	// failed look for the pad is tried again in a new session.
-	var lookErr error
+	// failed look for the pad is tried again in a new session. A phone
+	// that can also show the pad in a screenshot (padshot.go) is looked at
+	// that way after the first failed look of each swipe, so a service
+	// that does not answer costs one wait per swipe, not one per look.
+	shooter, _ := p.(padShooter)
+	var lookErr, shotErr error
+	var axDown bool
 	padOrOpen := func(c context.Context) (bool, error) {
 		l, err := p.locked(c)
 		if err != nil || !l {
 			unlocked = err == nil
 			return unlocked, err
 		}
-		shown, err := p.keypadShown(c)
-		if err != nil {
+		if !axDown {
+			shown, err := p.keypadShown(c)
+			if err == nil {
+				return shown, nil
+			}
 			lookErr = err
 			p.freshAX()
+			if shooter == nil {
+				return false, nil
+			}
+			axDown = true
+		}
+		shown, err := shooter.padInScreenshot(c)
+		if err != nil {
+			shotErr = err
 			return false, nil
 		}
 		return shown, nil
 	}
 	for swipe := 1; ; swipe++ {
+		axDown = false
 		if swipe > 1 {
 			// The screen may have gone dark while the pad was looked for.
 			if _, err := wakeUp(ctx, p); err != nil {
@@ -292,12 +328,28 @@ func reachPad(ctx context.Context, p powerPhone) (unlocked bool, err error) {
 			return false, err
 		}
 		err := waitFor(ctx, p, keypadWait, padOrOpen, "the passcode pad did not appear")
+		if errors.Is(err, errWaitedOut) {
+			// A phone with Touch ID shows its prompt instead of the pad,
+			// which comes only with the prompt's "Use Passcode". Tapping it
+			// types nothing and uses no attempt.
+			if pressed, perr := p.pressPadButton(ctx); perr == nil && pressed {
+				p.freshAX()
+				axDown = false
+				if err := p.sleep(ctx, afterSwipe); err != nil {
+					return false, err
+				}
+				err = waitFor(ctx, p, keypadWait, padOrOpen, "the passcode pad did not appear after Use Passcode")
+			}
+		}
 		if err == nil {
 			return unlocked, nil
 		}
 		if !errors.Is(err, errWaitedOut) || swipe == unlockSwipes {
 			if lookErr != nil {
 				err = fmt.Errorf("%v (last error: %v)", err, lookErr)
+			}
+			if shotErr != nil {
+				err = fmt.Errorf("%v (screenshot: %v)", err, shotErr)
 			}
 			if errors.Is(err, errWaitedOut) {
 				err = fmt.Errorf("%v after %d swipes", err, swipe)
@@ -340,7 +392,7 @@ func (p devicePower) pressHome(ctx context.Context) error {
 func (p devicePower) swipeUp(ctx context.Context) error {
 	s := p.d.freshDisplay(ctx).upright()
 	x := s.Width / 2
-	return p.d.Swipe(ctx, screen.Point{X: x, Y: s.Height - 1}, screen.Point{X: x, Y: s.Height / 2}, 300*time.Millisecond)
+	return p.d.fling(ctx, screen.Point{X: x, Y: s.Height - 1}, screen.Point{X: x, Y: s.Height / 2}, 300*time.Millisecond)
 }
 
 // keypadShown looks for the passcode pad: buttons for all ten digits (their
@@ -348,17 +400,92 @@ func (p devicePower) swipeUp(ctx context.Context) error {
 // secure text field for an alphanumeric passcode.
 func (p devicePower) keypadShown(ctx context.Context) (bool, error) {
 	rax, err := p.d.raxReady(ctx)
+	if err == nil {
+		lim := p.d.walkLimits()
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), lim.Budget+raxRequestTimeout)
+		var els []raxElement
+		els, _, err = rax.walk(c, lim)
+		cancel()
+		if err == nil {
+			return passcodePad(els), nil
+		}
+	}
+	if ctx.Err() == nil {
+		p.d.log.Info("iphone: could not look for the passcode pad through accessibility", "device", p.d.info.ID, "err", err)
+	}
+	return false, err
+}
+
+// pressPadButton implements powerPhone.
+func (p devicePower) pressPadButton(ctx context.Context) (bool, error) {
+	rax, err := p.d.raxReady(ctx)
 	if err != nil {
 		return false, err
 	}
 	lim := p.d.walkLimits()
 	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), lim.Budget+raxRequestTimeout)
-	defer cancel()
 	els, _, err := rax.walk(c, lim)
-	if err != nil {
+	cancel()
+	if err != nil || len(els) == 0 {
 		return false, err
 	}
-	return passcodePad(els), nil
+	si := p.d.freshDisplay(ctx).upright()
+	scale := raxScale(els[0], si)
+	els = turnRaxFrames(els, si, scale)
+	b, ok := padButton(els[1:])
+	if !ok {
+		return false, nil
+	}
+	pt := frameCenter(b.Frame, scale)
+	p.d.log.Info("iphone: tapping the Touch ID prompt's button for the passcode pad", "device", p.d.info.ID, "label", b.Label)
+	return true, p.d.Tap(ctx, pt, driver.TapOptions{})
+}
+
+// frameCenter is the middle of a frame in points, in screen pixels.
+func frameCenter(f axpRect, scale float64) screen.Point {
+	return screen.Point{
+		X: int(math.Round((f.X + f.W/2) * scale)),
+		Y: int(math.Round((f.Y + f.H/2) * scale)),
+	}
+}
+
+// padButton finds, on a locked screen without a passcode pad, the button
+// of a Touch ID prompt that brings the pad up. Its label is in the phone's
+// language ("Use Passcode", 「使用密码」), so it goes by the prompt's shape:
+// the upper of two buttons stacked one over the other, centered alike (the
+// lower one is Cancel), or else the only button on the screen. The lock
+// screen's own buttons, the flashlight and the camera, sit side by side in
+// the corners and are neither.
+func padButton(els []raxElement) (raxElement, bool) {
+	if passcodePad(els) {
+		return raxElement{}, false
+	}
+	var buttons []raxElement
+	for _, e := range els {
+		isButton := e.Type == xcButton || (e.Type == 0 && e.AXRole == axpRoleButton)
+		if isButton && e.Visible && e.HasFrame && e.Frame.W > 0 && e.Frame.H > 0 && strings.TrimSpace(e.Label) != "" {
+			buttons = append(buttons, e)
+		}
+	}
+	var upper []raxElement
+	for _, a := range buttons {
+		for _, b := range buttons {
+			ax, bx := a.Frame.X+a.Frame.W/2, b.Frame.X+b.Frame.W/2
+			gap := b.Frame.Y - (a.Frame.Y + a.Frame.H)
+			if math.Abs(ax-bx) <= math.Max(8, a.Frame.W/10) && gap >= -a.Frame.H/4 && gap <= 2*a.Frame.H &&
+				b.Frame.W < 2*a.Frame.W && a.Frame.W < 2*b.Frame.W {
+				upper = append(upper, a)
+				break
+			}
+		}
+	}
+	switch {
+	case len(upper) == 1:
+		return upper[0], true
+	case len(upper) == 0 && len(buttons) == 1:
+		return buttons[0], true
+	}
+	return raxElement{}, false
 }
 
 // passcodePad reports whether elements include a passcode pad.
@@ -391,6 +518,7 @@ func (p devicePower) pressKey(ctx context.Context, k keyStroke) error {
 func (p devicePower) sleep(ctx context.Context, d time.Duration) error { return sleepCtx(ctx, d) }
 
 var (
-	_ driver.Waker    = (*Device)(nil)
-	_ driver.Unlocker = (*Device)(nil)
+	_ driver.Waker       = (*Device)(nil)
+	_ driver.Unlocker    = (*Device)(nil)
+	_ driver.ReachLocker = (*Device)(nil)
 )

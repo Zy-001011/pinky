@@ -23,8 +23,10 @@ import (
 // An iPhone keeps no log history a computer can read back, short of an
 // archive of the whole system, so Pinky listens: the first AppLogs call
 // for an app starts a follower that streams the log of each of the app's
-// processes from os_trace_relay, asked for that process alone, until the
-// task ends (StopAppLogs). Other processes' lines never leave the phone.
+// processes from os_trace_relay, asked for that process alone. The
+// person's file-backed collector holds its own follow, so ending a task
+// (StopAppLogs) does not drop it. Other processes' lines never leave the
+// phone.
 // Crash reports come from crashreportcopymobile: the .ips files named
 // after the app's executable whose header names the app's bundle id, cut
 // down to their main parts.
@@ -167,6 +169,35 @@ func entryLine(e ostrace.LogEntry) driver.LogLine {
 	return l
 }
 
+// Pinky's own screen reads flood the app's log: reading the accessibility
+// tree makes the app look up its Accessibility string tables, and CFBundle
+// logs every lookup ("Bundle: <private>, key: <private>, value: (null),
+// table: Accessibility…"), thousands of lines a minute. The follower keeps
+// them apart and AppLogs leaves them out (LogResult.Hidden) unless the
+// query's filter names CFBundle and is found in their tag.
+const (
+	readNoiseSubsystem = "com.apple.CFBundle"
+	readNoiseCategory  = "strings"
+	readNoiseTag       = readNoiseSubsystem + ":" + readNoiseCategory
+	readNoiseTable     = "table: Accessibility"
+)
+
+// readNoise reports whether an entry is one of the string-table lookups
+// Pinky's screen reads cause.
+func readNoise(e ostrace.LogEntry) bool {
+	return e.Label != nil && e.Label.Subsystem == readNoiseSubsystem && e.Label.Category == readNoiseCategory &&
+		strings.Contains(e.Message, readNoiseTable)
+}
+
+// wantsNoise reports whether a filter asks for the lines readNoise leaves
+// out: it names CFBundle and is found in their tag ("CFBundle",
+// "com.apple.CFBundle:strings"). A wider filter such as "com.apple" does
+// not bring them back.
+func wantsNoise(filter string) bool {
+	f := strings.ToLower(filter)
+	return strings.Contains(f, "cfbundle") && strings.Contains(strings.ToLower(readNoiseTag), f)
+}
+
 // entryLevel maps os_log's types to log levels: debug, info (default and
 // info), error, and fatal for a fault.
 func entryLevel(l ostrace.LogLevel) driver.LogLevel {
@@ -214,9 +245,13 @@ type appFollower struct {
 	lookedAt time.Time
 	lines    []driver.LogLine // in the order they came
 	trimmed  time.Time        // the newest line dropped for room
-	streams  map[int]logStream
-	missing  map[int]time.Time // followed processes no longer listed, since when
-	stopped  bool
+	// noise holds the lines readNoise picks out, apart so that they never
+	// push the app's own lines out; noiseTrimmed is lines' trimmed for it.
+	noise        []driver.LogLine
+	noiseTrimmed time.Time
+	streams      map[int]logStream
+	missing      map[int]time.Time // followed processes no longer listed, since when
+	stopped      bool
 }
 
 func newFollower(dir string, src logSource) *appFollower {
@@ -384,7 +419,7 @@ func (f *appFollower) read(pid int, s logStream) {
 			f.mu.Unlock()
 			continue
 		}
-		f.addLocked(entryLine(e))
+		f.addLocked(entryLine(e), readNoise(e))
 		f.mu.Unlock()
 	}
 	s.Close()
@@ -396,40 +431,70 @@ func (f *appFollower) read(pid int, s logStream) {
 	f.mu.Unlock()
 }
 
-// addLocked keeps a line, dropping the oldest quarter when full.
-func (f *appFollower) addLocked(l driver.LogLine) {
+// addLocked keeps a line, among the noise when noise is set (readNoise).
+func (f *appFollower) addLocked(l driver.LogLine, noise bool) {
 	if f.stopped {
 		return
 	}
-	f.lines = append(f.lines, l)
-	if len(f.lines) <= followMaxLines {
-		return
+	if noise {
+		f.noise = keepLine(f.noise, &f.noiseTrimmed, l)
+	} else {
+		f.lines = keepLine(f.lines, &f.trimmed, l)
 	}
-	n := len(f.lines) - followMaxLines*3/4
-	for _, old := range f.lines[:n] {
-		if old.Time.After(f.trimmed) {
-			f.trimmed = old.Time
-		}
-	}
-	f.lines = append([]driver.LogLine(nil), f.lines[n:]...)
 }
 
-// query returns the lines the follower has that pass q, oldest first.
+// keepLine adds a line, dropping the oldest quarter when full and keeping
+// the time of the newest line dropped in trimmed.
+func keepLine(lines []driver.LogLine, trimmed *time.Time, l driver.LogLine) []driver.LogLine {
+	lines = append(lines, l)
+	if len(lines) <= followMaxLines {
+		return lines
+	}
+	n := len(lines) - followMaxLines*3/4
+	for _, old := range lines[:n] {
+		if old.Time.After(*trimmed) {
+			*trimmed = old.Time
+		}
+	}
+	return append([]driver.LogLine(nil), lines[n:]...)
+}
+
+// query returns the lines the follower has that pass q, oldest first. The
+// noise Pinky's screen reads make is left out and counted, unless q's
+// filter asks for it (wantsNoise).
 func (f *appFollower) query(q driver.LogQuery) driver.LogResult {
+	pass := func(l driver.LogLine) bool { return (q.Since.IsZero() || !l.Time.Before(q.Since)) && q.Keep(l) }
+	withNoise := wantsNoise(q.Filter)
 	f.mu.Lock()
 	var kept []driver.LogLine
 	for _, l := range f.lines {
-		if (q.Since.IsZero() || !l.Time.Before(q.Since)) && q.Keep(l) {
+		if pass(l) {
 			kept = append(kept, l)
+		}
+	}
+	hidden := 0
+	for _, l := range f.noise {
+		switch {
+		case !pass(l):
+		case withNoise:
+			kept = append(kept, l)
+		default:
+			hidden++
 		}
 	}
 	from := f.start
 	if f.trimmed.After(from) {
 		from = f.trimmed
 	}
+	if withNoise && f.noiseTrimmed.After(from) {
+		from = f.noiseTrimmed
+	}
 	f.mu.Unlock()
 	sort.SliceStable(kept, func(i, j int) bool { return kept[i].Time.Before(kept[j].Time) })
-	res := driver.LogResult{Lines: kept, From: from}
+	res := driver.LogResult{Lines: kept, From: from, Hidden: hidden}
+	if hidden > 0 {
+		res.HiddenTag = readNoiseTag
+	}
 	if q.Max > 0 && len(kept) > q.Max {
 		res.Dropped = len(kept) - q.Max
 		res.Lines = kept[res.Dropped:]
@@ -449,15 +514,20 @@ func (f *appFollower) stop() {
 	for _, s := range f.streams {
 		s.Close()
 	}
-	f.streams, f.lines = map[int]logStream{}, nil
+	f.streams, f.lines, f.noise = map[int]logStream{}, nil, nil
 	f.mu.Unlock()
 	f.wg.Wait()
 }
 
-// appLogs holds a phone's followers, one per app read in the task.
+// appLogs holds a phone's followers, one per app. A person's follow
+// (the Tasks pane) and an agent's phone_logs follow can share a
+// stream. StopAppLogs only ends the agent's hold, so ending a task
+// does not drop the person's collection or its file.
 type appLogs struct {
 	mu        sync.Mutex
 	followers map[string]*appFollower // by bundle id
+	person    map[string]int
+	agent     map[string]bool
 }
 
 // follower returns the app's follower, starting one in dir when there is
@@ -493,12 +563,98 @@ func (a *appLogs) launched(id string, pid int) {
 	f.poke()
 }
 
-// stopAll stops every follower (driver.LogListener).
+// stopAll stops every follower (the phone is closing).
 func (a *appLogs) stopAll() {
 	a.mu.Lock()
 	fs := a.followers
 	a.followers = nil
+	a.person, a.agent = nil, nil
 	a.mu.Unlock()
+	stopFollowers(fs)
+}
+
+// HoldPersonLogs implements driver.PersonLogRefs.
+func (a *appLogs) holdPerson(appID string) {
+	if appID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.person == nil {
+		a.person = map[string]int{}
+	}
+	a.person[appID]++
+}
+
+func (a *appLogs) releasePerson(appID string) {
+	if appID == "" {
+		return
+	}
+	a.mu.Lock()
+	var stop *appFollower
+	if a.person != nil {
+		n := a.person[appID] - 1
+		if n <= 0 {
+			delete(a.person, appID)
+		} else {
+			a.person[appID] = n
+		}
+	}
+	if (a.person == nil || a.person[appID] <= 0) && !a.agent[appID] {
+		if f := a.followers[appID]; f != nil {
+			delete(a.followers, appID)
+			stop = f
+		}
+	}
+	a.mu.Unlock()
+	if stop != nil {
+		stop.stop()
+	}
+}
+
+func (a *appLogs) hasPerson() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, n := range a.person {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *appLogs) holdAgent(appID string) {
+	if appID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.agent == nil {
+		a.agent = map[string]bool{}
+	}
+	a.agent[appID] = true
+}
+
+// stopAgents implements StopAppLogs: drop the task's holds and stop
+// followers the person is not also reading.
+func (a *appLogs) stopAgents() {
+	a.mu.Lock()
+	a.agent = nil
+	left := map[string]*appFollower{}
+	stop := map[string]*appFollower{}
+	for id, f := range a.followers {
+		if a.person[id] > 0 {
+			left[id] = f
+			continue
+		}
+		stop[id] = f
+	}
+	a.followers = left
+	a.mu.Unlock()
+	stopFollowers(stop)
+}
+
+func stopFollowers(fs map[string]*appFollower) {
 	var wg sync.WaitGroup
 	for _, f := range fs {
 		wg.Add(1)
@@ -592,7 +748,7 @@ func (p logPhone) devBuild(ctx context.Context, app driver.App) (bool, error) {
 }
 
 // AppLogs implements driver.AppLogger: the app's lines since the first
-// call for it in the task.
+// call for it (the person or a task).
 func (d *Device) AppLogs(ctx context.Context, q driver.LogQuery) (driver.LogResult, error) {
 	res, err := d.logPhone().appLogs(ctx, q)
 	return res, d.gone(err)
@@ -611,11 +767,18 @@ func (d *Device) DevBuild(ctx context.Context, app driver.App) (bool, error) {
 	return dev, d.gone(err)
 }
 
-// StopAppLogs implements driver.LogListener.
-func (d *Device) StopAppLogs() { d.logs.stopAll() }
+// StopAppLogs implements driver.LogListener: it ends the agent's
+// phone_logs follows and leaves a person's follow running.
+func (d *Device) StopAppLogs() { d.logs.stopAgents() }
+
+func (d *Device) HoldPersonLogs(appID string)    { d.logs.holdPerson(appID) }
+func (d *Device) ReleasePersonLogs(appID string) { d.logs.releasePerson(appID) }
+func (d *Device) HasPersonLogs() bool            { return d.logs.hasPerson() }
+func (d *Device) HoldAgentLogs(appID string)     { d.logs.holdAgent(appID) }
 
 func (d *Device) logPhone() logPhone {
-	return logPhone{entry: d.l.base, rsd: d.l.entry, logs: &d.logs, procs: func(ctx context.Context) (map[int]string, error) {
+	l := d.link()
+	return logPhone{entry: l.base, rsd: l.entry, logs: &d.logs, procs: func(ctx context.Context) (map[int]string, error) {
 		m, err := d.processPaths(ctx)
 		if err != nil {
 			return nil, err
@@ -655,9 +818,13 @@ func (d *WDADevice) DevBuild(ctx context.Context, app driver.App) (bool, error) 
 	return p.devBuild(ctx, app)
 }
 
-// StopAppLogs implements driver.LogListener.
+// StopAppLogs implements driver.LogListener: it ends the agent's
+// phone_logs follows and leaves a person's follow running.
 func (d *WDADevice) StopAppLogs() {
-	d.logs.stopAll()
+	d.logs.stopAgents()
+	if d.logs.hasPerson() {
+		return
+	}
 	d.procMu.Lock()
 	if d.procSvc != nil {
 		d.procSvc.Close()
@@ -665,6 +832,11 @@ func (d *WDADevice) StopAppLogs() {
 	}
 	d.procMu.Unlock()
 }
+
+func (d *WDADevice) HoldPersonLogs(appID string)    { d.logs.holdPerson(appID) }
+func (d *WDADevice) ReleasePersonLogs(appID string) { d.logs.releasePerson(appID) }
+func (d *WDADevice) HasPersonLogs() bool            { return d.logs.hasPerson() }
+func (d *WDADevice) HoldAgentLogs(appID string)     { d.logs.holdAgent(appID) }
 
 func (d *WDADevice) logPhone() (logPhone, error) {
 	if d.entry.DeviceID == 0 {
@@ -723,3 +895,6 @@ var (
 	_ driver.AppLogger   = (*WDADevice)(nil)
 	_ driver.LogListener = (*WDADevice)(nil)
 )
+
+// ForegroundApper is in foreground_app.go.
+var _ driver.ForegroundApper = (*Device)(nil)

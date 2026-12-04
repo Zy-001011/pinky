@@ -130,6 +130,8 @@ const (
 	SetupNoDiskImage   = "no_disk_image"  // the computer has no developer disk image; Detail says where to get one
 	SetupDiskImage     = "disk_image"     // the developer disk image did not mount; Detail says why
 	SetupUpdate        = "update"         // the phone's OS is too old for Pinky
+	SetupWDAUSB        = "wda_usb"        // connect a pre-17.4 iPhone over USB
+	SetupWDAExternal   = "wda_external"   // prepare or start WebDriverAgent outside Pinky
 	SetupPasscode      = "passcode"       // enter the passcode where the phone asks for it: iOS does now and then before the WebDriverAgent helper may control it
 	SetupConnection    = "connection"     // the connection chosen for the phone (Settings › Phones) does not work with it; Detail says why and what to choose
 	// SetupSimulatorHelper: an iOS Simulator that Pinky cannot drive yet,
@@ -160,6 +162,12 @@ const (
 	// no longer lists it, and will not for up to an hour. Restarting the
 	// service (DeviceServiceRestarter) brings it back.
 	SetupDeviceService = "device_service"
+	// SetupOwnHotspot: the computer is on the phone's own Personal Hotspot,
+	// where its device service (usbmuxd on a Mac) does not reach the phone
+	// over the network, though the phone is there. Restarting the service
+	// does not help: a cable brings the phone back, or the computer and the
+	// phone on the same other Wi-Fi network.
+	SetupOwnHotspot = "own_hotspot"
 	// SetupPhoneChanged: an Android phone reached over the network is not
 	// the phone Pinky set up under its id: it lacks the identity mark
 	// Pinky left on that phone (a phone that was reset, or another device
@@ -172,6 +180,13 @@ const (
 	// that keeps devices apart, a VPN, asleep). Listed offline: it is not
 	// connected, and no step on the computer brings it back.
 	SetupNotOnWiFi = "not_on_wifi"
+	// SetupMediaInUse: the phone is connected and ready, but iOS refuses
+	// to mirror its screen while an app uses the camera or microphone (a
+	// call or FaceTime, Camera, Voice Memos, a screen recording with the
+	// microphone, dictation, a Mac using it as Continuity Camera). The
+	// person ends the call or closes that app; Pinky connects by itself as
+	// soon as the camera and microphone are free.
+	SetupMediaInUse = "media_in_use"
 )
 
 // Provider discovers and opens the devices of one platform.
@@ -196,6 +211,13 @@ type HostCheck struct {
 	// Apple's iPhone driver, from the Apple Devices app or iTunes),
 	// "usbmuxd" (Linux: the usbmuxd package), "usbmuxd_stopped" (Linux:
 	// installed, but not running; it starts when an iPhone is plugged in).
+	// Android's: "adb" (no adb to start a server with), "adb_server" (no
+	// server runs, and starting one failed), "adb_old" (the server is
+	// older than protocol 41), "adb_no_network" (the server cannot reach
+	// phones on the local network), "adb_restarts" (another program keeps
+	// replacing the server), "adb_other_server" (another program's adb
+	// server, on another port, holds a phone on a cable; Detail begins
+	// "Another program's adb server, on port <port>,").
 	Missing string
 	Detail  string // the same in a sentence
 }
@@ -331,9 +353,10 @@ type App struct {
 	ID     string // package name or bundle id
 	Name   string
 	System bool
-	// Aliases are other names the person knows the app by: on an iPhone,
-	// the name its home screen shows when that differs from the app's own
-	// ("微信" for WeChat, whose bundle is named WeChat in every language).
+	// Aliases are other names the person or an agent may know the app by.
+	// On an iPhone or a Simulator, Name is the name the home screen shows,
+	// in the phone's language ("微信"), and the alias is the bundle's own
+	// name when that differs ("WeChat", the same in every language).
 	Aliases []string
 	// CloneOf is set on an app clone (Android's 应用分身, Dual apps, App
 	// Twin): a second copy of an installed app that the phone keeps in
@@ -538,8 +561,10 @@ type Waker interface {
 }
 
 // Unlocker enters the phone's PIN or passcode on its lock screen. Only the
-// person can trigger it, from the client after Touch ID or the system's
-// equivalent; agents never reach it and never see the PIN. It wakes the
+// person can allow it, from the client after Touch ID or the system's
+// equivalent: for one unlock, or for the agents' steps that find the phone
+// locked during an unlock window they confirmed once (gateway's
+// unlockwindow.go). Agents never reach it and never see the PIN. It wakes the
 // screen, brings up the PIN pad, enters pin and confirms, then returns nil
 // once the lock screen is gone, ErrLocked when it is still there after the
 // PIN was entered (a wrong PIN: one attempt used), or ErrPINNotEntered when
@@ -582,12 +607,123 @@ const (
 	CheckDiskImage     = "disk_image"     // the developer disk image is mounted, and the computer can mount it again after a restart
 	CheckHelper        = "helper"         // the WebDriverAgent helper answers, where Pinky drives the phone through it
 	FixInstallHelper   = "install_helper" // install the WebDriverAgent helper on the phone
-	SetupInstallHelper = FixInstallHelper // also a setup step: install the helper (again) from Xcode, as it is missing or its profile ran out (Info.HelperExpires)
+	SetupInstallHelper = FixInstallHelper // also a setup step: install the helper (again), from the client on a Mac with Xcode (HelperInstaller) or with pinkyctl helper install, as it is missing or its profile ran out (Info.HelperExpires); also while Pinky installs it
+)
+
+// An iPhone's checkup item about reading its screen, which goes through
+// the phone's accessibility service (axauditd), and its fix.
+const (
+	CheckReading    = "reading"       // screen reads get answers: the accessibility service is not stuck
+	FixRestartStuck = "restart_stuck" // restart the phone: its accessibility service stopped answering, and only a restart brings it back
 )
 
 // HelperReminder is how long before Info.HelperExpires clients remind the
 // person to install the WebDriverAgent helper again.
 const HelperReminder = 48 * time.Hour
+
+// HelperInstaller is a Provider that installs the WebDriverAgent helper on
+// an iPhone, as `pinky helper install` does: Xcode builds it, signs it with
+// the person's developer team and installs it. It runs only when the
+// person asks in the client.
+type HelperInstaller interface {
+	// CanInstallHelper reports whether this computer can: a Mac with
+	// Xcode. It is cheap.
+	CanInstallHelper() bool
+	// InstallHelper installs the helper on the phone with this id, "" for
+	// the only one Xcode reaches, signed with team: "" for the team of the
+	// helper on the phone, else of the one installed there last, else the
+	// only one this computer can sign for. progress, when not nil, gets
+	// each step as it begins, from another goroutine. It takes a few
+	// minutes, during which the phone needs setup (SetupInstallHelper) and
+	// is not opened; it is looked at again afterwards. Errors are
+	// *HelperTeamsError, *HelperInstallError or the context's.
+	InstallHelper(ctx context.Context, id, team string, progress func(HelperStep)) error
+}
+
+// HelperStep is where an install of the helper is.
+type HelperStep string
+
+// The steps of HelperInstaller.InstallHelper.
+const (
+	HelperPreparing  HelperStep = "preparing"  // finding the phone and its helper, getting WebDriverAgent's source
+	HelperBuilding   HelperStep = "building"   // Xcode builds and signs it: a minute or two
+	HelperInstalling HelperStep = "installing" // installing it and starting it once; the phone may ask for its passcode
+	HelperUnlock     HelperStep = "unlock"     // Xcode waits for the phone to be unlocked
+	// HelperLite is news rather than a step: the app Pinky installs is its
+	// lite build, without a VPN of its own (the team cannot sign one, as a
+	// free Apple ID's cannot), which needs LocalDevVPN from the App Store to
+	// run tasks on the phone itself. It comes once Xcode has built that
+	// app, and the steps go on; clients tell the person once the install
+	// is done, and keep showing the step before it meanwhile.
+	HelperLite HelperStep = "lite"
+)
+
+// HelperTeam is a developer team the computer can sign the helper for.
+type HelperTeam struct {
+	ID   string // such as "ABCDE12345"
+	Name string // the team's or the person's name, "" when unknown
+}
+
+// HelperTeamsError is InstallHelper's error when the computer can sign for
+// several teams and nothing says which: the client asks the person and
+// installs again with the one they choose.
+type HelperTeamsError struct {
+	Teams []HelperTeam
+}
+
+func (e *HelperTeamsError) Error() string {
+	names := make([]string, len(e.Teams))
+	for i, t := range e.Teams {
+		names[i] = t.ID
+		if t.Name != "" {
+			names[i] += " (" + t.Name + ")"
+		}
+	}
+	return "this Mac can sign for several teams; choose one: " + strings.Join(names, ", ")
+}
+
+// HelperInstallError is why InstallHelper failed: a code clients put into
+// words, and the details.
+type HelperInstallError struct {
+	// Fix is what the person can do about it: one of the HelperFix*
+	// constants, or "" when nothing Pinky saw explains it.
+	Fix string
+	// Err is what went wrong, in English, for logs and for clients without
+	// words for Fix.
+	Err error
+	// Hint says what to do on the command line, with its flags; "" when
+	// Err says it.
+	Hint string
+	// Log is the build's log on the computer, "" when there is none yet.
+	Log string
+}
+
+func (e *HelperInstallError) Error() string {
+	s := e.Err.Error()
+	if e.Log != "" {
+		s += " (" + e.Log + ")"
+	}
+	if e.Hint != "" {
+		s += "\n" + e.Hint
+	}
+	return s
+}
+
+func (e *HelperInstallError) Unwrap() error { return e.Err }
+
+// What the person can do about a failed install, in HelperInstallError.Fix.
+const (
+	HelperFixXcode         = "xcode"           // install Xcode (on a Mac)
+	HelperFixPhone         = "phone"           // Xcode does not reach the phone: plug it in, or put it on the Mac's Wi-Fi, and trust the Mac
+	HelperFixDeveloperMode = "developer_mode"  // turn on Developer Mode on the phone
+	HelperFixAppleID       = "apple_id"        // add an Apple ID in Xcode › Settings › Accounts
+	HelperFixOtherTeam     = "other_team"      // another team signed the helper on the phone: choose that team, or delete the helper there first
+	HelperFixSigning       = "signing"         // Xcode found no profile that signs the helper for the phone
+	HelperFixTrust         = "trust_developer" // trust the developer on the phone, in Settings › General › VPN & Device Management
+	HelperFixPasscode      = "passcode"        // the phone asked for its passcode to allow automation, and nobody entered it
+	HelperFixUnlock        = "unlock"          // the phone stayed locked
+	HelperFixDownload      = "download"        // WebDriverAgent's source did not download
+)
 
 // FileInfo is one entry of the phone's Pinky folder.
 type FileInfo struct {
@@ -627,6 +763,13 @@ type AppLogger interface {
 	// DevBuild reports whether the app is a development build: debuggable
 	// on Android, signed with get-task-allow on an iPhone.
 	DevBuild(ctx context.Context, app App) (bool, error)
+}
+
+// ForegroundApper names the app currently in front, for the person's log
+// pane to default its selector. pid is 0 when the driver cannot tell.
+// A driver that cannot name the app returns a zero App and a nil error.
+type ForegroundApper interface {
+	ForegroundApp(ctx context.Context) (app App, pid int, err error)
 }
 
 // LogListener is an AppLogger that only has the lines it collected since
@@ -697,6 +840,10 @@ type LogQuery struct {
 	// Level keeps lines of this level or more severe; empty keeps all.
 	Level LogLevel
 	Max   int // at most this many lines or reports; 0 means no limit
+	// Source is for the person's app-log pane: native (default) or
+	// frontend (WebView / JS console lines of the same app). AppLogs
+	// itself returns the app's process log; the gateway filters Source.
+	Source LogSource
 }
 
 // Keep reports whether a line passes the query's filter and level.
@@ -720,13 +867,51 @@ type LogLine struct {
 	Text  string
 }
 
-// LogResult is what AppLogs returns.
+// LogResult is what AppLogs and RuntimeLogs return.
 type LogResult struct {
 	Lines   []LogLine // oldest first
 	Dropped int       // older lines that passed but were left out
 	// From is when the lines start: the time asked for, or later when the
 	// phone has nothing older (an iPhone listens from the first call).
 	From time.Time
+	// Hidden counts lines that passed the query but were left out, apart
+	// from Max, as noise Pinky's own screen reads make in the app's log (an
+	// iPhone's accessibility string-table lookups). They all carry the tag
+	// HiddenTag, and a Filter that names it keeps them.
+	Hidden    int
+	HiddenTag string
+	// Live is set when the phone keeps no log a computer can read back, so
+	// Lines are only what arrived since From. An iPhone's runtime log is
+	// live; Android's logcat dump is not.
+	Live bool
+}
+
+// RuntimeLogger reads the phone's own recent runtime log for the person
+// using Pinky on the computer. It is not one app's log (AppLogger): Android
+// reads logcat, and an iPhone reads the system log the driver already
+// reaches. Agents never call it. A driver that cannot returns
+// ErrUnsupported.
+type RuntimeLogger interface {
+	// RuntimeLogs returns lines since q.Since that pass q.Keep, oldest
+	// first. App is ignored. When more than q.Max pass, the newest q.Max
+	// are kept and Dropped counts the older ones left out.
+	RuntimeLogs(ctx context.Context, q LogQuery) (LogResult, error)
+}
+
+// RuntimeLogStopper stops a long-lived runtime log follow (an iPhone's
+// syslog_relay) once the person closes the logs window, so the session
+// and its buffer do not stay up for the rest of the run.
+type RuntimeLogStopper interface {
+	StopRuntimeLogs()
+}
+
+// ReachLocker brings a locked phone up to its passcode prompt without
+// typing a passcode, using the same wake and swipe as Unlocker.Unlock.
+// It returns nil when the phone is unlocked without a passcode (it was
+// not locked, or it unlocked itself, as with Face ID) and ErrPINNotEntered
+// when a passcode is still required and nothing was typed.
+type ReachLocker interface {
+	ReachLock(ctx context.Context) error
 }
 
 // CrashReport is one crash of an app.
@@ -824,6 +1009,19 @@ const (
 	// Clients treat it as CompanionOutdated and say why.
 	CompanionPublicKey CompanionState = "public_key"
 	CompanionNoAPK     CompanionState = "no_apk" // Pinky has no APK to install (a build without it)
+	// CompanionManual: installed and current, its service is off, and the
+	// phone does not let Pinky turn it on over USB debugging: it took
+	// Pinky's change to its accessibility settings without an error and
+	// kept nothing of it (CompanionStartSettingIgnored; vivo's OriginOS 6).
+	// Only the person can turn it on, in the phone's accessibility
+	// settings. Clients that do not know it treat it as CompanionOff.
+	CompanionManual CompanionState = "manual"
+	// CompanionManualOn: installed and current, and its service is on on a
+	// phone where only the person can turn it on (CompanionManual): they
+	// did, and Pinky leaves it on after tasks, until they turn it off on
+	// the phone. The phone's apps, banking apps among them, can see it
+	// while it is on. Clients that do not know it treat it as CompanionOn.
+	CompanionManualOn CompanionState = "manual_on"
 )
 
 // CompanionInstaller installs or updates the phone's companion app from the
@@ -864,6 +1062,12 @@ const (
 	// CompanionStartNotUnlocked: the phone has not been unlocked since it
 	// started, and Android starts the service only after that.
 	CompanionStartNotUnlocked = "not_unlocked"
+	// CompanionStartSettingIgnored: the phone took the change to
+	// enabled_accessibility_services without an error and kept nothing of
+	// it, so it does not let Pinky turn the service on over USB debugging
+	// (vivo's OriginOS 6); only the person can, in the phone's
+	// accessibility settings. CompanionState says CompanionManual then.
+	CompanionStartSettingIgnored = "setting_ignored"
 )
 
 // AppManager installs, updates, uninstalls and stops apps for agents
@@ -922,7 +1126,7 @@ func (e *packageError) Is(target error) bool { return target == ErrPackage }
 // WorkWatcher is told whether an agent works on the phone: from the start
 // of a task to its end, except while the person is in control. A driver
 // keeps on, only while one does, what agents need and the phone's apps can
-// see: Android's Pinky Companion, whose accessibility service banking apps
+// see: Pinky on the phone, whose accessibility service banking apps
 // refuse to sign in next to. The gateway calls AgentWorking right after it
 // opens the device and whenever the answer changes; it must return at once
 // and do any work in the background.
@@ -1074,7 +1278,38 @@ type Away struct {
 	Missing string
 	// Detail says the same in a sentence.
 	Detail string
+	// Manual reports whether the person entered the phone's tailnet
+	// address by hand (TailnetByHand): the provider then reaches it
+	// without reading Tailscale on this computer.
+	Manual bool
 }
+
+// TailnetByHand is a Tailnet provider that also reaches a phone at a
+// tailnet address the person enters, for a computer that reaches the
+// tailnet some other way than Tailscale's own app (a proxy with a
+// Tailscale outbound, say), so that the provider cannot read Tailscale's
+// status here. The provider cannot see how this computer routes the
+// traffic either: the connection is only as private as that route.
+type TailnetByHand interface {
+	// SetAwayAt sets a phone up as SetAway does, at addr, the phone's
+	// tailnet address. The phone must be connected by cable or Wi-Fi.
+	// The address must be in Tailscale's ranges (else ErrNotTailnetAddr)
+	// and the phone's own on its VPN (else ErrAddrNotOnPhone): on its VPN
+	// interface, or on none of its interfaces while a VPN that runs
+	// Tailscale in userspace is up; this
+	// computer must reach the phone there (else ErrAddrUnreachable, or
+	// ErrNotListening when something answers but not the phone's adb);
+	// and what answers there must be this phone (else ErrNotThePhone).
+	SetAwayAt(ctx context.Context, id, addr string) (Away, error)
+}
+
+// Errors of TailnetByHand.SetAwayAt.
+var (
+	ErrNotTailnetAddr  = errors.New("not a tailnet address: it must be in 100.64.0.0/10 or fd7a:115c:a1e0::/48")
+	ErrAddrNotOnPhone  = errors.New("the address is not the phone's own on its VPN")
+	ErrAddrUnreachable = errors.New("this computer does not reach the phone at that address")
+	ErrNotThePhone     = errors.New("the device that answers at that address is not this phone")
+)
 
 // What keeps a phone from being set up to be reached away from home, in
 // Away.Missing.
@@ -1153,6 +1388,77 @@ type Forgetter interface {
 	Disconnect(ctx context.Context, id string) error
 }
 
+// Pauser is a Provider that the gateway tells which phones the person
+// paused in Pinky. The gateway neither opens a paused phone nor keeps its
+// session; the provider, for its part, stops what it does with the phone
+// by itself while listing it: an iPhone's checks over a CoreDevice tunnel
+// and its WebDriverAgent runner waiting for the passcode, an Android
+// phone's reconnects over Wi-Fi. It still lists the phone as it finds it,
+// so the gateway sees it plugged in. The gateway calls SetPaused before
+// the first List for each phone paused earlier.
+type Pauser interface {
+	SetPaused(id string, paused bool)
+}
+
+// CaptureReporter is a Device that says whether it captures the phone's
+// screen right now. On an iPhone that is the display stream, during which
+// iOS tells apps the screen is being shared, keeps the camera and the
+// microphone from them and some banking apps refuse to run; the driver
+// stops it a while after the last view or input.
+type CaptureReporter interface {
+	Capturing() bool
+}
+
+// VitalsReader is a Device that reads the phone's battery and storage, for
+// the person to see on its page and for agents. Reading must not change
+// anything on the phone the person would notice: it must not turn the
+// screen on, keep it on, stop auto-lock or start capturing the screen
+// (CaptureReporter). The gateway reads rarely and never while the phone is
+// paused.
+type VitalsReader interface {
+	// Vitals reads the parts asked for; a part the phone does not report
+	// stays nil. A virtual phone reports no battery.
+	Vitals(ctx context.Context, parts VitalParts) (Vitals, error)
+}
+
+// VitalParts are the parts of Vitals to read.
+type VitalParts uint8
+
+const (
+	VitalBattery VitalParts = 1 << iota
+	VitalStorage
+)
+
+// Vitals are a phone's battery and storage as it reported them.
+type Vitals struct {
+	Battery *Battery
+	Storage *Storage
+}
+
+// Battery is the phone's battery.
+type Battery struct {
+	Level    int  // percent, 0 to 100
+	Charging bool // charging now
+	// Plugged is true while the phone is on external power, also when it
+	// does not charge because it is full or holds the charge on purpose.
+	Plugged bool
+	Full    bool
+	// TempC is the battery's temperature in degrees Celsius; 0 when the
+	// phone does not report it (iPhones).
+	TempC float64
+}
+
+// Storage is the phone's storage for apps and data, as its own Settings
+// show it.
+type Storage struct {
+	// Total is the capacity in bytes the phone is sold with (128 GB), not
+	// the size of its data partition.
+	Total int64
+	// Free is the space apps may still use in bytes, counting what the
+	// system can clear when it needs room, as Settings counts it.
+	Free int64
+}
+
 // WiFiFinder is a Provider that also reaches phones over Wi-Fi by itself:
 // iPhones and iPads that usbmuxd lists over the network. Those include
 // phones that are not the person's, such as a family member's iPad that was
@@ -1193,13 +1499,36 @@ type PhoneTruster interface {
 // DeviceServiceRestarter is a Provider whose phones go through a service of
 // the computer that it can restart when that service lost a phone
 // (SetupDeviceService): usbmuxd on a Mac. The system asks an administrator
-// to allow it, and every phone of the platform, also on a cable,
-// disconnects for a moment.
+// to allow it, unless the person allowed restarts without a password
+// (QuietDeviceServiceRestarter), and every phone of the platform, also on
+// a cable, disconnects for a moment.
 type DeviceServiceRestarter interface {
 	// RestartDeviceService restarts the service. reason is shown in the
 	// system's request for an administrator's password. It returns
 	// ErrCanceled when the person declines.
 	RestartDeviceService(ctx context.Context, reason string) error
+}
+
+// QuietDeviceServiceRestarter is a DeviceServiceRestarter that the person
+// can allow, once, to restart the service without asking for an
+// administrator's password each time: on a Mac, a sudoers rule that lets
+// the person's account run exactly `/usr/bin/killall usbmuxd`. Allowing it
+// and taking it back each ask an administrator once. While it is allowed,
+// RestartDeviceService asks nobody, and the gateway may restart the
+// service by itself when it lost a phone an agent uses.
+type QuietDeviceServiceRestarter interface {
+	// QuietRestart reports whether the provider can restart the service
+	// without a password at all (supported: on a Mac), and whether the
+	// person allowed it (allowed). Allowed is false until they do.
+	QuietRestart() (supported, allowed bool)
+	// AllowQuietRestart allows (on) or stops allowing restarts without a
+	// password. The system asks an administrator, showing reason. It
+	// returns ErrCanceled when the person declines.
+	AllowQuietRestart(ctx context.Context, on bool, reason string) error
+	// RestartDeviceServiceQuietly restarts the service without asking
+	// anyone, and fails when that is not allowed. Every phone of the
+	// platform, also on a cable, disconnects for a moment.
+	RestartDeviceServiceQuietly(ctx context.Context) error
 }
 
 // ErrCanceled is a request the person declined, such as the system's
@@ -1282,7 +1611,63 @@ var (
 	// attempt was used.
 	ErrPINNotEntered = errors.New("the PIN was not entered")
 	ErrNotFound      = errors.New("not found")
+	// ErrBusy: another agent drives the phone, so this one may not act on
+	// it until that one is done (BusyError says who).
+	ErrBusy = errors.New("another agent is using the phone")
+	// ErrStoppedOnPhone: the person stopped the agent's task on the phone
+	// itself (Stop on Pinky on the phone's pill), and the task must end. A
+	// driver returns it from Observe and the actions until the agent stops
+	// working (WorkWatcher).
+	ErrStoppedOnPhone = errors.New("the person stopped this task on the phone")
+	// ErrConnDropped: the connection to the phone closed before the phone
+	// answered a request that is safe to send again (opening an app), and
+	// it did so again when the driver sent the request once more on a new
+	// connection. Whether the phone did it is not known, but the caller
+	// may simply try again.
+	ErrConnDropped = errors.New("the connection to the phone dropped before it answered")
 )
+
+// BusyError is ErrBusy with who holds the phone: By "phone" for Pinky on
+// the phone running a task of its own, Task that task's name when it has
+// one. A driver returns it from Observe and the actions while an agent
+// works on a phone another agent holds; nothing was done.
+type BusyError struct {
+	By   string // "phone" (Pinky on the phone) or "computer" (another computer)
+	Task string
+}
+
+func (e *BusyError) Error() string {
+	who := "Pinky on another computer is using the phone"
+	if e.By == "phone" {
+		who = "Pinky on the phone is running a task"
+	}
+	if e.Task != "" {
+		who += fmt.Sprintf(" (%q)", e.Task)
+	}
+	return who + "; nothing was done, and the phone stays busy until that task ends"
+}
+
+func (e *BusyError) Is(target error) bool { return target == ErrBusy }
+
+// SetupError is a Provider.Open that failed because the phone waits for the
+// person to do a step first, the way Info.Setup and Info.Detail name a step
+// for a listed phone: the gateway shows the phone as needing setup at once,
+// without waiting for the next List to say so. Err is the driver's own
+// error.
+type SetupError struct {
+	Setup  string // a Setup* step
+	Detail string // what to do, in a sentence
+	Err    error
+}
+
+func (e *SetupError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return e.Detail
+}
+
+func (e *SetupError) Unwrap() error { return e.Err }
 
 // Checkups. A phone's checkup checks, item by item and for real, what
 // Pinky needs on it (a key that does nothing to see that input works, a
@@ -1322,7 +1707,7 @@ const (
 	CheckADB          = "adb"           // Android: the adb server answers
 	CheckConnection   = "connection"    // the phone is connected and answers
 	CheckAuthorized   = "authorized"    // the phone allows this computer (USB debugging allowed, trusted)
-	CheckCompanion    = "companion"     // Android: Pinky Companion is installed, current and on
+	CheckCompanion    = "companion"     // Android: Pinky on the phone is installed, current and on
 	CheckInput        = "input"         // taps, swipes and keys reach the phone
 	CheckScreen       = "screen"        // screenshots and the live picture
 	CheckBackground   = "background"    // agents can work on a background display
@@ -1336,7 +1721,7 @@ const (
 	FixAuthorize        = "authorize"          // allow this computer on the phone (Allow USB debugging, Trust)
 	FixUSBPermission    = "usb_permission"     // Linux: the computer may not open the phone's USB device (udev rules)
 	FixUSBDriver        = "usb_driver"         // Windows: the phone's USB debugging has no driver
-	FixInstallCompanion = "install_companion"  // install Pinky Companion
+	FixInstallCompanion = "install_companion"  // install Pinky on the phone
 	FixUpdateCompanion  = "update_companion"   // update it to the version Pinky carries
 	FixTurnOnCompanion  = "turn_on_companion"  // turn its accessibility service on
 	FixInputPermission  = "input_permission"   // the phone refuses input from the computer (Xiaomi's USB debugging (Security settings), ColorOS's permission monitoring)
@@ -1350,6 +1735,11 @@ const (
 	FixRestart          = "restart"            // restart the phone: a setting it has takes effect only then
 	FixSameNetwork      = "same_network"       // put the phone on the same Wi-Fi as this computer, one that lets devices reach each other
 	FixWiFiSetting      = "wifi_setting"       // turn on Use iPhones and iPads over Wi-Fi in Settings › Phones
+
+	// FixTurnOnCompanionByHand: turn Pinky on the phone's accessibility
+	// service on in the phone's accessibility settings, by hand: the phone
+	// does not let Pinky do it over USB debugging (CompanionManual).
+	FixTurnOnCompanionByHand = "turn_on_companion_by_hand"
 )
 
 // Setup steps of Android phones, in Info.Setup with the Setup constants:

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/DIYgod/pinky/internal/approval"
@@ -29,6 +31,10 @@ var (
 // unlockNeedPrefix starts the ids of unlock cards: "unlock:<device id>".
 const unlockNeedPrefix = "unlock:"
 
+// setupNeedPrefix starts the ids of the cards of a step the person does
+// on the phone for a task: "setup:<device id>".
+const setupNeedPrefix = "setup:"
+
 // Devices implements API.
 func (g *Gateway) Devices() []DeviceView {
 	g.mu.Lock()
@@ -37,17 +43,31 @@ func (g *Gateway) Devices() []DeviceView {
 	var out []DeviceView
 	for _, d := range g.sortedDevicesLocked() {
 		info := d.info
-		if !d.online && info.State == driver.StateOnline {
+		paused := g.paused[d.id]
+		if !d.online && info.State == driver.StateOnline || paused {
 			info.State = driver.StateOffline
 		}
+		if paused {
+			info.Setup, info.Detail = "", "" // nothing to set up while paused
+		}
 		st, line := g.statusLocked(d, open)
-		v := DeviceView{Info: info, Status: st, StatusLine: line}
+		v := DeviceView{Info: info, Status: st, StatusLine: line, Paused: paused, Streaming: g.capturingLocked(d)}
+		v.ScreenOff = st == DeviceIdle && d.screenOff
 		if d.online && d.dev != nil {
 			v.Features = featuresOf(d.dev)
+			// Over CoreDevice, the person's Rotate and pinch move to the
+			// helper (helperneed.go).
+			v.Features.Rotate = v.Features.Rotate || g.helperReadyLocked(d)
+			v.Features.Pinch = v.Features.Pinch || g.helperReadyLocked(d)
 		}
 		if d.lease != nil {
 			v.TaskID = d.lease.task.id
 		}
+		v.LeaseGen, v.LeaseEnded = d.leaseGen, d.leaseEnded
+		if w := g.windows[d.id]; w != nil && time.Now().Before(w.until) {
+			v.UnlockUntil = w.until
+		}
+		v.UnlockRefused = g.pinRefused[d.id]
 		out = append(out, v)
 	}
 	return out
@@ -68,16 +88,27 @@ func backgroundWorks(dev driver.Device) bool {
 func featuresOf(dev driver.Device) Features {
 	var f Features
 	_, f.Unlock = dev.(driver.Unlocker)
+	_, hasAppLogs := dev.(driver.AppLogger)
+	_, hasRuntimeLogs := dev.(driver.RuntimeLogger)
+	f.Logs = hasAppLogs || hasRuntimeLogs
 	f.Background = backgroundWorks(dev)
 	_, f.Files = dev.(driver.Files)
 	_, f.Companion = dev.(driver.CompanionInstaller)
 	_, f.Pinch = dev.(driver.MultiToucher)
+	_, f.Rotate = dev.(driver.Switcher)
 	return f
 }
 
 func (g *Gateway) statusLocked(d *device, open []approval.Info) (DeviceStatus, string) {
 	l := d.lease
+	if g.paused[d.id] {
+		return DeviceOffline, "Paused"
+	}
 	if !d.online {
+		if d.switching != "" && !waitsForStep(d.info.State) {
+			// Moving to another connection for a task (taskconn.go).
+			return DeviceConnecting, switchingLine(d)
+		}
 		if d.opening && d.info.State == driver.StateOnline {
 			return DeviceConnecting, connectingLine(d)
 		}
@@ -96,6 +127,17 @@ func (g *Gateway) statusLocked(d *device, open []approval.Info) (DeviceStatus, s
 		if d.info.State == driver.StateNeedsSetup && d.info.Setup == driver.SetupDeviceService {
 			// The computer's device service lost it on Wi-Fi (wifi.go).
 			return DeviceNeedsSetup, "Lost on Wi-Fi"
+		}
+		if d.info.State == driver.StateNeedsSetup && d.info.Setup == driver.SetupOwnHotspot {
+			// The computer is on the phone's own Personal Hotspot, where
+			// neither its device service nor Pinky reaches the phone
+			// (internal/driver/ios/lost.go).
+			return DeviceNeedsSetup, "Lost on its hotspot"
+		}
+		if d.info.State == driver.StateNeedsSetup && d.info.Setup == driver.SetupMediaInUse {
+			// An app on the iPhone uses the camera or microphone, and iOS
+			// does not mirror it then; it connects once they are free.
+			return DeviceNeedsSetup, "Camera or microphone in use"
 		}
 		if waitsForStep(d.info.State) {
 			// Listed but not opened: the phone is connected and waits for
@@ -136,12 +178,18 @@ func (g *Gateway) statusLocked(d *device, open []approval.Info) (DeviceStatus, s
 		}
 		return DeviceInControl, "You're in control"
 	}
+	if line := busyLineLocked(d); line != "" {
+		return DeviceWorking, line
+	}
 	if l != nil {
 		line := l.session.agent.Name + " · " + l.task.title
 		if l.bg != nil {
 			line += " · in the background"
 		}
 		return DeviceWorking, line
+	}
+	if d.screenOff {
+		return DeviceIdle, "Screen off"
 	}
 	return DeviceIdle, "Idle"
 }
@@ -160,21 +208,31 @@ func (g *Gateway) Tasks() []TaskView {
 	var out []TaskView
 	for _, d := range g.sortedDevicesLocked() {
 		if d.lease != nil {
-			out = append(out, taskView(d.lease.task))
+			out = append(out, g.taskViewLocked(d.lease.task))
 		}
 	}
 	cutoff := time.Now().Add(-10 * time.Minute)
 	for i := len(g.ended) - 1; i >= 0; i-- {
 		if t := g.ended[i]; t.ended.After(cutoff) {
-			out = append(out, taskView(t))
+			out = append(out, g.taskViewLocked(t))
 		}
 	}
 	return out
 }
 
-func taskView(t *task) TaskView {
-	return TaskView{ID: t.id, DeviceID: t.deviceID, DeviceName: t.deviceName, Agent: t.agent, Title: t.title,
+// taskViewLocked is t as a card, with the access its agent has now while
+// it runs. The caller holds g.mu.
+func (g *Gateway) taskViewLocked(t *task) TaskView {
+	v := TaskView{ID: t.id, DeviceID: t.deviceID, DeviceName: t.deviceName, Agent: t.agent, Title: t.title,
 		State: t.state, Started: t.started, Ended: t.ended, Steps: append([]StepView(nil), t.steps...), ReadOnly: t.readOnly}
+	if t.ended.IsZero() && t.agent != "" {
+		scope := g.opt.DefaultScope
+		if st, ok := g.agents[t.agent]; ok {
+			scope = st.scope
+		}
+		v.AgentReadOnly = scope.Mode == ScopeReadOnly
+	}
+	return v
 }
 
 // Needs implements API.
@@ -185,11 +243,11 @@ func (g *Gateway) Needs() []NeedView {
 		if info.Kind == approval.KindHandoff {
 			kind = NeedHandoff
 		}
-		out = append(out, NeedView{ID: info.ID, Kind: kind, DeviceID: info.Binding.Device, DeviceName: info.DeviceName,
+		out = append(out, NeedView{ID: info.ID, Kind: kind, Approval: info.Kind, DeviceID: info.Binding.Device, DeviceName: info.DeviceName,
 			App: info.App, Agent: info.Agent, TaskID: info.TaskID, Title: info.Title, Detail: info.Detail, Rule: info.Rule,
 			Created: info.Created, Deadline: info.Deadline, Screenshot: info.Screenshot, Target: info.Target,
 			Point: info.Point, To: info.To, Point2: info.Point2, To2: info.To2, Path: info.Path, AlwaysAllow: g.canAlwaysAllow(info), AllowTask: canAllowTask(info),
-			Unblock: isUnblock(info), ReadOnly: askedReadOnly(info)})
+			Unblock: isUnblock(info), ReadOnly: askedReadOnly(info), Apps: askedApps(info)})
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -204,14 +262,49 @@ func (g *Gateway) Needs() []NeedView {
 		}
 	}
 	for _, d := range g.sortedDevicesLocked() {
-		if l := d.lease; l != nil && d.locked && d.online && l.bg == nil {
+		// None while an unlock window unlocks the phone at the next step.
+		if l := d.lease; l != nil && d.locked && d.online && l.bg == nil && g.windowForLocked(l, "") == nil {
 			out = append(out, NeedView{ID: unlockNeedPrefix + d.id, Kind: NeedUnlock, DeviceID: d.id, DeviceName: d.name(),
 				Agent: l.session.agent.Name, TaskID: l.task.id, Title: "Unlock " + d.name(),
 				Detail:  fmt.Sprintf("%s is waiting for the phone to unlock · %s", l.session.agent.Name, l.task.title),
 				Created: time.Now()})
 		}
+		if n, ok := setupNeedLocked(d); ok {
+			out = append(out, n)
+		}
 	}
 	return out
+}
+
+// setupNeedLocked is the Needs you card of a task whose phone waits for
+// a step only the person can do, which Pinky shows (and the app notifies)
+// whether or not the agent hands over: the passcode iOS asks on the phone
+// before the WebDriverAgent helper may control it, a prompt that goes away
+// by itself unless someone sees it in time; and a phone the computer's
+// device service lost on Wi-Fi, which comes back only when someone at the
+// computer restarts the service with an administrator's password. The
+// caller holds g.mu.
+func setupNeedLocked(d *device) (NeedView, bool) {
+	l := d.lease
+	if l == nil || l.ended || !waitingLocked(d) {
+		return NeedView{}, false
+	}
+	switch d.info.Setup {
+	case driver.SetupPasscode:
+	case driver.SetupDeviceService:
+		return NeedView{ID: setupNeedPrefix + d.id, Kind: NeedSetup, DeviceID: d.id, DeviceName: d.name(),
+			Agent: l.session.agent.Name, TaskID: l.task.id, Title: "Restart the device service for " + d.name(),
+			Detail: fmt.Sprintf("This computer's device service lost the phone on Wi-Fi, and only someone at the computer can restart it. %s is waiting · %s",
+				l.session.agent.Name, l.task.title),
+			Created: time.Now()}, true
+	default:
+		return NeedView{}, false
+	}
+	return NeedView{ID: setupNeedPrefix + d.id, Kind: NeedSetup, DeviceID: d.id, DeviceName: d.name(),
+		Agent: l.session.agent.Name, TaskID: l.task.id, Title: "Enter the passcode on " + d.name(),
+		Detail: fmt.Sprintf("iOS asks for it on the phone before Pinky on the iPhone can control it, and stops asking after a while. %s is waiting · %s",
+			l.session.agent.Name, l.task.title),
+		Created: time.Now()}, true
 }
 
 // History implements API.
@@ -265,7 +358,7 @@ func (g *Gateway) memoryHistory(q HistoryQuery) []TaskView {
 		if search != "" && !strings.Contains(strings.ToLower(t.title+" "+t.agent+" "+t.deviceName), search) {
 			continue
 		}
-		out = append(out, taskView(t))
+		out = append(out, g.taskViewLocked(t))
 	}
 	return out
 }
@@ -277,6 +370,9 @@ func (g *Gateway) Decide(needID string, d Decision, note string) error {
 			return nil
 		}
 		return g.Unlock(dev)
+	}
+	if strings.HasPrefix(needID, setupNeedPrefix) {
+		return nil // it goes once the phone is ready
 	}
 	info, err := g.approvals.Get(needID)
 	if err != nil {
@@ -357,7 +453,7 @@ func canAllowTask(info approval.Info) bool {
 	if _, ok := info.Data.(*appAsk); ok {
 		return true
 	}
-	return info.Rule == filesRule || info.Rule == policy.RuleAppLogs || info.Rule == settingsRule
+	return info.Rule == filesRule || info.Rule == policy.RuleAppLogs || info.Rule == settingsRule || info.Rule == RuleTraffic
 }
 
 func (g *Gateway) decide(id string, d approval.Decision, note string) error {
@@ -394,9 +490,12 @@ func (g *Gateway) TakeOver(deviceID string) error {
 // HandBack, across leases.
 func (g *Gateway) takeOver(d *device, byInput bool) {
 	g.mu.Lock()
-	if l := d.lease; byInput && l != nil && l.bg != nil {
+	if l := d.lease; byInput && l != nil && l.background() {
 		// The person uses the phone's own screen; the agent works on its
-		// background display and goes on.
+		// background display and goes on, also while that display is still
+		// opening or opens again after the phone dropped. Should it not
+		// open, the task waits for a person who used the screen lately
+		// (readyScreen).
 		d.personAt = time.Now()
 		g.mu.Unlock()
 		return
@@ -412,6 +511,7 @@ func (g *Gateway) takeOver(d *device, byInput bool) {
 	changed := !d.person
 	if changed {
 		d.person = true
+		g.quietLocked(d, quietPerson, true)
 		g.noteWorkLocked(d)
 		if l != nil {
 			l.tookOverSeen = false
@@ -452,6 +552,11 @@ func (g *Gateway) HandBack(deviceID, note string) error {
 	}
 	g.mu.Lock()
 	d.person, d.personInput = false, false
+	// The person may have used the phone itself, which an iPhone does not
+	// report: what they left in front is not an app that came by itself
+	// (appswitch.go).
+	g.inputLocked(d)
+	g.quietLocked(d, quietPerson|quietHandoff, false)
 	g.noteWorkLocked(d)
 	l := d.lease
 	if l == nil {
@@ -613,6 +718,11 @@ func (g *Gateway) personInput(deviceID string) (*device, driver.Device, error) {
 	g.takeOver(d, true)
 	g.mu.Lock()
 	dev := d.dev
+	if d.lease == nil && d.switchBack != nil {
+		// A connection a task or the person's Rotate moved the phone to
+		// stays while the person uses it (helperneed.go).
+		g.switchBackLater(d)
+	}
 	g.mu.Unlock()
 	if dev == nil {
 		return nil, nil, driver.ErrOffline
@@ -645,12 +755,23 @@ func (g *Gateway) BlockedApps(ctx context.Context) []policy.BlockedApp {
 		}
 	}
 	g.mu.Unlock()
+	// Each phone at once: an iPhone over Wi-Fi takes seconds to list its
+	// apps, and one after another the phones listed last ran out of ctx's
+	// time and their blocked apps were missing.
+	lists := make([][]driver.App, len(devs))
+	var wg sync.WaitGroup
+	for i, dev := range devs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if apps, err := dev.Apps(ctx); err == nil {
+				lists[i] = apps
+			}
+		}()
+	}
+	wg.Wait()
 	var installed []screen.App
-	for _, dev := range devs {
-		apps, err := dev.Apps(ctx)
-		if err != nil {
-			continue
-		}
+	for _, apps := range lists {
 		for _, a := range apps {
 			if a.CloneOf != nil {
 				continue // blocked or not with the app it copies
@@ -772,6 +893,56 @@ func (g *Gateway) WipeHistory(ctx context.Context) error {
 			// Running tasks are written again so they keep showing up.
 			g.recordTaskLocked(d.lease.task)
 		}
+	}
+	g.mu.Unlock()
+	g.emit(Event{Kind: EventTasks})
+	return nil
+}
+
+// ErrTaskRunning answers DeleteTasks for a task that is still running, or
+// whose screen recording is still being written.
+var ErrTaskRunning = errors.New("the task is still running")
+
+// DeleteTasks deletes finished tasks from history, with their steps,
+// approvals, screenshots and screen recordings, as the person asks from a
+// task's detail in Activity. It deletes nothing and returns ErrTaskRunning
+// when one of them still runs. A task history no longer has is no error.
+func (g *Gateway) DeleteTasks(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if g.store != nil {
+		g.Flush() // what is being written about them first
+	}
+	g.mu.Lock()
+	keep := g.liveTasksLocked()
+	g.mu.Unlock()
+	for _, id := range ids {
+		if slices.Contains(keep, id) {
+			return ErrTaskRunning
+		}
+	}
+	if g.store != nil {
+		n, err := g.store.DeleteTasks(ctx, ids, keep)
+		if err != nil {
+			return err
+		}
+		g.log.Info("delete tasks", "tasks", n.Tasks, "steps", n.Steps, "screenshots", n.Media,
+			"recordings", n.Recordings, "sessions", n.Sessions)
+	}
+	g.mu.Lock()
+	kept := g.ended[:0]
+	for _, t := range g.ended {
+		if !slices.Contains(ids, t.id) {
+			kept = append(kept, t)
+		}
+	}
+	clear(g.ended[len(kept):])
+	g.ended = kept
+	// A kept screenshot may be one the deleted tasks alone showed, whose
+	// media is gone now; the next step takes a new one.
+	for _, d := range g.devices {
+		d.kept = nil
 	}
 	g.mu.Unlock()
 	g.emit(Event{Kind: EventTasks})
