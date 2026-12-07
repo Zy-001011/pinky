@@ -1,11 +1,16 @@
 package ios
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -20,13 +25,21 @@ import (
 // interfaces (same shape as Android's adb-forwarded :9222 /json). External
 // tools and agents on this Mac or another machine on the LAN use
 // GET http://<host>:<port>/json to list inspectable WKWebView / Safari
-// pages while Pinky holds the phone. Pinky starts it automatically when
-// the phone opens; it does not invent pages when Web Inspector is off
-// on the phone. Binding 0.0.0.0 exposes the port on the local network.
+// pages while Pinky holds the phone, then open webSocketDebuggerUrl and
+// call Runtime.evaluate (or use the DevTools Console) to run JS. Pinky
+// starts it automatically when the phone opens; it does not invent pages
+// when Web Inspector is off on the phone. Binding 0.0.0.0 exposes the
+// port on the local network. The CDP core listens on loopback; a proxy on
+// 0.0.0.0 rewrites advertised WebSocket URLs to the request Host so
+// clients never see ws://0.0.0.0 (which cannot execute JS).
+//
+// Pinky is the CDP adapter: do not install or "swap" a third-party
+// remotedebug-ios-webkit-adapter / ios-webkit-debug-proxy for this port.
 
 const (
 	webDebugDefaultPort = 9222
 	webDebugBindHost    = "0.0.0.0"
+	webDebugInnerHost   = "127.0.0.1"
 	webDebugPortEnv     = "PINKY_IOS_CDP_PORT"
 	webDebugRetry       = 5 * time.Second
 )
@@ -147,21 +160,164 @@ func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done
 		}
 	}()
 
-	server := webinspector.NewCDPServer(cli, webDebugBindHost, port)
-	addr := "http://" + server.Addr()
+	innerPort, err := reserveLoopbackPort()
+	if err != nil {
+		cli.Close()
+		return "", err
+	}
+
+	server := webinspector.NewCDPServer(cli, webDebugInnerHost, innerPort)
+	addr := "http://" + net.JoinHostPort(webDebugBindHost, strconv.Itoa(port))
 	lan := webDebugLANURL(port)
 	log.Info("iphone: web debug port listening",
 		"device", id,
 		"bind", addr,
 		"url", lan,
 		"name", "iPhone 网页调试口",
-		"hint", "reachable on the LAN; other machines use http://<Mac-LAN-IP>:<port>/json; enable Settings > Safari > Advanced > Web Inspector on the phone, then reconnect if empty")
-	err = server.Serve(serveCtx)
+		"hint", "no third-party adapter; open /json then webSocketDebuggerUrl and Runtime.evaluate; enable Settings > Safari > Advanced > Web Inspector on the phone, then reconnect if empty")
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- server.Serve(serveCtx)
+	}()
+	go func() {
+		errCh <- serveWebDebugProxy(serveCtx, port, innerPort)
+	}()
+
+	var serveErr error
+	select {
+	case serveErr = <-errCh:
+	case <-serveCtx.Done():
+		serveErr = serveCtx.Err()
+	}
+	cancelServe()
 	cli.Close()
-	if errors.Is(err, context.Canceled) {
+	// Drain the other goroutine's result without blocking forever.
+	select {
+	case <-errCh:
+	case <-time.After(2 * time.Second):
+	}
+	if errors.Is(serveErr, context.Canceled) || errors.Is(serveErr, http.ErrServerClosed) {
 		return addr, nil
 	}
-	return addr, err
+	return addr, serveErr
+}
+
+// serveWebDebugProxy listens on 0.0.0.0:publicPort and forwards to the
+// loopback CDP server, rewriting advertised WebSocket hosts to the
+// caller's Host so Runtime.evaluate clients can connect.
+func serveWebDebugProxy(ctx context.Context, publicPort, innerPort int) error {
+	inner := &url.URL{Scheme: "http", Host: net.JoinHostPort(webDebugInnerHost, strconv.Itoa(innerPort))}
+	innerHostPort := inner.Host
+	proxy := httputil.NewSingleHostReverseProxy(inner)
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+	}
+	origDirector := proxy.Director
+	proxy.Director = func(r *http.Request) {
+		origDirector(r)
+		r.Host = inner.Host
+	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		path := resp.Request.URL.Path
+		if path != "/json" && path != "/json/list" && path != "/json/version" {
+			return nil
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		adv := advertiseHostPort(resp.Request, publicPort)
+		rewritten := rewriteCDPAdvertiseURLs(body, innerHostPort, adv)
+		resp.Body = io.NopCloser(bytes.NewReader(rewritten))
+		resp.ContentLength = int64(len(rewritten))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
+		return nil
+	}
+
+	srv := &http.Server{
+		Addr:    net.JoinHostPort(webDebugBindHost, strconv.Itoa(publicPort)),
+		Handler: proxy,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ListenAndServe()
+	}()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		err := <-errCh
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return ctx.Err()
+		}
+		return err
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+// advertiseHostPort is the host:port clients should use in
+// webSocketDebuggerUrl, taken from the HTTP Host they used to reach /json.
+func advertiseHostPort(r *http.Request, publicPort int) string {
+	fallback := net.JoinHostPort("127.0.0.1", strconv.Itoa(publicPort))
+	if r == nil {
+		return fallback
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		return fallback
+	}
+	h, p, err := net.SplitHostPort(host)
+	if err != nil {
+		h = host
+		p = strconv.Itoa(publicPort)
+	}
+	if h == "" || h == "0.0.0.0" || h == "::" || h == "[::]" {
+		h = "127.0.0.1"
+	}
+	if p == "" {
+		p = strconv.Itoa(publicPort)
+	}
+	return net.JoinHostPort(h, p)
+}
+
+// rewriteCDPAdvertiseURLs replaces the inner loopback advertise address
+// with the public one so /json never hands out ws://0.0.0.0 or a port
+// clients did not contact.
+func rewriteCDPAdvertiseURLs(body []byte, innerHostPort, advertiseHostPort string) []byte {
+	if len(body) == 0 || innerHostPort == "" || advertiseHostPort == "" {
+		return body
+	}
+	s := string(body)
+	s = strings.ReplaceAll(s, innerHostPort, advertiseHostPort)
+	// Belt-and-suspenders if a build ever advertised the bind any-address.
+	s = strings.ReplaceAll(s, "ws://0.0.0.0:", "ws://"+stripPort(advertiseHostPort)+":")
+	s = strings.ReplaceAll(s, "ws://[::]:", "ws://"+stripPort(advertiseHostPort)+":")
+	return []byte(s)
+}
+
+func stripPort(hostPort string) string {
+	h, _, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return hostPort
+	}
+	return h
+}
+
+func reserveLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort(webDebugInnerHost, "0"))
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return port, nil
 }
 
 func reserveWebDebugPort(id string) (int, error) {

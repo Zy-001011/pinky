@@ -2,6 +2,7 @@ package ios
 
 import (
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -119,5 +120,47 @@ func TestAddrIPv4RejectsLoopback(t *testing.T) {
 	}
 	if _, ok := addrIPv4(&net.IPNet{IP: net.ParseIP("::1"), Mask: net.CIDRMask(128, 128)}); ok {
 		t.Fatal("IPv6 should not convert to IPv4")
+	}
+}
+
+func TestAdvertiseHostPort(t *testing.T) {
+	req := &http.Request{Host: "192.168.1.20:9222"}
+	if got := advertiseHostPort(req, 9222); got != "192.168.1.20:9222" {
+		t.Fatalf("got %q", got)
+	}
+	req = &http.Request{Host: "127.0.0.1:9222"}
+	if got := advertiseHostPort(req, 9222); got != "127.0.0.1:9222" {
+		t.Fatalf("got %q", got)
+	}
+	req = &http.Request{Host: "0.0.0.0:9222"}
+	if got := advertiseHostPort(req, 9222); got != "127.0.0.1:9222" {
+		t.Fatalf("0.0.0.0 advertise = %q, want loopback", got)
+	}
+	req = &http.Request{Host: "mac.local"}
+	if got := advertiseHostPort(req, 9222); got != "mac.local:9222" {
+		t.Fatalf("host without port = %q", got)
+	}
+	if got := advertiseHostPort(nil, 9222); got != "127.0.0.1:9222" {
+		t.Fatalf("nil request = %q", got)
+	}
+}
+
+func TestRewriteCDPAdvertiseURLs(t *testing.T) {
+	in := []byte(`[{"webSocketDebuggerUrl":"ws://127.0.0.1:19222/devtools/page/abc","devtoolsFrontendUrl":"/devtools/inspector.html?ws=127.0.0.1:19222/devtools/page/abc"}]`)
+	out := rewriteCDPAdvertiseURLs(in, "127.0.0.1:19222", "192.168.1.8:9222")
+	s := string(out)
+	if strings.Contains(s, "127.0.0.1:19222") {
+		t.Fatalf("inner left in %s", s)
+	}
+	if !strings.Contains(s, "ws://192.168.1.8:9222/devtools/page/abc") {
+		t.Fatalf("missing rewritten ws url in %s", s)
+	}
+	broken := []byte(`{"webSocketDebuggerUrl":"ws://0.0.0.0:9222/devtools/page/x"}`)
+	fixed := string(rewriteCDPAdvertiseURLs(broken, "127.0.0.1:1", "10.0.0.2:9222"))
+	if strings.Contains(fixed, "ws://0.0.0.0:") {
+		t.Fatalf("0.0.0.0 not rewritten: %s", fixed)
+	}
+	if !strings.Contains(fixed, "ws://10.0.0.2:9222/") {
+		t.Fatalf("want LAN host in %s", fixed)
 	}
 }

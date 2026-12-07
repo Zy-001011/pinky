@@ -225,7 +225,7 @@ func (d *Device) run() {
 		d.catalog(c)
 		d.axReady(c)
 	}()
-	// CDP on 0.0.0.0 for this Mac and other machines (Android-style :9222 /json).
+	// CDP on 0.0.0.0 (loopback core + Host-rewriting proxy) for this Mac and LAN (Android-style :9222 /json; Runtime.evaluate).
 	if d.l != nil {
 		entry := d.l.base
 		if d.l.entry.SupportsRsd() {
