@@ -82,7 +82,7 @@ type WDADevice struct {
 	log *slog.Logger // slow reads, with what took the time; nil: none
 
 	done   chan struct{} // closed by Close; drives webDbg shutdown
-	webDbg *webDebug     // localhost CDP 「网页调试口」 while the phone is open
+	webDbg *webDebug     // all-interfaces CDP 「网页调试口」 while the phone is open
 
 	// appsFn lists a Simulator's apps (simctl), which has no installation
 	// proxy; nil on a phone.

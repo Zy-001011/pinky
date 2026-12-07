@@ -144,7 +144,7 @@ type Device struct {
 
 	logs appLogs    // the apps whose logs a task reads (logs.go)
 	rt   runtimeLog // the phone's runtime log for the person (runtimelog.go)
-	webDbg *webDebug // localhost CDP 「网页调试口」 while the phone is open
+	webDbg *webDebug // all-interfaces CDP 「网页调试口」 while the phone is open
 
 	typeStats   TypeStats // guarded by mu
 	inputNote   string    // for the agent, about the last Type (TakeInputNote); guarded by mu
@@ -225,7 +225,7 @@ func (d *Device) run() {
 		d.catalog(c)
 		d.axReady(c)
 	}()
-	// Localhost CDP for external tools (Android-style :9222 /json).
+	// CDP on 0.0.0.0 for this Mac and other machines (Android-style :9222 /json).
 	if d.l != nil {
 		entry := d.l.base
 		if d.l.entry.SupportsRsd() {

@@ -3,6 +3,7 @@ package ios
 import (
 	"net"
 	"os"
+	"strings"
 	"testing"
 
 	goios "github.com/danielpaulus/go-ios/ios"
@@ -10,6 +11,12 @@ import (
 
 func goiosDeviceZero() goios.DeviceEntry {
 	return goios.DeviceEntry{}
+}
+
+func TestWebDebugBindsAllInterfaces(t *testing.T) {
+	if webDebugBindHost != "0.0.0.0" {
+		t.Fatalf("webDebugBindHost = %q, want 0.0.0.0 so other machines can reach the port", webDebugBindHost)
+	}
 }
 
 func TestReserveWebDebugPortDefault(t *testing.T) {
@@ -36,7 +43,8 @@ func TestReserveWebDebugPortDefault(t *testing.T) {
 
 func TestReserveWebDebugPortSkipsTaken(t *testing.T) {
 	t.Setenv(webDebugPortEnv, "")
-	ln, err := net.Listen("tcp", "127.0.0.1:9222")
+	// Probe the same bind as production (all interfaces), not only loopback.
+	ln, err := net.Listen("tcp", net.JoinHostPort(webDebugBindHost, "9222"))
 	if err != nil {
 		t.Skip("9222 busy in an unexpected way:", err)
 	}
@@ -80,5 +88,36 @@ func TestStartWebDebugPortSkipsSimulator(t *testing.T) {
 	w := startWebDebugPort(goiosDeviceZero(), "sim", make(chan struct{}), nil)
 	if w != nil {
 		t.Fatal("simulator should not get a web debug port")
+	}
+}
+
+func TestWebDebugLANURL(t *testing.T) {
+	u := webDebugLANURL(9222)
+	if !strings.Contains(u, ":9222") {
+		t.Fatalf("LAN url %q missing port 9222", u)
+	}
+	if strings.Contains(u, "127.0.0.1") {
+		t.Fatalf("LAN url %q should not use loopback", u)
+	}
+	if ip := firstLANIPv4(); ip != "" {
+		want := "http://" + net.JoinHostPort(ip, "9222")
+		if u != want {
+			t.Fatalf("LAN url = %q, want %q", u, want)
+		}
+	} else if u != "http://<Mac-LAN-IP>:9222" {
+		t.Fatalf("no LAN IP: url = %q", u)
+	}
+}
+
+func TestAddrIPv4RejectsLoopback(t *testing.T) {
+	ip, ok := addrIPv4(&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)})
+	if !ok {
+		t.Fatal("expected parsed 127.0.0.1")
+	}
+	if !ip.IsLoopback() {
+		t.Fatalf("%v should be loopback (firstLANIPv4 skips it)", ip)
+	}
+	if _, ok := addrIPv4(&net.IPNet{IP: net.ParseIP("::1"), Mask: net.CIDRMask(128, 128)}); ok {
+		t.Fatal("IPv6 should not convert to IPv4")
 	}
 }

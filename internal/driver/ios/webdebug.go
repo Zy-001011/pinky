@@ -16,15 +16,17 @@ import (
 	"github.com/danielpaulus/go-ios/ios/webinspector"
 )
 
-// The iPhone 「网页调试口」: a localhost Chrome DevTools Protocol HTTP
-// server (same shape as Android's adb-forwarded :9222 /json). External
-// tools and agents use GET http://127.0.0.1:<port>/json to list inspectable
-// WKWebView / Safari pages while Pinky holds the phone. Pinky starts it
-// automatically when the phone opens; it does not invent pages when Web
-// Inspector is off on the phone.
+// The iPhone 「网页调试口」: a Chrome DevTools Protocol HTTP server on all
+// interfaces (same shape as Android's adb-forwarded :9222 /json). External
+// tools and agents on this Mac or another machine on the LAN use
+// GET http://<host>:<port>/json to list inspectable WKWebView / Safari
+// pages while Pinky holds the phone. Pinky starts it automatically when
+// the phone opens; it does not invent pages when Web Inspector is off
+// on the phone. Binding 0.0.0.0 exposes the port on the local network.
 
 const (
 	webDebugDefaultPort = 9222
+	webDebugBindHost    = "0.0.0.0"
 	webDebugPortEnv     = "PINKY_IOS_CDP_PORT"
 	webDebugRetry       = 5 * time.Second
 )
@@ -38,7 +40,7 @@ var (
 type webDebug struct {
 	cancel context.CancelFunc
 	mu     sync.Mutex
-	addr   string // "http://127.0.0.1:9222" once listening
+	addr   string // "http://0.0.0.0:9222" once listening
 }
 
 func (w *webDebug) setAddr(a string) {
@@ -74,9 +76,9 @@ func (w *webDebug) stop() {
 }
 
 // startWebDebugPort begins serving the iPhone web debug port in the
-// background. entry must reach com.apple.webinspector (USB or RSD). A
-// simulator (DeviceID 0 and no RSD) is skipped. done is closed when the
-// phone session ends.
+// background on all interfaces. entry must reach com.apple.webinspector
+// (USB or RSD). A simulator (DeviceID 0 and no RSD) is skipped. done is
+// closed when the phone session ends.
 func startWebDebugPort(entry goios.DeviceEntry, id string, done <-chan struct{}, log *slog.Logger) *webDebug {
 	if entry.DeviceID == 0 && !entry.SupportsRsd() {
 		return nil
@@ -145,13 +147,15 @@ func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done
 		}
 	}()
 
-	server := webinspector.NewCDPServer(cli, "127.0.0.1", port)
+	server := webinspector.NewCDPServer(cli, webDebugBindHost, port)
 	addr := "http://" + server.Addr()
+	lan := webDebugLANURL(port)
 	log.Info("iphone: web debug port listening",
 		"device", id,
-		"url", addr,
+		"bind", addr,
+		"url", lan,
 		"name", "iPhone 网页调试口",
-		"hint", "GET /json lists pages; enable Settings > Safari > Advanced > Web Inspector on the phone, then reconnect if empty")
+		"hint", "reachable on the LAN; other machines use http://<Mac-LAN-IP>:<port>/json; enable Settings > Safari > Advanced > Web Inspector on the phone, then reconnect if empty")
 	err = server.Serve(serveCtx)
 	cli.Close()
 	if errors.Is(err, context.Canceled) {
@@ -175,7 +179,7 @@ func reserveWebDebugPort(id string) (int, error) {
 		if owner, ok := webDebugPorts[p]; ok && owner != id {
 			continue
 		}
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		ln, err := net.Listen("tcp", net.JoinHostPort(webDebugBindHost, strconv.Itoa(p)))
 		if err != nil {
 			continue
 		}
@@ -183,7 +187,7 @@ func reserveWebDebugPort(id string) (int, error) {
 		webDebugPorts[p] = id
 		return p, nil
 	}
-	return 0, fmt.Errorf("no free localhost port for iPhone web debug near %d", preferred)
+	return 0, fmt.Errorf("no free port for iPhone web debug near %d", preferred)
 }
 
 func releaseWebDebugPort(port int, id string) {
@@ -191,5 +195,57 @@ func releaseWebDebugPort(port int, id string) {
 	defer webDebugPortsMu.Unlock()
 	if webDebugPorts[port] == id {
 		delete(webDebugPorts, port)
+	}
+}
+
+// webDebugLANURL is how another machine on the LAN should open the port.
+// When no non-loopback IPv4 is known, the host is left as a placeholder.
+func webDebugLANURL(port int) string {
+	if ip := firstLANIPv4(); ip != "" {
+		return "http://" + net.JoinHostPort(ip, strconv.Itoa(port))
+	}
+	return fmt.Sprintf("http://<Mac-LAN-IP>:%d", port)
+}
+
+func firstLANIPv4() string {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifs {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ip, ok := addrIPv4(a)
+			if !ok || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+func addrIPv4(a net.Addr) (net.IP, bool) {
+	switch v := a.(type) {
+	case *net.IPNet:
+		if v.IP == nil {
+			return nil, false
+		}
+		ip := v.IP.To4()
+		return ip, ip != nil
+	case *net.IPAddr:
+		if v.IP == nil {
+			return nil, false
+		}
+		ip := v.IP.To4()
+		return ip, ip != nil
+	default:
+		return nil, false
 	}
 }
