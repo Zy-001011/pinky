@@ -30,8 +30,9 @@ import (
 // starts it automatically when the phone opens; it does not invent pages
 // when Web Inspector is off on the phone. Binding 0.0.0.0 exposes the
 // port on the local network. The CDP core listens on loopback; a proxy on
-// 0.0.0.0 rewrites advertised WebSocket URLs to the request Host so
-// clients never see ws://0.0.0.0 (which cannot execute JS).
+// 0.0.0.0 rewrites advertised WebSocket URLs to the client's host and the
+// public proxy port (e.g. 9222), never the ephemeral loopback port, so
+// other machines can open the same port they used for /json.
 //
 // Pinky is the CDP adapter: do not install or "swap" a third-party
 // remotedebug-ios-webkit-adapter / ios-webkit-debug-proxy for this port.
@@ -174,7 +175,7 @@ func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done
 		"bind", addr,
 		"url", lan,
 		"name", "iPhone 网页调试口",
-		"hint", "no third-party adapter; open /json then webSocketDebuggerUrl and Runtime.evaluate; enable Settings > Safari > Advanced > Web Inspector on the phone, then reconnect if empty")
+		"hint", "no third-party adapter; /json advertises ws on this public port (not the loopback CDP port); open webSocketDebuggerUrl then Runtime.evaluate; enable Settings > Safari > Advanced > Web Inspector on the phone, then reconnect if empty")
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -203,18 +204,28 @@ func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done
 	return addr, serveErr
 }
 
+// clientHostHeader carries the caller's Host across ReverseProxy's
+// Director, which rewrites r.Host to the loopback CDP address.
+const clientHostHeader = "X-Pinky-WebDebug-Client-Host"
+
 // serveWebDebugProxy listens on 0.0.0.0:publicPort and forwards to the
-// loopback CDP server, rewriting advertised WebSocket hosts to the
-// caller's Host so Runtime.evaluate clients can connect.
+// loopback CDP server, rewriting advertised WebSocket URLs to the
+// caller's host and publicPort (never the ephemeral inner port) so
+// Runtime.evaluate clients on the LAN connect through one public port.
 func serveWebDebugProxy(ctx context.Context, publicPort, innerPort int) error {
 	inner := &url.URL{Scheme: "http", Host: net.JoinHostPort(webDebugInnerHost, strconv.Itoa(innerPort))}
 	innerHostPort := inner.Host
 	proxy := httputil.NewSingleHostReverseProxy(inner)
+	proxy.FlushInterval = -1 // stream WebSocket frames without buffering
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 	}
 	origDirector := proxy.Director
 	proxy.Director = func(r *http.Request) {
+		// Capture before SingleHostReverseProxy overwrites Host with the inner CDP.
+		if r.Header.Get(clientHostHeader) == "" && r.Host != "" {
+			r.Header.Set(clientHostHeader, r.Host)
+		}
 		origDirector(r)
 		r.Host = inner.Host
 	}
@@ -228,11 +239,13 @@ func serveWebDebugProxy(ctx context.Context, publicPort, innerPort int) error {
 		if err != nil {
 			return err
 		}
-		adv := advertiseHostPort(resp.Request, publicPort)
+		clientHost := resp.Request.Header.Get(clientHostHeader)
+		adv := advertiseHostPort(clientHost, publicPort)
 		rewritten := rewriteCDPAdvertiseURLs(body, innerHostPort, adv)
 		resp.Body = io.NopCloser(bytes.NewReader(rewritten))
 		resp.ContentLength = int64(len(rewritten))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
+		resp.Header.Del("Content-Encoding")
 		return nil
 	}
 
@@ -262,40 +275,37 @@ func serveWebDebugProxy(ctx context.Context, publicPort, innerPort int) error {
 	}
 }
 
-// advertiseHostPort is the host:port clients should use in
-// webSocketDebuggerUrl, taken from the HTTP Host they used to reach /json.
-func advertiseHostPort(r *http.Request, publicPort int) string {
+// advertiseHostPort builds host:publicPort for webSocketDebuggerUrl.
+// clientHost is the Host the client used to reach the public proxy
+// (before Director rewrote it to the loopback CDP). The port is always
+// publicPort — never an ephemeral inner port like 56109.
+func advertiseHostPort(clientHost string, publicPort int) string {
 	fallback := net.JoinHostPort("127.0.0.1", strconv.Itoa(publicPort))
-	if r == nil {
-		return fallback
-	}
-	host := strings.TrimSpace(r.Host)
+	host := strings.TrimSpace(clientHost)
 	if host == "" {
 		return fallback
 	}
-	h, p, err := net.SplitHostPort(host)
+	h, _, err := net.SplitHostPort(host)
 	if err != nil {
 		h = host
-		p = strconv.Itoa(publicPort)
 	}
 	if h == "" || h == "0.0.0.0" || h == "::" || h == "[::]" {
 		h = "127.0.0.1"
 	}
-	if p == "" {
-		p = strconv.Itoa(publicPort)
-	}
-	return net.JoinHostPort(h, p)
+	return net.JoinHostPort(h, strconv.Itoa(publicPort))
 }
 
 // rewriteCDPAdvertiseURLs replaces the inner loopback advertise address
-// with the public one so /json never hands out ws://0.0.0.0 or a port
-// clients did not contact.
+// with the public one so /json never hands out ws://0.0.0.0 or the
+// ephemeral inner port clients cannot reach on the LAN.
 func rewriteCDPAdvertiseURLs(body []byte, innerHostPort, advertiseHostPort string) []byte {
-	if len(body) == 0 || innerHostPort == "" || advertiseHostPort == "" {
+	if len(body) == 0 || advertiseHostPort == "" {
 		return body
 	}
 	s := string(body)
-	s = strings.ReplaceAll(s, innerHostPort, advertiseHostPort)
+	if innerHostPort != "" {
+		s = strings.ReplaceAll(s, innerHostPort, advertiseHostPort)
+	}
 	// Belt-and-suspenders if a build ever advertised the bind any-address.
 	s = strings.ReplaceAll(s, "ws://0.0.0.0:", "ws://"+stripPort(advertiseHostPort)+":")
 	s = strings.ReplaceAll(s, "ws://[::]:", "ws://"+stripPort(advertiseHostPort)+":")
