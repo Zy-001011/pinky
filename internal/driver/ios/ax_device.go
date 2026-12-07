@@ -42,6 +42,11 @@ func OpenAccessibility(ctx context.Context, info driver.Info) (*AXDevice, error)
 	}
 	d := &Device{info: info, l: l, done: make(chan struct{}), openedAt: time.Now()}
 	d.info.Backend = backendAccessibility
+	entry := d.l.base
+	if d.l.entry.SupportsRsd() {
+		entry = d.l.entry
+	}
+	d.webDbg = startWebDebugPort(entry, d.info.ID, d.done, d.log)
 	d.reconnect = d.reconnectAX
 	png, err := d.ScreenshotPNG(ctx)
 	if err != nil {

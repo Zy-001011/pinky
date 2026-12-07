@@ -81,6 +81,9 @@ type WDADevice struct {
 
 	log *slog.Logger // slow reads, with what took the time; nil: none
 
+	done   chan struct{} // closed by Close; drives webDbg shutdown
+	webDbg *webDebug     // localhost CDP 「网页调试口」 while the phone is open
+
 	// appsFn lists a Simulator's apps (simctl), which has no installation
 	// proxy; nil on a phone.
 	appsFn func(context.Context) ([]driver.App, error)
@@ -122,7 +125,29 @@ func openWDA(ctx context.Context, info driver.Info, c *wdaClient, entry goios.De
 	c.enter = d.idle.enter
 	d.idle.init()
 	ocrWarm() // as Device.run does
+	d.done = make(chan struct{})
 	return d, nil
+}
+
+func (d *WDADevice) startWebDebug() {
+	if d == nil || d.done == nil {
+		return
+	}
+	entry := d.entry
+	if d.l != nil && d.l.entry.SupportsRsd() {
+		entry = d.l.entry
+	} else if d.l != nil {
+		entry = d.l.base
+	}
+	d.webDbg = startWebDebugPort(entry, d.info.ID, d.done, d.log)
+}
+
+// WebDebugAddr returns the iPhone 网页调试口 URL while listening, or "".
+func (d *WDADevice) WebDebugAddr() string {
+	if d == nil {
+		return ""
+	}
+	return d.webDbg.Addr()
 }
 
 // gone wraps err, a request that failed to reach WDA, as driver.ErrOffline
@@ -266,7 +291,12 @@ func (s *wdaStart) running() bool {
 // passcode, leaving the start to the caller, to stop or keep.
 func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, error) {
 	if s.run == nil {
-		return openWDA(ctx, info, s.c, s.base, nil)
+		d, err := openWDA(ctx, info, s.c, s.base, nil)
+		if err != nil {
+			return nil, err
+		}
+		d.startWebDebug()
+		return d, nil
 	}
 	wctx, cancel := context.WithTimeout(ctx, wdaStartTimeout)
 	defer cancel()
@@ -298,6 +328,7 @@ func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, erro
 		return nil, err
 	}
 	d.l = s.l
+	d.startWebDebug()
 	return d, nil
 }
 
@@ -1270,6 +1301,10 @@ func (d *WDADevice) videoSize() (int, int) {
 // the test run Pinky started; WDA itself stays installed.
 func (d *WDADevice) Close() error {
 	d.closeOnce.Do(func() {
+		if d.done != nil {
+			close(d.done)
+		}
+		d.webDbg.stop()
 		d.trees.close()
 		d.idle.close()
 		d.logs.stopAll()
