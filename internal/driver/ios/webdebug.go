@@ -1,6 +1,7 @@
 package ios
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -33,6 +34,10 @@ import (
 // 0.0.0.0 rewrites advertised WebSocket URLs to the client's host and the
 // public proxy port (e.g. 9222), never the ephemeral loopback port, so
 // other machines can open the same port they used for /json.
+// DevTools WebSockets are bridged exclusively: the proxy dials the inner
+// CDP first, upgrades the client only after the upstream is ready, and on
+// client close tears down the upstream so the next attach is not stuck
+// with a handshake that never forwards Runtime.evaluate.
 //
 // Pinky is the CDP adapter: do not install or "swap" a third-party
 // remotedebug-ios-webkit-adapter / ios-webkit-debug-proxy for this port.
@@ -204,54 +209,33 @@ func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done
 	return addr, serveErr
 }
 
-// clientHostHeader carries the caller's Host across ReverseProxy's
+// clientHostHeader carries the c// clientHostHeader carries the caller's Host across ReverseProxy's
 // Director, which rewrites r.Host to the loopback CDP address.
 const clientHostHeader = "X-Pinky-WebDebug-Client-Host"
 
-// serveWebDebugProxy listens on 0.0.0.0:publicPort and forwards to the
-// loopback CDP server, rewriting advertised WebSocket URLs to the
-// caller's host and publicPort (never the ephemeral inner port) so
-// Runtime.evaluate clients on the LAN connect through one public port.
+// serveWebDebugProxy listens on 0.0.0.0:publicPort. /json* is reverse-
+// proxied with Host rewrite. /devtools/* is an exclusive WebSocket bridge:
+// dial the inner CDP first (so dial/upgrade failures become HTTP errors
+// before the client sees 101), copy until either side closes, then close
+// the upstream so go-ios can release the phone inspector session.
 func serveWebDebugProxy(ctx context.Context, publicPort, innerPort int) error {
-	inner := &url.URL{Scheme: "http", Host: net.JoinHostPort(webDebugInnerHost, strconv.Itoa(innerPort))}
-	innerHostPort := inner.Host
-	proxy := httputil.NewSingleHostReverseProxy(inner)
-	proxy.FlushInterval = -1 // stream WebSocket frames without buffering
-	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-	}
-	origDirector := proxy.Director
-	proxy.Director = func(r *http.Request) {
-		// Capture before SingleHostReverseProxy overwrites Host with the inner CDP.
-		if r.Header.Get(clientHostHeader) == "" && r.Host != "" {
-			r.Header.Set(clientHostHeader, r.Host)
-		}
-		origDirector(r)
-		r.Host = inner.Host
-	}
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		path := resp.Request.URL.Path
-		if path != "/json" && path != "/json/list" && path != "/json/version" {
-			return nil
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return err
-		}
-		clientHost := resp.Request.Header.Get(clientHostHeader)
-		adv := advertiseHostPort(clientHost, publicPort)
-		rewritten := rewriteCDPAdvertiseURLs(body, innerHostPort, adv)
-		resp.Body = io.NopCloser(bytes.NewReader(rewritten))
-		resp.ContentLength = int64(len(rewritten))
-		resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
-		resp.Header.Del("Content-Encoding")
-		return nil
-	}
+	upstream := &webDebugUpstream{host: net.JoinHostPort(webDebugInnerHost, strconv.Itoa(innerPort))}
+	var sessionMu sync.Mutex
+
+	jsonProxy := newWebDebugJSONProxy(upstream, publicPort)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json", jsonProxy.ServeHTTP)
+	mux.HandleFunc("/json/", jsonProxy.ServeHTTP)
+	mux.HandleFunc("/json/list", jsonProxy.ServeHTTP)
+	mux.HandleFunc("/json/version", jsonProxy.ServeHTTP)
+	mux.HandleFunc("/devtools/", func(w http.ResponseWriter, r *http.Request) {
+		handleWebDebugDevtools(w, r, upstream, &sessionMu)
+	})
+	mux.HandleFunc("/", jsonProxy.ServeHTTP)
 
 	srv := &http.Server{
 		Addr:    net.JoinHostPort(webDebugBindHost, strconv.Itoa(publicPort)),
-		Handler: proxy,
+		Handler: mux,
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -273,6 +257,197 @@ func serveWebDebugProxy(ctx context.Context, publicPort, innerPort int) error {
 		}
 		return err
 	}
+}
+
+type webDebugUpstream struct {
+	mu   sync.RWMutex
+	host string
+}
+
+func (u *webDebugUpstream) HostPort() string {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.host
+}
+
+func newWebDebugJSONProxy(upstream *webDebugUpstream, publicPort int) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		innerHost := upstream.HostPort()
+		if innerHost == "" {
+			http.Error(w, "iPhone web debug upstream not ready", http.StatusBadGateway)
+			return
+		}
+		inner := &url.URL{Scheme: "http", Host: innerHost}
+		proxy := httputil.NewSingleHostReverseProxy(inner)
+		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+		}
+		origDirector := proxy.Director
+		proxy.Director = func(req *http.Request) {
+			if req.Header.Get(clientHostHeader) == "" && req.Host != "" {
+				req.Header.Set(clientHostHeader, req.Host)
+			}
+			origDirector(req)
+			req.Host = inner.Host
+			req.URL.Host = inner.Host
+			req.URL.Scheme = "http"
+		}
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			path := resp.Request.URL.Path
+			if path != "/json" && path != "/json/list" && path != "/json/version" {
+				return nil
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				return err
+			}
+			clientHost := resp.Request.Header.Get(clientHostHeader)
+			adv := advertiseHostPort(clientHost, publicPort)
+			rewritten := rewriteCDPAdvertiseURLs(body, innerHost, adv)
+			resp.Body = io.NopCloser(bytes.NewReader(rewritten))
+			resp.ContentLength = int64(len(rewritten))
+			resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
+			resp.Header.Del("Content-Encoding")
+			return nil
+		}
+		proxy.ServeHTTP(w, r)
+	})
+}
+
+func isWebSocketRequest(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
+func handleWebDebugDevtools(w http.ResponseWriter, r *http.Request, upstream *webDebugUpstream, sessionMu *sync.Mutex) {
+	if !isWebSocketRequest(r) {
+		http.Error(w, "WebSocket upgrade required for /devtools/", http.StatusBadRequest)
+		return
+	}
+	if !sessionMu.TryLock() {
+		http.Error(w, "iPhone web debug session busy; disconnect the other DevTools client first", http.StatusConflict)
+		return
+	}
+	defer sessionMu.Unlock()
+
+	innerHost := upstream.HostPort()
+	if innerHost == "" {
+		http.Error(w, "iPhone web debug upstream not ready", http.StatusBadGateway)
+		return
+	}
+
+	upConn, upResp, err := dialWebDebugUpstream(r, innerHost)
+	if err != nil {
+		http.Error(w, "upstream CDP WebSocket failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer upConn.Close()
+	if upResp != nil && upResp.Body != nil {
+		defer upResp.Body.Close()
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "response does not support hijacking", http.StatusInternalServerError)
+		return
+	}
+	clientConn, clientBuf, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer clientConn.Close()
+
+	// Relay the upstream 101 (and headers) so the client completes the handshake
+	// only after the inner CDP accepted the session.
+	if err := upResp.Write(clientBuf); err != nil {
+		return
+	}
+	if err := clientBuf.Flush(); err != nil {
+		return
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- copyWebDebugBytes(upConn, clientConn)
+	}()
+	go func() {
+		errCh <- copyWebDebugBytes(clientBuf, upConn)
+	}()
+	<-errCh
+	_ = clientConn.Close()
+	_ = upConn.Close()
+	select {
+	case <-errCh:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func dialWebDebugUpstream(r *http.Request, innerHost string) (net.Conn, *http.Response, error) {
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	conn, err := dialer.Dial("tcp", innerHost)
+	if err != nil {
+		return nil, nil, err
+	}
+	req := &http.Request{
+		Method:     http.MethodGet,
+		URL:        &url.URL{Scheme: "http", Host: innerHost, Path: r.URL.Path, RawQuery: r.URL.RawQuery},
+		Host:       innerHost,
+		Header:     http.Header{},
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+	}
+	for _, k := range []string{
+		"Upgrade", "Connection", "Sec-WebSocket-Version", "Sec-WebSocket-Key",
+		"Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions", "Origin",
+	} {
+		if v := r.Header.Get(k); v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	if req.Header.Get("Upgrade") == "" {
+		req.Header.Set("Upgrade", "websocket")
+	}
+	if req.Header.Get("Connection") == "" {
+		req.Header.Set("Connection", "Upgrade")
+	}
+	if err := req.Write(conn); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		resp.Body.Close()
+		conn.Close()
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = resp.Status
+		}
+		return nil, nil, fmt.Errorf("%s", msg)
+	}
+	if br.Buffered() > 0 {
+		conn = &webDebugBufConn{Conn: conn, r: br}
+	}
+	return conn, resp, nil
+}
+
+type webDebugBufConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *webDebugBufConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+func copyWebDebugBytes(dst io.Writer, src io.Reader) error {
+	_, err := io.Copy(dst, src)
+	return err
 }
 
 // advertiseHostPort builds host:publicPort for webSocketDebuggerUrl.

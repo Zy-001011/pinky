@@ -1,18 +1,21 @@
 package ios
 
 import (
-	"net"
-	"net/http"
-	"os"
-	"strings"
-	"testing"
-	goios "github.com/danielpaulus/go-ios/ios"
 	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
+	"net/http"
+	"os"
 	"strconv"
+	"strings"
+	"sync"
+	"testing"
 	"time"
+
+	goios "github.com/danielpaulus/go-ios/ios"
+	"github.com/gorilla/websocket"
 )
 
 func goiosDeviceZero() goios.DeviceEntry {
@@ -320,3 +323,232 @@ func TestWebDebugProxyRewritesJSONPublicPort(t *testing.T) {
 	}
 }
 
+
+
+// wsDialerForTest avoids http.ProxyFromEnvironment. Box/CI egress proxy
+// vars can make gorilla DefaultDialer open a second connect, so the Dial
+// the test sees is a 409 from the exclusive session lock rather than the
+// real handshake.
+func wsDialerForTest() *websocket.Dialer {
+	return &websocket.Dialer{
+		Proxy:            nil,
+		HandshakeTimeout: 5 * time.Second,
+	}
+}
+
+// TestWebDebugProxyReleasesUpstreamOnClientClose is the 104 session-leak
+// regression: after the client disconnects, a new client must get a working
+// forwarded WebSocket (not a silent Runtime.evaluate timeout).
+func TestWebDebugProxyReleasesUpstreamOnClientClose(t *testing.T) {
+	innerLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer innerLn.Close()
+	innerPort := innerLn.Addr().(*net.TCPAddr).Port
+
+	var mu sync.Mutex
+	active := 0
+	sessions := 0
+	innerMux := http.NewServeMux()
+	innerMux.HandleFunc("/devtools/page/", func(w http.ResponseWriter, r *http.Request) {
+		if !isWebSocketRequest(r) {
+			http.Error(w, "want websocket", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		if active > 0 {
+			mu.Unlock()
+			http.Error(w, "iPhone web inspector session busy; disconnect the other DevTools client first", http.StatusConflict)
+			return
+		}
+		active++
+		sessions++
+		my := sessions
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			active--
+			mu.Unlock()
+		}()
+
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		_ = ws.WriteJSON(map[string]any{"session": my, "ok": true})
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	innerSrv := &http.Server{Handler: innerMux}
+	go innerSrv.Serve(innerLn)
+	defer innerSrv.Close()
+
+	publicLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicPort := publicLn.Addr().(*net.TCPAddr).Port
+	publicLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- serveWebDebugProxy(ctx, publicPort, innerPort) }()
+	waitTCP(t, "127.0.0.1", publicPort)
+
+	dialClient := func() *websocket.Conn {
+		u := "ws://127.0.0.1:" + strconv.Itoa(publicPort) + "/devtools/page/2"
+		c, resp, err := wsDialerForTest().Dial(u, nil)
+		if err != nil {
+			t.Fatalf("dial: %v resp=%v", err, resp)
+		}
+		return c
+	}
+
+	c1 := dialClient()
+	var msg1 map[string]any
+	if err := c1.ReadJSON(&msg1); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := msg1["session"].(float64); !ok || n != 1 {
+		t.Fatalf("first session = %#v", msg1["session"])
+	}
+	_ = c1.Close()
+	// Wait until upstream released and the outer exclusive lock is free.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		a := active
+		mu.Unlock()
+		if a == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("upstream still active after client close")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// handleWebDebugDevtools holds sessionMu until both copy goroutines
+	// finish after Close; give that a moment before the next dial.
+	time.Sleep(100 * time.Millisecond)
+
+	c2 := dialClient()
+	defer c2.Close()
+	var msg2 map[string]any
+	if err := c2.ReadJSON(&msg2); err != nil {
+		t.Fatal("second client should work after release:", err)
+	}
+	n, _ := msg2["session"].(float64)
+	if n != 2 {
+		t.Fatalf("second session = %#v, want 2", msg2["session"])
+	}
+
+	cancel()
+	select {
+	case <-errCh:
+	case <-time.After(3 * time.Second):
+	}
+}
+
+func TestWebDebugProxyUpstreamBusyReturnsError(t *testing.T) {
+	innerLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer innerLn.Close()
+	innerPort := innerLn.Addr().(*net.TCPAddr).Port
+
+	hold := make(chan struct{})
+	innerMux := http.NewServeMux()
+	innerMux.HandleFunc("/devtools/page/", func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		<-hold
+	})
+	innerSrv := &http.Server{Handler: innerMux}
+	go innerSrv.Serve(innerLn)
+	defer innerSrv.Close()
+
+	publicLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicPort := publicLn.Addr().(*net.TCPAddr).Port
+	publicLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveWebDebugProxy(ctx, publicPort, innerPort)
+	waitTCP(t, "127.0.0.1", publicPort)
+
+	u := "ws://127.0.0.1:" + strconv.Itoa(publicPort) + "/devtools/page/2"
+	c1, _, err := wsDialerForTest().Dial(u, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	defer close(hold)
+
+	// Second dial while first held: proxy or upstream must refuse without a
+	// silent half-open session.
+	_, resp, err := wsDialerForTest().Dial(u, nil)
+	if err == nil {
+		t.Fatal("second dial should fail while session busy")
+	}
+	if resp == nil || (resp.StatusCode != http.StatusConflict && resp.StatusCode != http.StatusBadGateway) {
+		t.Fatalf("want 409/502 explicit error, got err=%v resp=%v", err, resp)
+	}
+
+	cancel()
+}
+
+func TestWebDebugProxyUpstreamDialFailureReturnsError(t *testing.T) {
+	// Point proxy at a closed port so dial fails before client upgrade.
+	publicLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicPort := publicLn.Addr().(*net.TCPAddr).Port
+	publicLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveWebDebugProxy(ctx, publicPort, 1) // 127.0.0.1:1 should refuse
+	waitTCP(t, "127.0.0.1", publicPort)
+
+	u := "ws://127.0.0.1:" + strconv.Itoa(publicPort) + "/devtools/page/2"
+	_, resp, err := wsDialerForTest().Dial(u, nil)
+	if err == nil {
+		t.Fatal("expected dial failure")
+	}
+	if resp == nil || resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("want 502, got err=%v resp=%v", err, resp)
+	}
+	cancel()
+}
+
+func waitTCP(t *testing.T, host string, port int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 50*time.Millisecond)
+		if err == nil {
+			c.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("listen timeout:", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
