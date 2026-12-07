@@ -7,15 +7,15 @@ import (
 	"github.com/DIYgod/pinky/internal/driver"
 )
 
-// ForegroundApp implements driver.ForegroundApper. It uses the app a
-// recent observation already named (or the test hook), and does not
-// start a new accessibility session: if Pinky has not looked at the
-// screen lately, the log pane lets the person pick an app.
+// ForegroundApp implements driver.ForegroundApper. It prefers a live
+// look at what the accessibility session knows of the foreground app,
+// then a recent observation. SpringBoard (the home screen) is not a
+// target app. When neither knows, the gateway's log writer may Observe
+// the screen to name one; the Logs pane itself is view-only and does
+// not drive that write path.
 func (d *Device) ForegroundApp(ctx context.Context) (driver.App, int, error) {
-	if d.foreground != nil {
-		if app, ok := d.foregroundApp(ctx); ok && app.ID != "" && app.ID != springBoard {
-			return driver.App{ID: app.ID, Name: app.Name}, 0, nil
-		}
+	if app, ok := d.foregroundApp(ctx); ok && app.ID != "" && app.ID != springBoard {
+		return driver.App{ID: app.ID, Name: app.Name}, 0, nil
 	}
 	d.mu.Lock()
 	last, lastAt := d.lastFront, d.lastFrontAt

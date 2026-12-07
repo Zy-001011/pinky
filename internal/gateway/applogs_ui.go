@@ -43,24 +43,18 @@ func (g *Gateway) PersonAppLogs(ctx context.Context, deviceID string, q driver.L
 	return g.ReadAppLogView(ctx, deviceID, q)
 }
 
-// EnsureAppLogCapture retargets a follow that is already running for a
-// task, or starts one only while an agent task is active.
+// EnsureAppLogCapture used to pin a selected app onto a running capture.
+// The writer now follows the phone automatically for the whole lease;
+// the Logs pane is view-only, so this is a no-op that only starts the
+// auto writer when a task is already active and none is running yet.
 func (g *Gateway) EnsureAppLogCapture(ctx context.Context, deviceID string, app driver.App) error {
 	if !g.agentTaskActive(deviceID) {
 		return nil
 	}
-	if c := g.captureOf(deviceID); c != nil {
-		c.mu.Lock()
-		if c.app.ID == "" && app.ID != "" {
-			c.app = app
-			c.mu.Unlock()
-			g.holdPerson(deviceID, app.ID)
-			return nil
-		}
-		c.mu.Unlock()
+	if g.captureOf(deviceID) != nil {
 		return nil
 	}
-	return g.StartAppLogCapture(ctx, deviceID, app, false)
+	return g.StartAppLogCapture(ctx, deviceID, driver.App{}, true)
 }
 
 // DeviceApps lists the apps installed on one phone, for the log pane's

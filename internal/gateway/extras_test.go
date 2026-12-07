@@ -15,6 +15,7 @@ import (
 
 	"github.com/DIYgod/pinky/internal/demo"
 	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/screen"
 )
 
 // extraDev adds the optional driver features of round three to a demo
@@ -32,6 +33,9 @@ type extraDev struct {
 	appLogs        map[string][]driver.LogLine
 	front          driver.App
 	frontPID       int
+	frontEmpty     bool       // ForegroundApp returns empty (tests observe fallback)
+	observeApp     driver.App // Observe stamps this as Screen.App when set
+	observes       int
 	personLogs     map[string]int
 	agentLogs      map[string]bool
 	stopAgents     int
@@ -157,7 +161,25 @@ func (x *extraDev) AppCrashes(context.Context, driver.LogQuery) ([]driver.CrashR
 func (x *extraDev) ForegroundApp(context.Context) (driver.App, int, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	if x.frontEmpty {
+		return driver.App{}, 0, nil
+	}
 	return x.front, x.frontPID, nil
+}
+
+func (x *extraDev) Observe(ctx context.Context, opt driver.ObserveOptions) (*screen.Screen, error) {
+	s, err := x.Device.Observe(ctx, opt)
+	x.mu.Lock()
+	x.observes++
+	app := x.observeApp
+	x.mu.Unlock()
+	if err != nil {
+		return s, err
+	}
+	if app.ID != "" {
+		s.App = screen.App{ID: app.ID, Name: app.Name}
+	}
+	return s, nil
 }
 
 func (x *extraDev) ListFiles(context.Context) ([]driver.FileInfo, error) {
@@ -361,8 +383,12 @@ func (x *extraDev) WatchFrontendConsole(_ context.Context, app driver.App, emit 
 func newExtraGateway(t *testing.T, x *extraDev, opts ...func(*Options)) *Gateway {
 	t.Helper()
 	pol := testPolicy(t)
+	plat := x.Device.Info().Platform
+	if plat == "" {
+		plat = driver.Android
+	}
 	o := Options{
-		Providers: []driver.Provider{extraProvider{demo.NewProvider(driver.Android, x.Device), x}}, Policy: pol,
+		Providers: []driver.Provider{extraProvider{demo.NewProvider(plat, x.Device), x}}, Policy: pol,
 		TrustNewAgents: true, DataDir: t.TempDir(), ApprovalTimeout: 3 * time.Second, MaxBlock: 2 * time.Second,
 		SettleMax: 200 * time.Millisecond, PollInterval: 5 * time.Millisecond, DiscoverEvery: 20 * time.Millisecond,
 		NoScreenshots: true,

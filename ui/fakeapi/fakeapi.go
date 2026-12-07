@@ -820,8 +820,9 @@ func (a *API) flushAppLogsLocked(d *device, appID string) {
 	a.capFront[d.info.ID] = st
 }
 
-// StartAppLogCapture begins writing the selected app's lines to files
-// while an agent task is running. It is a no-op while the phone is idle.
+// StartAppLogCapture begins writing while an agent task is running.
+// It is a no-op while the phone is idle. An auto-follow already running
+// for the lease ignores a later pin (follow=false), matching the gateway.
 func (a *API) StartAppLogCapture(_ context.Context, deviceID string, app driver.App, follow bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -830,6 +831,9 @@ func (a *API) StartAppLogCapture(_ context.Context, deviceID string, app driver.
 		return fmt.Errorf("fakeapi: no device %q: %w", deviceID, driver.ErrNotFound)
 	}
 	if d.task == nil || isFinished(d.task.view.State) {
+		return nil
+	}
+	if a.capFollow[deviceID] {
 		return nil
 	}
 	d.ensureAppLogs()

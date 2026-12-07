@@ -94,12 +94,11 @@ func TestAppRuntimeLogsOnlyTheSelectedApp(t *testing.T) {
 			{Time: time.Unix(1_700_000_002, 0), PID: 20, Level: driver.LevelInfo, Tag: "Chatter", Text: "other app must not appear"},
 		},
 	}
+	x.front = driver.App{ID: "com.dinely.app", Name: "Dinely"}
 	g := newExtraGateway(t, x)
 	connect(t, g, "Order lunch")
 	app := driver.App{ID: "com.dinely.app", Name: "Dinely"}
-	if err := g.StartAppLogCapture(context.Background(), "pixel", app, false); err != nil {
-		t.Fatal(err)
-	}
+	waitCaptureLine(t, g, app, driver.LogSourceNative, "opened the menu")
 	res, err := g.AppRuntimeLogs(context.Background(), "pixel", driver.LogQuery{App: driver.App{ID: "com.dinely.app"}, Max: 2000})
 	if err != nil {
 		t.Fatal(err)
@@ -131,12 +130,11 @@ func TestAppRuntimeLogsRedacts(t *testing.T) {
 			Tag: "App", Text: "sign-in password=s3cret-value",
 		}},
 	}
+	x.front = driver.App{ID: "com.dinely.app", Name: "Dinely"}
 	g := newExtraGateway(t, x)
 	connect(t, g, "Order lunch")
 	app := driver.App{ID: "com.dinely.app", Name: "Dinely"}
-	if err := g.StartAppLogCapture(context.Background(), "pixel", app, false); err != nil {
-		t.Fatal(err)
-	}
+	waitCaptureLine(t, g, app, driver.LogSourceNative, "[redacted]")
 	res, err := g.AppRuntimeLogs(context.Background(), "pixel", driver.LogQuery{App: driver.App{ID: "com.dinely.app"}})
 	if err != nil {
 		t.Fatal(err)

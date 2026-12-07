@@ -64,11 +64,13 @@ func (g *Gateway) stopAppLogCaptures() {
 	}
 }
 
-// StartAppLogCapture begins writing the selected app's native and
-// frontend lines to files for the length of an agent task. It is a
-// no-op while the phone is idle (no lease). follow keeps the capture
-// on the app in front. A capture already running for the same phone
-// is retargeted rather than restarted from scratch.
+// StartAppLogCapture begins writing one app's native and frontend
+// lines to files for the length of an agent task. It is a no-op while
+// the phone is idle (no lease). The writer started by a lease uses
+// follow=true and names the app itself (analyzeFrontApp); the Logs
+// pane is view-only and must not call this to start or pin a write.
+// A capture already running with follow=true keeps auto-following: a
+// later call that would pin follow=false or swap the app is ignored.
 func (g *Gateway) StartAppLogCapture(_ context.Context, deviceID string, app driver.App, follow bool) error {
 	if g.captures == nil || deviceID == "" {
 		return nil
@@ -82,6 +84,14 @@ func (g *Gateway) StartAppLogCapture(_ context.Context, deviceID string, app dri
 	g.captures.mu.Lock()
 	defer g.captures.mu.Unlock()
 	if c := g.captures.m[deviceID]; c != nil {
+		c.mu.Lock()
+		auto := c.follow
+		c.mu.Unlock()
+		if auto {
+			// The lease writer follows the phone; view-only callers must
+			// not pin it to a selected app or turn follow off.
+			return nil
+		}
 		c.mu.Lock()
 		prev := c.app.ID
 		c.app, c.follow = app, follow
@@ -188,7 +198,7 @@ func (c *logCapture) run(g *Gateway) {
 }
 
 func (g *Gateway) followFront(c *logCapture) {
-	fg, err := g.ForegroundApp(c.ctx, c.id)
+	fg, err := g.analyzeFrontApp(c.ctx, c.id)
 	if err != nil || fg.App.ID == "" {
 		return
 	}
@@ -208,6 +218,46 @@ func (g *Gateway) followFront(c *logCapture) {
 	}
 	g.holdPerson(c.id, fg.App.ID)
 	go g.watchFrontend(c)
+}
+
+// springBoardID is the iPhone home screen; it is never a log target.
+const springBoardID = "com.apple.springboard"
+
+// analyzeFrontApp names the app in use for the automatic log writer.
+// Android usually answers through ForegroundApp (dumpsys). On an iPhone,
+// ForegroundApp may still be empty when no recent screen read named the
+// app, so this Observes once to identify it. SpringBoard is skipped.
+// The Logs pane does not call this; only the lease-scoped writer does.
+func (g *Gateway) analyzeFrontApp(ctx context.Context, deviceID string) (FrontApp, error) {
+	fg, err := g.ForegroundApp(ctx, deviceID)
+	if err != nil {
+		return FrontApp{}, err
+	}
+	if fg.App.ID != "" && fg.App.ID != springBoardID {
+		return fg, nil
+	}
+	d, err := g.device(deviceID)
+	if err != nil {
+		return FrontApp{}, err
+	}
+	// Android names the focused package through ForegroundApp (dumpsys).
+	// Observing here would add extra screen reads on every empty tick.
+	// An iPhone often needs a real Observe when no recent read named the app.
+	if d.info.Platform != driver.IOS {
+		return FrontApp{}, nil
+	}
+	dev := g.driverOf(d)
+	if dev == nil {
+		return FrontApp{}, driver.ErrOffline
+	}
+	scr, err := dev.Observe(ctx, driver.ObserveOptions{})
+	if err != nil {
+		return FrontApp{}, err
+	}
+	if scr == nil || scr.App.ID == "" || scr.App.ID == springBoardID {
+		return FrontApp{}, nil
+	}
+	return FrontApp{App: driver.App{ID: scr.App.ID, Name: scr.App.Name}}, nil
 }
 
 func (g *Gateway) collectOnce(c *logCapture) {
@@ -462,9 +512,10 @@ func (g *Gateway) agentTaskActive(deviceID string) bool {
 	return d != nil && d.lease != nil && !d.lease.ended
 }
 
-// syncAppLogCapture starts a follow-current capture while a task is
-// running, and stops it when the phone is idle again. It must not be
-// called while g.mu is held.
+// syncAppLogCapture starts the automatic log writer while a task is
+// running, and stops it when the phone is idle again. The writer names
+// the front app itself; the Logs pane does not start or stop it. It
+// must not be called while g.mu is held.
 func (g *Gateway) syncAppLogCapture(deviceID string) {
 	if g.agentTaskActive(deviceID) {
 		_ = g.StartAppLogCapture(context.Background(), deviceID, driver.App{}, true)

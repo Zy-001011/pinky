@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DIYgod/pinky/internal/demo"
 	"github.com/DIYgod/pinky/internal/driver"
 )
 
@@ -160,6 +161,7 @@ func TestAppLogCaptureFrontendUnavailable(t *testing.T) {
 		"com.dinely.app": {{Time: time.Unix(1, 0), PID: 1, Level: driver.LevelInfo, Tag: "A", Text: "native only"}},
 	}
 	x.frontReason = driver.FrontendNeedDebugging
+	x.front = driver.App{ID: "com.dinely.app", Name: "Dinely"}
 	g := newExtraGateway(t, x)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -170,17 +172,32 @@ func TestAppLogCaptureFrontendUnavailable(t *testing.T) {
 	}
 	connect(t, g, "Look")
 	app := driver.App{ID: "com.dinely.app"}
-	if err := g.StartAppLogCapture(context.Background(), "pixel", app, false); err != nil {
-		t.Fatal(err)
-	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && g.captureOf("pixel") == nil {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if g.captureOf("pixel") == nil {
-		t.Fatal("no capture during the task")
+		t.Fatal("lease did not start capture")
 	}
-	g.watchFrontend(g.captureOf("pixel"))
+	// A view-only pin must not replace the auto writer.
+	if err := g.StartAppLogCapture(context.Background(), "pixel", app, false); err != nil {
+		t.Fatal(err)
+	}
+	c := g.captureOf("pixel")
+	if c == nil || !c.follow {
+		t.Fatal("view-only StartAppLogCapture retargeted the auto writer")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.appID() == "com.dinely.app" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.appID() != "com.dinely.app" {
+		t.Fatal("auto writer did not identify the front app")
+	}
+	g.watchFrontend(c)
 	view, err := g.PersonAppLogs(context.Background(), "pixel", driver.LogQuery{App: app, Source: driver.LogSourceFrontend})
 	if err != nil {
 		t.Fatal(err)
@@ -211,6 +228,74 @@ func TestAppLogStorePruneViaGateway(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("old file remains: %v", err)
+	}
+}
+
+func TestLeaseStartAutoIdentifiesAndWrites(t *testing.T) {
+	x := newExtraDev("pixel", "Pixel 9")
+	x.appLogs = map[string][]driver.LogLine{
+		"com.dinely.app": {{
+			Time: time.Unix(1_700_000_000, 0), PID: 10, Level: driver.LevelInfo, Tag: "Dinely", Text: "auto from lease",
+		}},
+	}
+	x.front = driver.App{ID: "com.dinely.app", Name: "Dinely"}
+	x.frontPID = 10
+	g := newExtraGateway(t, x)
+	waitUntilOnline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitUntilOnline) {
+		if d := g.Devices(); len(d) == 1 && d[0].Status == DeviceIdle {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	connect(t, g, "Order lunch")
+	// No UI StartAppLogCapture with a selected app: the lease writer must
+	// name the front app and write on its own.
+	app := driver.App{ID: "com.dinely.app", Name: "Dinely"}
+	waitCaptureLine(t, g, app, driver.LogSourceNative, "auto from lease")
+	if g.StartAppLogCapture(context.Background(), "pixel", driver.App{ID: "com.other.app"}, false) != nil {
+		t.Fatal("pin while auto-following returned an error")
+	}
+	c := g.captureOf("pixel")
+	if c == nil {
+		t.Fatal("no capture")
+	}
+	c.mu.Lock()
+	got, follow := c.app.ID, c.follow
+	c.mu.Unlock()
+	if !follow || got != "com.dinely.app" {
+		t.Fatalf("writer pinned or lost follow: app=%q follow=%v", got, follow)
+	}
+}
+
+func TestAnalyzeFrontAppObservesWhenForegroundEmpty(t *testing.T) {
+	// An iPhone-shaped extraDev: ForegroundApp empty forces analyzeFrontApp
+	// to Observe (Android would stop at dumpsys).
+	x := newExtraDev("pixel", "iPhone")
+	x.Device = demo.NewDevice("pixel", "iPhone", driver.IOS)
+	x.frontEmpty = true
+	x.observeApp = driver.App{ID: "com.dinely.app", Name: "Dinely"}
+	x.appLogs = map[string][]driver.LogLine{
+		"com.dinely.app": {{
+			Time: time.Unix(1_700_000_000, 0), PID: 10, Level: driver.LevelInfo, Tag: "Dinely", Text: "from observe",
+		}},
+	}
+	g := newExtraGateway(t, x)
+	waitUntilOnline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitUntilOnline) {
+		if d := g.Devices(); len(d) == 1 && d[0].Status == DeviceIdle {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	connect(t, g, "Look")
+	app := driver.App{ID: "com.dinely.app", Name: "Dinely"}
+	waitCaptureLine(t, g, app, driver.LogSourceNative, "from observe")
+	x.mu.Lock()
+	n := x.observes
+	x.mu.Unlock()
+	if n < 1 {
+		t.Fatal("analyzeFrontApp did not Observe when ForegroundApp was empty")
 	}
 }
 

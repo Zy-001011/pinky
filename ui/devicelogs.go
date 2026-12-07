@@ -21,11 +21,13 @@ import (
 // lines (the default) or its WebView / JS console, including a phone
 // held by another Pinky over Remote agents. Lines are written to files
 // in Pinky's data folder only while an AI-agent task is running (the
-// phone has left 空闲 / Idle) and kept for three days. Opening this
-// pane, or a file, does not start collection. The pane does not tail
-// those files; it only lets the person pick an app and open today's
-// file or the app's folder. Agents do not get this view. Values that
-// look like passwords or tokens are hidden before a line is written.
+// phone has left 空闲 / Idle) and kept for three days. The gateway starts
+// and stops that writing with the lease and names the app itself. This
+// pane is view-only: opening it, selecting an app, Follow current, Open
+// file, or Open folder only change what is shown or opened — they do not
+// start, stop, or retarget capture. The pane does not tail those files.
+// Agents do not get this view. Values that look like passwords or tokens
+// are hidden before a line is written.
 
 type appLogCapturer interface {
 	StartAppLogCapture(ctx context.Context, deviceID string, app driver.App, follow bool) error
@@ -102,9 +104,6 @@ func (a *app) hideLogView() {
 // is stopped first. The selector defaults to the app in front when known,
 // and native (not frontend) is the default source.
 func (a *app) startLogs(d gateway.DeviceView) {
-	if a.logs.enabled && a.logs.id != "" && a.logs.id != d.Info.ID {
-		a.stopLogFollow(a.logs.id)
-	}
 	source := a.logs.source.Normalize()
 	a.logs = logsState{
 		enabled:  true,
@@ -115,16 +114,12 @@ func (a *app) startLogs(d gateway.DeviceView) {
 		name:     d.Info.Name,
 		platform: d.Info.Platform,
 	}
-	a.startLogCapture(d.Info.ID, driver.App{}, true)
+	// View-only: the lease writer (if any) is left alone.
 	a.refreshLogContext()
 }
 
-// stopLogs turns the feature off: the follow ends and the view hides.
-// Files already written are kept.
+// stopLogs hides the log view. It does not stop the lease writer.
 func (a *app) stopLogs() {
-	if a.logs.id != "" && a.logs.enabled {
-		a.stopLogFollow(a.logs.id)
-	}
 	source := a.logs.source
 	a.logs = logsState{source: source}
 }
@@ -134,39 +129,13 @@ func (a *app) deviceHasAgentTask(id string) bool {
 	return d != nil && d.TaskID != ""
 }
 
-func (a *app) stopLogFollow(id string) {
-	if id == "" {
-		return
-	}
-	// The gateway (or the Pinky that holds the phone) stops capture
-	// when the task ends. The person closing the pane must not cut
-	// it off mid-task.
-	if a.deviceHasAgentTask(id) {
-		return
-	}
-	if remote, ok := remotepinky.DecodeID(id); ok {
-		go a.stopRemoteCapture(remote)
-		return
-	}
-	if c, ok := a.api.(appLogCapturer); ok {
-		c.StopAppLogCapture(id)
-	}
-}
+// stopLogFollow and startLogCapture used to drive the writer from the
+// Logs pane. The pane is view-only now: the lease starts and stops
+// capture on the holding computer. These stay as no-ops so a stray
+// call cannot retarget writing.
+func (a *app) stopLogFollow(string) {}
 
-func (a *app) startLogCapture(id string, app driver.App, follow bool) {
-	if id == "" || !a.deviceHasAgentTask(id) {
-		return
-	}
-	if remote, ok := remotepinky.DecodeID(id); ok {
-		go a.startRemoteCapture(remote, app, follow)
-		return
-	}
-	if c, ok := a.api.(appLogCapturer); ok {
-		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
-		defer cancel()
-		_ = c.StartAppLogCapture(ctx, id, app, follow)
-	}
-}
+func (a *app) startLogCapture(string, driver.App, bool) {}
 
 func (a *app) startRemoteCapture(remoteID string, app driver.App, follow bool) {
 	store := a.secrets()
@@ -273,8 +242,9 @@ func (a *app) loadLogApps(ctx context.Context, id string) (apps []gateway.Instal
 	return apps, front, pid, err
 }
 
-// selectLogApp changes the selected app. When follow is false, a later
-// change of the app in front is ignored until the person turns Follow on.
+// selectLogApp changes which app the pane is viewing. It does not
+// start or retarget the lease writer. When follow is false, a later
+// change of the app in front is ignored until Follow is turned on.
 func (a *app) selectLogApp(id, name string, pid int, follow bool) {
 	same := a.logs.appID == id
 	a.logs.appID = id
@@ -288,7 +258,7 @@ func (a *app) selectLogApp(id, name string, pid int, follow bool) {
 	if !same {
 		a.logs.err = ""
 		a.logs.dir = ""
-		a.startLogCapture(a.logs.id, driver.App{ID: id, Name: name}, follow)
+		// Selecting an app only changes what Open file/folder show.
 	}
 }
 
@@ -361,7 +331,7 @@ func (a *app) logsPanel(c *mg.Context) {
 		}
 		if button(c.Key("log-follow"), locales.PhoneRuntimeLogsFollow(), follow).Clicked() {
 			st.follow = !st.follow
-			a.startLogCapture(st.id, driver.App{ID: st.appID, Name: st.appName}, st.follow)
+			// Follow current only updates the viewed app, not the writer.
 			if st.follow {
 				a.refreshLogContext()
 			}

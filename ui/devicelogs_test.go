@@ -530,3 +530,49 @@ func TestLogsSwitchFrontendAndNative(t *testing.T) {
 		t.Fatalf("frontend line in native file: %q", ndata)
 	}
 }
+
+func TestLogsPaneDoesNotRetargetCapture(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	startPixelTask(t, ta)
+	if !ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("lease did not start capture")
+	}
+	before := ta.api.AppLogFile("pixel-9", "com.dinely.app", driver.LogSourceNative)
+	if before == "" {
+		t.Fatal("no dinely file path")
+	}
+	ta.sel = "pixel-9"
+	tt := mg.NewTester(ta.view, 1280, 820)
+	if err := tt.Click("Logs"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "the default app", func() bool {
+		return ta.logs.appID == "com.dinely.app" && ta.logs.show
+	})
+	// Viewing another app must not retarget the writer off Dinely.
+	ta.selectLogApp("com.other.app", "Other", 0, false)
+	tt.Frame()
+	if ta.logs.appID != "com.other.app" {
+		t.Fatalf("view selection = %q", ta.logs.appID)
+	}
+	if !ta.api.AppLogCapturing("pixel-9") {
+		t.Fatal("selecting an app stopped capture")
+	}
+	// Writer should still be on the front/analyzed app (Dinely).
+	if err := ta.api.AppendRuntimeLog("pixel-9", driver.LogLine{
+		Time: time.Unix(1_700_000_010, 0), PID: 300, Level: driver.LevelInfo, Tag: "Pinky", Text: "still dinely",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(before)
+	if err != nil || !strings.Contains(string(data), "still dinely") {
+		t.Fatalf("writer left Dinely after viewing another app: %v %q", err, data)
+	}
+	other := ta.api.AppLogFile("pixel-9", "com.other.app", driver.LogSourceNative)
+	if other != "" {
+		if b, err := os.ReadFile(other); err == nil && strings.Contains(string(b), "still dinely") {
+			t.Fatal("selecting an app retargeted writes to the viewed app")
+		}
+	}
+}
