@@ -176,6 +176,12 @@ func OSName(info driver.Info) string {
 		return "iPadOS " + info.OSVersion
 	case info.Platform == driver.IOS:
 		return "iOS " + info.OSVersion
+	case info.Platform == driver.Harmony:
+		v := info.OSVersion
+		if strings.HasPrefix(strings.ToLower(v), "harmony") {
+			return v
+		}
+		return "HarmonyOS " + v
 	}
 	return "Android " + info.OSVersion
 }

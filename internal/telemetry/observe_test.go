@@ -360,8 +360,8 @@ func TestPlatformName(t *testing.T) {
 		{driver.Info{Platform: driver.IOS}, "ios"},
 		{driver.Info{Platform: driver.Android, Virtual: true}, "android_emulator"},
 		{driver.Info{Platform: driver.IOS, Virtual: true}, "ios_simulator"},
-		{driver.Info{Platform: "harmony"}, "other"},
-		{driver.Info{Platform: "harmony", Virtual: true}, "other"},
+		{driver.Info{Platform: driver.Harmony}, "harmony"},
+		{driver.Info{Platform: driver.Harmony, Virtual: true}, "other"},
 	} {
 		if got := platformName(c.info); got != c.want {
 			t.Errorf("platformName(%+v) = %q, want %q", c.info, got, c.want)

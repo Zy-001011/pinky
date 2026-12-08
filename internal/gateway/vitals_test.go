@@ -173,6 +173,8 @@ func TestOSName(t *testing.T) {
 		{driver.Info{Platform: driver.IOS, Model: "iPad Air (M2)", OSVersion: "26.1"}, "iPadOS 26.1"},
 		{driver.Info{Platform: driver.Android, Model: "Pixel 8", OSVersion: "16"}, "Android 16"},
 		{driver.Info{Platform: driver.Android, Model: "Pixel 8"}, ""},
+		{driver.Info{Platform: driver.Harmony, Model: "Mate 70", OSVersion: "5.0.0"}, "HarmonyOS 5.0.0"},
+		{driver.Info{Platform: driver.Harmony, Model: "Mate 70", OSVersion: "HarmonyOS 5.0"}, "HarmonyOS 5.0"},
 	} {
 		if got := OSName(c.info); got != c.want {
 			t.Errorf("OSName(%+v) = %q, want %q", c.info, got, c.want)

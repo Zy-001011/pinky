@@ -23,6 +23,7 @@ type Platform string
 const (
 	Android Platform = "android"
 	IOS     Platform = "ios"
+	Harmony Platform = "harmony"
 )
 
 // State is a device's connection state.

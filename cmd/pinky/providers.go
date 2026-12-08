@@ -17,16 +17,17 @@ import (
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/driver/android"
 	"github.com/DIYgod/pinky/internal/driver/android/adb"
+	"github.com/DIYgod/pinky/internal/driver/harmony"
 	"github.com/DIYgod/pinky/internal/driver/ios"
 )
 
 // providerFactories builds the real device providers. The gateway itself
 // never branches on the platform.
-var providerFactories = platformFactories(true, true)
+var providerFactories = platformFactories(true, true, true)
 
 // platformFactories returns the providers for Android and for iOS, which
 // on a Mac has its Simulators too.
-func platformFactories(android, iOS bool) []func(log *slog.Logger) (driver.Provider, error) {
+func platformFactories(android, iOS, harmonyOS bool) []func(log *slog.Logger) (driver.Provider, error) {
 	var f []func(log *slog.Logger) (driver.Provider, error)
 	if android {
 		f = append(f, newAndroidProvider)
@@ -36,6 +37,9 @@ func platformFactories(android, iOS bool) []func(log *slog.Logger) (driver.Provi
 		if runtime.GOOS == "darwin" {
 			f = append(f, newSimProvider)
 		}
+	}
+	if harmonyOS {
+		f = append(f, newHarmonyProvider)
 	}
 	return f
 }
@@ -158,6 +162,14 @@ func newIOSProvider(log *slog.Logger) (driver.Provider, error) {
 		log.Info("iPhones need software this computer lacks", "missing", c.Missing, "detail", c.Detail)
 	}
 	return p, nil
+}
+
+func newHarmonyProvider(log *slog.Logger) (driver.Provider, error) {
+	return harmony.NewProvider(harmony.Config{
+		Logf: func(format string, args ...any) {
+			log.Debug(fmt.Sprintf(format, args...), "platform", "harmony")
+		},
+	}), nil
 }
 
 // realProviders returns the providers for real phones. A provider that

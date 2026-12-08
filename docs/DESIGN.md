@@ -103,7 +103,7 @@ Each feature is tagged with the milestone that first ships it (see Roadmap). A b
 | History | History as an MCP resource; optional encryption at rest | M4 |
 | Scale | Watch-only access, per-agent device permissions, queueing | M4 |
 | Scale | Run one flow on many devices at once | Later |
-| Scale | HarmonyOS driver (hdc) | Later |
+| Scale | HarmonyOS driver (hdc) | Fork: basic hdc driver |
 
 ## Roadmap
 
