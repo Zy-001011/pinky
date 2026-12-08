@@ -35,9 +35,10 @@ import (
 // public proxy port (e.g. 9222), never the ephemeral loopback port, so
 // other machines can open the same port they used for /json.
 // DevTools WebSockets are bridged exclusively: the proxy dials the inner
-// CDP first, upgrades the client only after the upstream is ready, and on
-// client close tears down the upstream so the next attach is not stuck
-// with a handshake that never forwards Runtime.evaluate.
+// CDP first, upgrades the client only after the upstream is ready (101
+// headers only — never Response.Write with Body, which would stream the
+// WebSocket as an HTTP body), copies frames both ways, and on client close
+// tears down the upstream so the next attach can Runtime.evaluate again.
 //
 // Pinky is the CDP adapter: do not install or "swap" a third-party
 // remotedebug-ios-webkit-adapter / ios-webkit-debug-proxy for this port.
@@ -343,9 +344,6 @@ func handleWebDebugDevtools(w http.ResponseWriter, r *http.Request, upstream *we
 		return
 	}
 	defer upConn.Close()
-	if upResp != nil && upResp.Body != nil {
-		defer upResp.Body.Close()
-	}
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -358,8 +356,12 @@ func handleWebDebugDevtools(w http.ResponseWriter, r *http.Request, upstream *we
 	}
 	defer clientConn.Close()
 
-	// Relay the upstream 101 (and headers) so the client completes the handshake
-	// only after the inner CDP accepted the session.
+	// Match net/http ReverseProxy.handleUpgradeResponse: write the 101
+	// headers only. Leaving a real Body set makes Response.Write peek/stream
+	// the WebSocket as an HTTP body, which steals upstream frames and blocks
+	// before the bidirectional copy starts — client sees ws open but
+	// Runtime.evaluate never reaches the phone.
+	upResp.Body = nil
 	if err := upResp.Write(clientBuf); err != nil {
 		return
 	}
@@ -368,11 +370,14 @@ func handleWebDebugDevtools(w http.ResponseWriter, r *http.Request, upstream *we
 	}
 
 	errCh := make(chan error, 2)
+	// Upstream → client: write the raw conn so small CDP frames are not
+	// stuck in bufio.Writer. Client → upstream: read clientBuf so any
+	// bytes already buffered by Hijack are not dropped.
 	go func() {
-		errCh <- copyWebDebugBytes(upConn, clientConn)
+		errCh <- copyWebDebugBytes(clientConn, upConn)
 	}()
 	go func() {
-		errCh <- copyWebDebugBytes(clientBuf, upConn)
+		errCh <- copyWebDebugBytes(upConn, clientBuf)
 	}()
 	<-errCh
 	_ = clientConn.Close()
@@ -432,10 +437,14 @@ func dialWebDebugUpstream(r *http.Request, innerHost string) (net.Conn, *http.Re
 		}
 		return nil, nil, fmt.Errorf("%s", msg)
 	}
-	if br.Buffered() > 0 {
-		conn = &webDebugBufConn{Conn: conn, r: br}
-	}
-	return conn, resp, nil
+	// Always keep the bufio.Reader in front of conn. ReadResponse may have
+	// buffered the first WebSocket frame (go-ios often pushes CDP events
+	// right after Upgrade); dropping br would lose those bytes.
+	// Detach Body without Close: for a 101 from ReadResponse, Body reads
+	// the same br, and Closing it is unnecessary (and unsafe if a closer
+	// ever wrapped the TCP conn). Caller must nil Body before Write.
+	resp.Body = http.NoBody
+	return &webDebugBufConn{Conn: conn, r: br}, resp, nil
 }
 
 type webDebugBufConn struct {

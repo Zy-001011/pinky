@@ -537,6 +537,158 @@ func TestWebDebugProxyUpstreamDialFailureReturnsError(t *testing.T) {
 	cancel()
 }
 
+// TestWebDebugProxyCDPEvaluateRoundTrip proves the hijacked byte bridge
+// forwards CDP JSON-RPC both ways. The inner CDP pushes an event immediately
+// after Upgrade (like go-ios); a buggy Response.Write that still has Body set
+// would steal that stream and never forward the client's Runtime.evaluate.
+func TestWebDebugProxyCDPEvaluateRoundTrip(t *testing.T) {
+	innerLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer innerLn.Close()
+	innerPort := innerLn.Addr().(*net.TCPAddr).Port
+
+	var mu sync.Mutex
+	active := 0
+	innerMux := http.NewServeMux()
+	innerMux.HandleFunc("/devtools/page/", func(w http.ResponseWriter, r *http.Request) {
+		if !isWebSocketRequest(r) {
+			http.Error(w, "want websocket", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		if active > 0 {
+			mu.Unlock()
+			http.Error(w, "busy", http.StatusConflict)
+			return
+		}
+		active++
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			active--
+			mu.Unlock()
+		}()
+
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		// Immediate upstream event — must not trap the proxy's 101 Write.
+		_ = ws.WriteJSON(map[string]any{
+			"method": "Runtime.executionContextCreated",
+			"params": map[string]any{"context": map[string]any{"id": 1}},
+		})
+
+		for {
+			var req map[string]any
+			if err := ws.ReadJSON(&req); err != nil {
+				return
+			}
+			method, _ := req["method"].(string)
+			id := req["id"]
+			if method == "Runtime.evaluate" {
+				params, _ := req["params"].(map[string]any)
+				expr, _ := params["expression"].(string)
+				_ = ws.WriteJSON(map[string]any{
+					"id": id,
+					"result": map[string]any{
+						"result": map[string]any{
+							"type":  "number",
+							"value": 2,
+							"description": expr,
+						},
+					},
+				})
+				continue
+			}
+			_ = ws.WriteJSON(map[string]any{"id": id, "result": map[string]any{}})
+		}
+	})
+	innerSrv := &http.Server{Handler: innerMux}
+	go innerSrv.Serve(innerLn)
+	defer innerSrv.Close()
+
+	publicLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicPort := publicLn.Addr().(*net.TCPAddr).Port
+	publicLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveWebDebugProxy(ctx, publicPort, innerPort)
+	waitTCP(t, "127.0.0.1", publicPort)
+
+	evaluate := func(label string) {
+		t.Helper()
+		u := "ws://127.0.0.1:" + strconv.Itoa(publicPort) + "/devtools/page/2"
+		c, resp, err := wsDialerForTest().Dial(u, nil)
+		if err != nil {
+			t.Fatalf("%s dial: %v resp=%v", label, err, resp)
+		}
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+
+		// May receive the pushed event first.
+		gotResult := false
+		deadline := time.Now().Add(3 * time.Second)
+		if err := c.WriteJSON(map[string]any{
+			"id":     1,
+			"method": "Runtime.evaluate",
+			"params": map[string]any{"expression": "1+1", "returnByValue": true},
+		}); err != nil {
+			t.Fatalf("%s write evaluate: %v", label, err)
+		}
+		for time.Now().Before(deadline) {
+			var msg map[string]any
+			if err := c.ReadJSON(&msg); err != nil {
+				t.Fatalf("%s read: %v (evaluate must round-trip; handshake-only is not enough)", label, err)
+			}
+			if msg["method"] == "Runtime.executionContextCreated" {
+				continue
+			}
+			if id, ok := msg["id"].(float64); ok && id == 1 {
+				result, _ := msg["result"].(map[string]any)
+				inner, _ := result["result"].(map[string]any)
+				if inner["value"] != float64(2) && inner["value"] != 2 {
+					t.Fatalf("%s evaluate result = %#v", label, msg)
+				}
+				gotResult = true
+				break
+			}
+		}
+		if !gotResult {
+			t.Fatalf("%s: no Runtime.evaluate response", label)
+		}
+	}
+
+	evaluate("first")
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		a := active
+		mu.Unlock()
+		if a == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("upstream still active after first client close")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	evaluate("second")
+	cancel()
+}
+
+
 func waitTCP(t *testing.T, host string, port int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
