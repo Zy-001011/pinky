@@ -1,6 +1,7 @@
 package webmirror
 
 import (
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -249,4 +250,58 @@ func TestInputLimits(t *testing.T) {
 	if !ss.takeKeyLocked(now.Add(time.Second / keyRate)) {
 		t.Fatal("no key after waiting for one")
 	}
+}
+
+// failTouchSource refuses touches so the page hears type "error"/"input".
+type failTouchSource struct {
+	fakeSource
+	err error
+}
+
+func (f failTouchSource) Touch(id string, a driver.TouchAction, p screen.Point) error {
+	if f.err != nil {
+		return f.err
+	}
+	return f.fakeSource.Touch(id, a, p)
+}
+
+func TestReportFailCoalesces(t *testing.T) {
+	ss := &session{fails: make(chan string, 1)}
+	ss.reportFail(errors.New("first"))
+	ss.reportFail(errors.New("second"))
+	select {
+	case m := <-ss.fails:
+		if m != "first" {
+			t.Fatalf("got %q, want first", m)
+		}
+	default:
+		t.Fatal("expected a queued failure")
+	}
+	select {
+	case m := <-ss.fails:
+		t.Fatalf("second failure should coalesce away, got %q", m)
+	default:
+	}
+}
+
+func TestInputFailureNotifiesPage(t *testing.T) {
+	in := newInputLog()
+	st := &fakeStream{ch: make(chan driver.Packet, 8), keys: make(chan struct{}, 8)}
+	src := failTouchSource{fakeSource: fakeSource{st: st, in: in}, err: errors.New("device offline")}
+	s, hs := newTestServer(t, src)
+	s.SetControl(true)
+	ws := controlConn(t, s, st, func() *websocket.Conn { return dial(t, hs, hs.URL) })
+	websocket.JSON.Send(ws, touchMsg("down", 0.5, 0.5))
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		m := receive(t, ws)
+		if m.Type == "state" {
+			continue
+		}
+		if m.Type == "error" && m.Error == "input" && strings.Contains(m.Detail, "device offline") {
+			return
+		}
+		t.Fatalf("got %+v, want error input", m)
+	}
+	t.Fatal("timed out waiting for input error")
 }

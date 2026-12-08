@@ -270,6 +270,7 @@ function onText(m) {
     if (m.error === "control_off") return fail(t("controlOff"));
     if (m.error === "tailnet_user") return fail(t("tailnetUser"));
     if (m.error === "no_phone") { say(t("noPhone"), ""); later(3000); return; }
+    if (m.error === "input") { say(m.detail || "Couldn't send input", "bad"); later(3000); return; }
     say(t("streamFailed", { detail: m.detail || "" }), "bad");
     later(3000);
     break;

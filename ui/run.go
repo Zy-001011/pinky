@@ -543,6 +543,9 @@ type app struct {
 	rm       removeState     // the Remove this phone dialog (removephone.go)
 	found    foundState      // phones found on Wi-Fi: Use and Ignore on their way (wifi.go)
 	toasts   []string
+	// lastInputDropToast rate-limits toasts when mirror input is dropped
+	// (offline / no frame / call queue full).
+	lastInputDropToast time.Time
 
 	// control is the banner above each phone's mirror as it shows, which
 	// changes between the person's gestures on the mirror (phone.go).
@@ -1191,7 +1194,18 @@ func (a *app) call(deviceID, what string, fn func() error) {
 	case q <- job:
 	default:
 		// The gateway stopped answering; drop rather than block the UI.
+		a.post(func() { a.toastInputDropped("too many inputs waiting") })
 	}
+}
+
+// toastInputDropped shows why mirror/control input was not sent, at most
+// once every two seconds so a held finger does not spam toasts.
+func (a *app) toastInputDropped(reason string) {
+	if time.Since(a.lastInputDropToast) < 2*time.Second {
+		return
+	}
+	a.lastInputDropToast = time.Now()
+	a.toasts = append(a.toasts, locales.ToastCouldNot(locales.MirrorCallTouch(), reason))
 }
 
 // --- actions ---

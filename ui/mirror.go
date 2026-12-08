@@ -1001,6 +1001,11 @@ func (a *app) mirrorInput(m *mirror, d gateway.DeviceView, ev mg.InputEvent) boo
 		return true
 	}
 	if m.picW == 0 || m.boxW == 0 || d.Status == gateway.DeviceOffline {
+		reason := "no screen yet"
+		if d.Status == gateway.DeviceOffline {
+			reason = "phone is offline"
+		}
+		a.toastInputDropped(reason)
 		return false
 	}
 	id := d.Info.ID

@@ -250,6 +250,10 @@ func (d *Device) Type(ctx context.Context, text string, opt driver.TypeOptions) 
 	if err := check.after(ctx, text, opt.Append, opt.Submit, keys, refused, !d.keyTyping(ctx)); err != nil {
 		return err
 	}
+	if check == nil {
+		// No companion field check: typing was one-way; do not claim verified.
+		d.setInputNote(noteUnread)
+	}
 	if opt.Submit {
 		return enter()
 	}
@@ -428,6 +432,14 @@ func (l *live) swipe(ctx context.Context, from, to screen.Point, dur time.Durati
 	if err := l.send(scrcpy.InjectTouch(scrcpy.ActionDown, finger, a, 1, 0, 0)); err != nil {
 		return err
 	}
+	// Always lift: a mid-swipe send failure must not leave the finger down.
+	last := a
+	lifted := false
+	defer func() {
+		if !lifted {
+			_ = l.send(scrcpy.InjectTouch(scrcpy.ActionUp, finger, last, 0, 0, 0))
+		}
+	}()
 	start := time.Now()
 	var werr error
 	for {
@@ -442,15 +454,20 @@ func (l *live) swipe(ctx context.Context, from, to screen.Point, dur time.Durati
 		p.X = a.X + int32(float64(b.X-a.X)*f)
 		p.Y = a.Y + int32(float64(b.Y-a.Y)*f)
 		if err := l.send(scrcpy.InjectTouch(scrcpy.ActionMove, finger, p, 1, 0, 0)); err != nil {
+			last = p
 			return err
 		}
+		last = p
 	}
 	if err := l.send(scrcpy.InjectTouch(scrcpy.ActionMove, finger, b, 1, 0, 0)); err != nil {
+		last = b
 		return err
 	}
+	last = b
 	if err := l.send(scrcpy.InjectTouch(scrcpy.ActionUp, finger, b, 0, 0, 0)); err != nil {
 		return err
 	}
+	lifted = true
 	return werr
 }
 

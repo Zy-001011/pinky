@@ -210,7 +210,7 @@ func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done
 	return addr, serveErr
 }
 
-// clientHostHeader carries the c// clientHostHeader carries the caller's Host across ReverseProxy's
+// clientHostHeader carries the caller's Host across ReverseProxy's
 // Director, which rewrites r.Host to the loopback CDP address.
 const clientHostHeader = "X-Pinky-WebDebug-Client-Host"
 

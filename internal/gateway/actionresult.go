@@ -6,6 +6,11 @@ import (
 	"github.com/DIYgod/pinky/internal/screen"
 )
 
+// typeTextVerified reports whether phone_type could confirm the field's
+// text. Drivers set an input note when they could not check (no companion
+// field read, old companion without FeatureSetTextFallback, hidden text);
+// an empty note means a path that did verify (FeatureSetTextFallback or
+// fieldCheck.after).
 func typeTextVerified(inputNote string) *bool {
 	v := true
 	if strings.Contains(inputNote, "could not read the field back") ||

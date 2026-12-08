@@ -79,6 +79,9 @@ type session struct {
 	down   bool
 	last   screen.Point
 	done   chan struct{}
+	// fails carries at most one pending input error for the page (pump
+	// sends it as type "error" / "input"); extra failures coalesce.
+	fails chan string
 
 	// keys is how many keys may pass now, keysAt when it was counted.
 	keys   float64
@@ -86,7 +89,7 @@ type session struct {
 }
 
 func newSession(s *Server, device string) *session {
-	ss := &session{s: s, device: device, done: make(chan struct{}), keys: keyBurst, keysAt: time.Now()}
+	ss := &session{s: s, device: device, done: make(chan struct{}), fails: make(chan string, 1), keys: keyBurst, keysAt: time.Now()}
 	ss.cond = sync.NewCond(&ss.mu)
 	go ss.run()
 	return ss
@@ -209,7 +212,21 @@ func (ss *session) run() {
 		}
 		if err != nil {
 			ss.s.log.Debug("web mirror: input not passed on", "device", ss.device, "err", err)
+			ss.reportFail(err)
 		}
+	}
+}
+
+// reportFail queues one client-visible input error; a second failure while
+// one is still waiting is dropped so a stuck phone does not flood the page.
+func (ss *session) reportFail(err error) {
+	if err == nil || ss.fails == nil {
+		return
+	}
+	msg := err.Error()
+	select {
+	case ss.fails <- msg:
+	default:
 	}
 }
 

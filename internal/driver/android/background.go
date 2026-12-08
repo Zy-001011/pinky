@@ -617,6 +617,9 @@ func (b *Background) Type(ctx context.Context, text string, opt driver.TypeOptio
 	if err := check.after(ctx, text, opt.Append, opt.Submit, keys, refused, !b.d.keyTyping(ctx)); err != nil {
 		return err
 	}
+	if check == nil {
+		b.d.setInputNote(noteUnread)
+	}
 	if opt.Submit {
 		return enter()
 	}

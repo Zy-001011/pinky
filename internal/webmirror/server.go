@@ -510,7 +510,7 @@ type serverMsg struct {
 	Description string `json:"description,omitempty"` // base64
 	Width       int    `json:"width,omitempty"`
 	Height      int    `json:"height,omitempty"`
-	Error       string `json:"error,omitempty"` // "token", "control_off", "tailnet_user", "no_phone", "stream"
+	Error       string `json:"error,omitempty"` // "token", "control_off", "tailnet_user", "no_phone", "stream", "input"
 	Detail      string `json:"detail,omitempty"`
 }
 
@@ -675,6 +675,10 @@ func (s *Server) pump(ctx context.Context, ws *websocket.Conn, st driver.Stream,
 					return err
 				}
 			}
+		case detail := <-ssFails(ss):
+			if err := send(ws, serverMsg{Type: "error", Error: "input", Detail: detail}); err != nil {
+				return err
+			}
 		case <-keyFrames:
 			// The page could not decode a picture: start again at a key
 			// frame.
@@ -753,6 +757,10 @@ func (s *Server) pumpPackets(ctx context.Context, ws *websocket.Conn, st driver.
 				if err := send(ws, serverMsg{Type: "state", Status: now}); err != nil {
 					return err
 				}
+			}
+		case detail := <-ssFails(ss):
+			if err := send(ws, serverMsg{Type: "error", Error: "input", Detail: detail}); err != nil {
+				return err
 			}
 		case <-keyFrames:
 			needKey = true
@@ -850,6 +858,15 @@ func (s *Server) removeConn(ws *websocket.Conn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.conns, ws)
+}
+
+// ssFails is the session's fail channel, or nil when there is no control
+// session (a nil receive case is never chosen).
+func ssFails(ss *session) <-chan string {
+	if ss == nil {
+		return nil
+	}
+	return ss.fails
 }
 
 func send(ws *websocket.Conn, m serverMsg) error {

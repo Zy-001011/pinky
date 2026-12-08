@@ -1028,6 +1028,10 @@ func (d *Device) typeCompanion(ctx context.Context, c *companion.Client, text st
 			case !res.Verified:
 				return true, nil, typedOtherwise(res.Text, text, append, submit, "")
 			}
+		} else {
+			// Old companion: Verified may miss text that lands a moment later
+			// (FeatureSetTextFallback). Do not report text_verified=true.
+			d.setInputNote(noteUnread)
 		}
 		if submit && !res.Submitted {
 			return true, nil, enter()

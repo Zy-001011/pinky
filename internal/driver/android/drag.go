@@ -76,6 +76,13 @@ func (l *live) drag(ctx context.Context, g driver.Drag, at int, replan func(cont
 	if err := l.send(scrcpy.InjectTouch(scrcpy.ActionDown, finger, pos, 1, 0, 0)); err != nil {
 		return err
 	}
+	// Always lift, also after a mid-drag send failure.
+	lifted := false
+	defer func() {
+		if !lifted {
+			_ = l.send(scrcpy.InjectTouch(scrcpy.ActionUp, finger, pos, 0, 0, 0))
+		}
+	}()
 	pos, werr, serr := l.dragSteps(ctx, steps[1:], pos)
 	if serr != nil {
 		return serr
@@ -95,13 +102,14 @@ func (l *live) drag(ctx context.Context, g driver.Drag, at int, replan func(cont
 	if err := l.send(scrcpy.InjectTouch(scrcpy.ActionUp, finger, pos, 0, 0, 0)); err != nil {
 		return err
 	}
+	lifted = true
 	return werr
 }
 
 // dragSteps plays steps with the finger down at pos, keeping to their
 // clock from now, and returns where the finger is. werr is why it stopped
-// early (ctx, or a point it could not place); serr a failed send, after
-// which the finger cannot be lifted either.
+// early (ctx, or a point it could not place); serr a failed send (the
+// caller still tries to lift).
 func (l *live) dragSteps(ctx context.Context, steps []driver.DragStep, pos scrcpy.Position) (_ scrcpy.Position, werr, serr error) {
 	finger := scrcpy.PointerGenericFinger
 	next := time.Now()

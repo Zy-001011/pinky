@@ -138,9 +138,9 @@ type Result struct {
 	Switches   []SwitchView // phone_device
 	About      *PhoneAbout  // phone_device's read: the phone's model, system, battery and storage
 	// TextVerified is set after phone_type: true when the field's text
-	// could be read back, false when it could not (often a WebView) or
-	// the field hides its text. Agents must confirm a false value on
-	// the screen.
+	// could be read back and matched, false when Pinky could not check
+	// (no companion field check, old companion, WebView, or a field that
+	// hides its text). Agents must confirm a false value on the screen.
 	TextVerified *bool
 	// Moved is set after phone_swipe and phone_drag: whether the
 	// screen's visible labels changed. False often means a covering

@@ -862,6 +862,21 @@ func panelPoint(p screen.Point, si screenInfo) (uint16, uint16) {
 	return scaleAxis(t.X, tw), scaleAxis(t.Y, th)
 }
 
+// panelPointOK is panelPoint, but returns an error instead of (0,0) when
+// the screen size is unknown so a gesture does not tap the corner by accident.
+func panelPointOK(p screen.Point, si screenInfo) (uint16, uint16, error) {
+	if os.Getenv("PINKY_IOS_TOUCH_RAW") == "1" {
+		x, y := panelPoint(p, si)
+		return x, y, nil
+	}
+	u := si.upright()
+	if u.Width <= 0 || u.Height <= 0 {
+		return 0, 0, fmt.Errorf("ios: screen size unknown; cannot map touch")
+	}
+	x, y := panelPoint(p, si)
+	return x, y, nil
+}
+
 func scaleAxis(v, size int) uint16 {
 	if size <= 0 {
 		return 0
@@ -1058,7 +1073,10 @@ func (d *Device) gestureSteps(ctx context.Context, steps []driver.DragStep, onDo
 	si := d.freshDisplay(ctx)
 	// Read again: a fold since waitInput moves the gesture to the other screen.
 	h.useSurface(touchSurface(si))
-	x, y := panelPoint(steps[0].P, si)
+	x, y, err := panelPointOK(steps[0].P, si)
+	if err != nil {
+		return err
+	}
 	sent := time.Now()
 	if err := h.touchAt(true, x, y); err != nil {
 		return err
@@ -1072,7 +1090,11 @@ func (d *Device) gestureSteps(ctx context.Context, steps []driver.DragStep, onDo
 		if gerr = sleepCtx(ctx, st.Wait); gerr != nil {
 			break
 		}
-		nx, ny := panelPoint(st.P, si)
+		nx, ny, err := panelPointOK(st.P, si)
+		if err != nil {
+			gerr = err
+			break
+		}
 		if nx == x && ny == y {
 			continue
 		}
@@ -1139,7 +1161,10 @@ func (d *Device) Touch(ctx context.Context, a driver.TouchAction, p screen.Point
 	native.Y = max(0, min(native.Y, s.Height-1))
 	// The display's frame turned by the interface's turn is the upright
 	// screen panelPoint takes.
-	x, y := panelPoint(turnPoint(native, s.Width, s.Height, s.turn()), s)
+	x, y, err := panelPointOK(turnPoint(native, s.Width, s.Height, s.turn()), s)
+	if err != nil {
+		return err
+	}
 	switch a {
 	case driver.TouchDown:
 		return h.touchAt(true, x, y)
