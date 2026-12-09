@@ -47,6 +47,7 @@ func (c *Client) execHDC(ctx context.Context, args ...string) (stdout, stderr []
 		return nil, nil, ErrNoHDC
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
+	hideWindow(cmd)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err = cmd.Run()

@@ -41,6 +41,7 @@ func (r *ExecRunner) adb(ctx context.Context, args ...string) ([]byte, error) {
 	}
 	full := append([]string{"-s", r.Serial}, args...)
 	cmd := exec.CommandContext(ctx, bin, full...)
+	hideWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

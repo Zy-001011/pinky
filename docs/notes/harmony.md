@@ -34,6 +34,8 @@ Pinky drives **HarmonyOS NEXT / OpenHarmony** phones through the host `hdc` CLI 
 
 Without hdc, the provider lists no phones and `CheckHost` reports `Missing: hdc`.
 
+On Windows, every `hdc` invocation uses `CREATE_NO_WINDOW` / `HideWindow` so the gateway's discovery loop (about every 2s) does not flash a console window.
+
 ## Gaps vs Android / iOS
 
 - No continuous HID touch stream: mirror finger tracking is approximated (click / short swipe).
