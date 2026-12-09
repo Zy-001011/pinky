@@ -157,11 +157,14 @@ func taskDuration(t gateway.TaskView, now time.Time) time.Duration {
 // connectionLine is the header's second line: "Android · USB".
 func connectionLine(d gateway.DeviceView) string {
 	kind := "Android"
-	if d.Info.Platform == driver.IOS {
+	switch d.Info.Platform {
+	case driver.IOS:
 		kind = "iPhone"
 		if strings.HasPrefix(d.Info.Model, "iPad") {
 			kind = "iPad"
 		}
+	case driver.Harmony:
+		kind = "HarmonyOS"
 	}
 	if lockedOnWiFi(d) || d.Status == gateway.DeviceConnecting || d.Paused {
 		return kind + " · " + statusLine(d)
@@ -193,8 +196,11 @@ func connectionLine(d gateway.DeviceView) string {
 // osLine is the settings line: "Android 16 · USB".
 func osLine(d gateway.DeviceView) string {
 	kind := "Android"
-	if d.Info.Platform == driver.IOS {
+	switch d.Info.Platform {
+	case driver.IOS:
 		kind = "iOS"
+	case driver.Harmony:
+		kind = "HarmonyOS"
 	}
 	s := strings.TrimSpace(kind + " " + d.Info.OSVersion)
 	if lockedOnWiFi(d) {

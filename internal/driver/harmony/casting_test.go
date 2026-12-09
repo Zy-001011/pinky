@@ -1,0 +1,183 @@
+package harmony
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/DIYgod/pinky/internal/driver"
+)
+
+func TestPacketsFromAnnexBConfigAndIDR(t *testing.T) {
+	au := joinAnnexB([][]byte{
+		{0x67, 0x42, 0x00, 0x1e},
+		{0x68, 0xce, 0x38, 0x80},
+		{0x65, 0x88, 0x84, 0x01},
+	})
+	pkts := packetsFromAnnexB(au)
+	if len(pkts) != 2 {
+		t.Fatalf("got %d packets: %+v", len(pkts), pkts)
+	}
+	if !pkts[0].Config || pkts[0].KeyFrame {
+		t.Fatalf("first should be config only: %+v", pkts[0])
+	}
+	if !pkts[1].KeyFrame || pkts[1].Config {
+		t.Fatalf("second should be key frame: %+v", pkts[1])
+	}
+	if !bytes.Contains(pkts[0].Data, []byte{0, 0, 0, 1, 0x67}) {
+		t.Fatalf("config missing SPS start code: %x", pkts[0].Data)
+	}
+	if !bytes.Contains(pkts[1].Data, []byte{0, 0, 0, 1, 0x65}) {
+		t.Fatalf("key missing IDR: %x", pkts[1].Data)
+	}
+}
+
+func TestPacketsFromAnnexBPSlice(t *testing.T) {
+	au := joinAnnexB([][]byte{{0x41, 0x9a, 0x00}})
+	pkts := packetsFromAnnexB(au)
+	if len(pkts) != 1 || pkts[0].Config || pkts[0].KeyFrame {
+		t.Fatalf("P-slice packet: %+v", pkts)
+	}
+}
+
+func TestPacketsFromAnnexBEmpty(t *testing.T) {
+	if pkts := packetsFromAnnexB(nil); len(pkts) != 0 {
+		t.Fatalf("%v", pkts)
+	}
+}
+
+func TestAnnexBHasHelpers(t *testing.T) {
+	au := joinAnnexB([][]byte{{0x67, 1}, {0x65, 2}})
+	if !annexBHasConfig(au) || !annexBHasIDR(au) {
+		t.Fatal("expected config and IDR")
+	}
+	if annexBHasConfig(joinAnnexB([][]byte{{0x41}})) || annexBHasIDR(joinAnnexB([][]byte{{0x41}})) {
+		t.Fatal("P-slice should not look like config/IDR")
+	}
+}
+
+func TestIsCastingSOName(t *testing.T) {
+	for _, name := range []string{
+		"libscreen_casting.z.so",
+		"libscreen_casting_6.5.z.so",
+		"server_unix_6.5.z.so",
+		"pinky_casting.z.so",
+		"hoscpy_server.z.so",
+	} {
+		if !isCastingSOName(name) {
+			t.Fatalf("expected %s to match", name)
+		}
+	}
+	for _, name := range []string{"agent.so", "readme.txt", "libfoo.so"} {
+		if isCastingSOName(name) {
+			t.Fatalf("did not expect %s", name)
+		}
+	}
+}
+
+func TestExtractCastingFromJAR(t *testing.T) {
+	dir := t.TempDir()
+	jar := filepath.Join(dir, "hosScrcpy-1.0.18-beta.jar")
+	soName := "libscreen_casting.z.so"
+	soBody := []byte("fake-huawei-signed-bytes-for-test")
+	writeTestJAR(t, jar, map[string][]byte{
+		"native/" + soName: soBody,
+		"other.txt":        []byte("x"),
+	})
+	so, err := extractCastingFromJAR(jar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(so.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, soBody) {
+		t.Fatalf("extracted %q", got)
+	}
+	if !strings.Contains(so.Source, "jar:") {
+		t.Fatalf("source %s", so.Source)
+	}
+}
+
+func TestFindCastingExtensionEnvSO(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "libscreen_casting.z.so")
+	if err := os.WriteFile(p, []byte("abc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PINKY_HARMONY_CASTING_SO", p)
+	t.Setenv("PINKY_HOSCRCPY_JAR", "")
+	so, err := findCastingExtension()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if so.Path != p {
+		t.Fatalf("path %s", so.Path)
+	}
+}
+
+func TestFindCastingExtensionMissing(t *testing.T) {
+	t.Setenv("PINKY_HARMONY_CASTING_SO", filepath.Join(t.TempDir(), "nope.so"))
+	t.Setenv("PINKY_HOSCRCPY_JAR", "")
+	_, err := findCastingExtension()
+	if !errors.Is(err, ErrNoCastingExtension) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestStreamFailsWithoutExtension(t *testing.T) {
+	t.Setenv("PINKY_HARMONY_CASTING_SO", filepath.Join(t.TempDir(), "missing.so"))
+	t.Setenv("PINKY_HOSCRCPY_JAR", "")
+	d := newDevice(Config{Client: &Client{Run: func(context.Context, ...string) ([]byte, []byte, error) {
+		return []byte("No such file"), nil, nil
+	}}}, testInfo())
+	_, err := d.Stream(context.Background(), driver.StreamOptions{})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !errors.Is(err, ErrNoCastingExtension) && !strings.Contains(err.Error(), "casting") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestCastingScale(t *testing.T) {
+	d := newDevice(Config{}, testInfo())
+	d.rememberSize(1260, 2720)
+	if g := castingScale(driver.StreamOptions{}, d); g != 1 {
+		t.Fatalf("default scale %d", g)
+	}
+	if g := castingScale(driver.StreamOptions{MaxSize: 1280}, d); g < 2 {
+		t.Fatalf("expected scale>=2 for MaxSize 1280 on 2720, got %d", g)
+	}
+	if g := castingScale(driver.StreamOptions{MaxSize: 5000}, d); g != 1 {
+		t.Fatalf("large MaxSize should keep 1, got %d", g)
+	}
+}
+
+func writeTestJAR(t *testing.T, path string, files map[string][]byte) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := zip.NewWriter(f)
+	for name, body := range files {
+		fw, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

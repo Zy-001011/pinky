@@ -176,6 +176,57 @@ func (c *Client) FileRecv(ctx context.Context, id, remotePath, localPath string)
 	return err
 }
 
+
+// FileSend pushes localPath to remotePath on the phone.
+func (c *Client) FileSend(ctx context.Context, id, localPath, remotePath string) error {
+	out, err := c.run(ctx, "-t", id, "file", "send", localPath, remotePath)
+	if err != nil {
+		return err
+	}
+	low := strings.ToLower(string(out))
+	if strings.Contains(string(out), "[Fail]") || strings.Contains(low, "fail") {
+		return fmt.Errorf("hdc file send: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// Fport forwards a host TCP port to a device-side address (for example
+// localabstract:scrcpy_grpc_socket). Create the forward only after the
+// device socket exists; an early forward can point at nothing forever.
+func (c *Client) Fport(ctx context.Context, id, local, remote string) error {
+	out, err := c.run(ctx, "-t", id, "fport", local, remote)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(string(out), "[Fail]") || strings.Contains(strings.ToLower(string(out)), "failed") {
+		return fmt.Errorf("hdc fport: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// RemoveFport drops a previous Fport mapping.
+func (c *Client) RemoveFport(ctx context.Context, id, local, remote string) error {
+	out, err := c.run(ctx, "-t", id, "fport", "rm", local, remote)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(string(out), "[Fail]") {
+		return fmt.Errorf("hdc fport rm: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// StartBackground runs a device shell command in the background. Output is
+// discarded. The redirect matters: hdc keeps the shell open while a child
+// inherits its pipes, which would block until the daemon exits.
+func (c *Client) StartBackground(ctx context.Context, id, command string) error {
+	command = strings.TrimSpace(command)
+	command = strings.TrimSpace(strings.TrimSuffix(command, "&"))
+	command += " >/dev/null 2>&1 &"
+	_, err := c.Shell(ctx, id, "sh", "-c", command)
+	return err
+}
+
 // Available reports whether hdc can be run at all.
 func (c *Client) Available(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)

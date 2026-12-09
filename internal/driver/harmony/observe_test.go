@@ -99,8 +99,14 @@ func TestDeviceObserveScreenshotFake(t *testing.T) {
 	if img.Bounds().Dx() < 1 {
 		t.Fatalf("img %v", img.Bounds())
 	}
+	// Without a casting extension on this host, Stream must fail clearly
+	// (not succeed, and not pretend screenshots are a live stream).
 	if _, err := d.Stream(context.Background(), driver.StreamOptions{}); err == nil {
-		t.Fatal("expected unsupported stream")
+		t.Fatal("expected stream to fail without a casting extension")
+	} else if !strings.Contains(err.Error(), "casting") && !strings.Contains(err.Error(), "HOScrcpy") && !strings.Contains(err.Error(), "PINKY_HARMONY") {
+		// Fake hdc may make findOnDeviceCasting think a file exists; either
+		// ErrNoCastingExtension or a push/start failure is fine.
+		t.Logf("stream error (ok if it mentions extension/hdc): %v", err)
 	}
 }
 

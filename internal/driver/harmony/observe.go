@@ -137,10 +137,21 @@ func (d *Device) recvImage(ctx context.Context, remote string) (image.Image, err
 	return img, nil
 }
 
-// Stream implements driver.Device. hdc has no scrcpy-like H.264 stream;
-// agents and the UI should use Screenshot / Observe instead.
-func (d *Device) Stream(context.Context, driver.StreamOptions) (driver.Stream, error) {
-	return nil, fmt.Errorf("HarmonyOS has no live H.264 mirror through hdc yet; use screenshots: %w", driver.ErrUnsupported)
+// Stream implements driver.Device. Live H.264 comes from the Huawei-signed
+// uitest screen-casting extension (HOScrcpy protocol) over hdc fport + gRPC.
+// Pinky does not ship that proprietary .so; see findCastingExtension.
+func (d *Device) Stream(ctx context.Context, opt driver.StreamOptions) (driver.Stream, error) {
+	if err := d.acting(ctx); err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	old := d.cast
+	d.cast = nil
+	d.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	return d.startCasting(ctx, opt)
 }
 
 // layout JSON shapes from uitest dumpLayout.

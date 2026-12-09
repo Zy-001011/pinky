@@ -110,10 +110,14 @@ func (d *Device) Drag(ctx context.Context, g driver.Drag) error {
 
 // Touch implements driver.Toucher. hdc uitest has no raw down/move/up
 // stream like scrcpy; each phase is mapped to the nearest discrete action.
+// Points are in the live Stream's picture pixels (driver.Toucher); when a
+// casting session is running at a scaled size they are mapped to screen
+// pixels for uitest.
 func (d *Device) Touch(ctx context.Context, a driver.TouchAction, p screen.Point) error {
 	if err := d.acting(ctx); err != nil {
 		return err
 	}
+	p = d.pictureToScreen(p)
 	switch a {
 	case driver.TouchDown, driver.TouchUp:
 		_, err := d.c.Shell(ctx, d.info.ID, "uitest", "uiInput", "click", itoa(p.X), itoa(p.Y))
@@ -132,6 +136,36 @@ func (d *Device) Touch(ctx context.Context, a driver.TouchAction, p screen.Point
 	default:
 		return fmt.Errorf("harmony touch %q: %w", a, driver.ErrUnsupported)
 	}
+}
+
+// pictureToScreen maps a mirror picture point to screen pixels when casting.
+func (d *Device) pictureToScreen(p screen.Point) screen.Point {
+	d.mu.Lock()
+	c := d.cast
+	d.mu.Unlock()
+	if c == nil {
+		return p
+	}
+	vw, vh := c.Size()
+	sw, sh := d.knownSize()
+	if vw < 1 || vh < 1 || sw < 1 || sh < 1 || (vw == sw && vh == sh) {
+		return p
+	}
+	x := (p.X*sw + vw/2) / vw
+	y := (p.Y*sh + vh/2) / vh
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	if x >= sw {
+		x = sw - 1
+	}
+	if y >= sh {
+		y = sh - 1
+	}
+	return screen.Point{X: x, Y: y}
 }
 
 // Key implements driver.Device via uitest uiInput keyEvent.

@@ -19,6 +19,7 @@ type Device struct {
 	inputNote string
 	sizeW     int
 	sizeH     int
+	cast      *liveCasting // active H.264 mirror session, if any
 }
 
 func newDevice(cfg Config, info driver.Info) *Device {
@@ -33,7 +34,12 @@ func (d *Device) Info() driver.Info { return d.info }
 func (d *Device) Close() error {
 	d.mu.Lock()
 	d.closed = true
+	c := d.cast
+	d.cast = nil
 	d.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
 	return nil
 }
 
