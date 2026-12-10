@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,13 +22,13 @@ import (
 )
 
 const (
-	castingSocket      = "scrcpy_grpc_socket"
-	castingExtTimeout  = 8 * time.Second
-	castingFirstFrame  = 4 * time.Second
-	castingBitRate     = 8 << 20 // 8 Mbit/s, same unit HOScrcpy uses
-	castingFPS         = 60
-	castingIFrameMs    = 2000
-	castingStreamBuf   = 256
+	castingSocket     = "scrcpy_grpc_socket"
+	castingExtTimeout = 8 * time.Second
+	castingFirstFrame = 4 * time.Second
+	castingBitRate    = 8 << 20 // 8 Mbit/s, same unit HOScrcpy uses
+	castingFPS        = 60
+	castingIFrameMs   = 2000
+	castingStreamBuf  = 256
 )
 
 // liveCasting is one active HOScrcpy-style H.264 session on a Device.
@@ -53,27 +54,44 @@ type liveCasting struct {
 
 func (d *Device) startCasting(ctx context.Context, opt driver.StreamOptions) (*liveCasting, error) {
 	scale := castingScale(opt, d)
-	so, hostErr := findCastingExtension()
-	remotePath := "/data/local/tmp/" + castingRemoteName
-
-	// Prefer a host-side extension. If none, reuse one already on the phone
-	// (for example left by HOScrcpy as libscreen_casting.z.so).
-	extName := castingRemoteName
-	if hostErr == nil {
-		if err := d.pushCastingSO(ctx, so.Path, remotePath); err != nil {
+	cands := d.listCastingCandidates(ctx)
+	if len(cands) == 0 {
+		return nil, ErrNoCastingExtension
+	}
+	var failures []string
+	for i, c := range cands {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		d.cfg.Logf("harmony: casting extension from %s", so.Source)
-	} else {
-		onDevice, name, err := d.findOnDeviceCasting(ctx)
-		if err != nil || !onDevice {
-			return nil, fmt.Errorf("%w", hostErr)
+		live, err := d.startCastingCandidate(ctx, scale, c)
+		if err == nil {
+			d.cfg.Logf("harmony: live casting via %s (%s)", c.label(), c.source)
+			return live, nil
 		}
-		extName = name
-		d.cfg.Logf("harmony: using on-device casting extension %s", name)
+		failures = append(failures, fmt.Sprintf("%s: %v", c.label(), err))
+		d.cfg.Logf("harmony: casting candidate %d/%d %s failed: %v", i+1, len(cands), c.label(), err)
+		d.killAllCasting(ctx)
 	}
+	return nil, fmt.Errorf("harmony: no casting extension produced video (%s)", strings.Join(failures, "; "))
+}
 
-	d.killCasting(ctx, extName)
+func (d *Device) startCastingCandidate(ctx context.Context, scale int, c castingCandidate) (*liveCasting, error) {
+	extName := c.remoteName
+	if extName == "" {
+		extName = filepath.Base(c.hostPath)
+	}
+	remotePath := "/data/local/tmp/" + extName
+
+	// Drop every casting daemon first. A leftover 6.5 process can keep
+	// @scrcpy_grpc_socket bound, and singleness then refuses the new one.
+	d.killAllCasting(ctx)
+	d.waitCastingSocketGone(ctx)
+
+	if c.hostPath != "" {
+		if err := d.pushCastingSO(ctx, c.hostPath, remotePath); err != nil {
+			return nil, err
+		}
+	}
 	_ = d.c.StartBackground(ctx, d.info.ID, "power-shell wakeup")
 
 	cmd := fmt.Sprintf(
@@ -81,23 +99,24 @@ func (d *Device) startCasting(ctx context.Context, opt driver.StreamOptions) (*l
 		extName, scale, castingFPS, castingBitRate, castingIFrameMs,
 	)
 	if err := d.c.StartBackground(ctx, d.info.ID, cmd); err != nil {
-		return nil, fmt.Errorf("harmony: start casting extension: %w", err)
+		return nil, fmt.Errorf("start casting extension: %w", err)
 	}
-	if err := d.waitCastingSocket(ctx, castingSocket); err != nil {
-		d.killCasting(ctx, extName)
+	if err := d.waitCastingSocket(ctx, castingSocket, extName); err != nil {
 		return nil, err
+	}
+	if !d.castingMapped(ctx, extName) {
+		return nil, fmt.Errorf("%s is not loaded in the casting process (socket belongs to another extension)", extName)
 	}
 
 	port, err := freeLocalPort()
 	if err != nil {
-		d.killCasting(ctx, extName)
 		return nil, err
 	}
 	local := fmt.Sprintf("tcp:%d", port)
 	remote := "localabstract:" + castingSocket
 	if err := d.c.Fport(ctx, d.info.ID, local, remote); err != nil {
-		d.killCasting(ctx, extName)
-		return nil, fmt.Errorf("harmony: fport: %w", err)
+		_ = d.c.RemoveFport(context.Background(), d.info.ID, local, remote)
+		return nil, fmt.Errorf("fport: %w", err)
 	}
 
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
@@ -110,8 +129,7 @@ func (d *Device) startCasting(ctx context.Context, opt driver.StreamOptions) (*l
 	dialCancel()
 	if err != nil {
 		_ = d.c.RemoveFport(context.Background(), d.info.ID, local, remote)
-		d.killCasting(ctx, extName)
-		return nil, fmt.Errorf("harmony: grpc dial: %w", err)
+		return nil, fmt.Errorf("grpc dial: %w", err)
 	}
 	client := hosproto.NewScrcpyServiceClient(conn)
 	streamCtx, streamCancel := context.WithCancel(context.Background())
@@ -120,8 +138,7 @@ func (d *Device) startCasting(ctx context.Context, opt driver.StreamOptions) (*l
 		streamCancel()
 		_ = conn.Close()
 		_ = d.c.RemoveFport(context.Background(), d.info.ID, local, remote)
-		d.killCasting(ctx, extName)
-		return nil, fmt.Errorf("harmony: grpc onStart: %w", err)
+		return nil, fmt.Errorf("grpc onStart: %w", err)
 	}
 
 	sw, sh, _ := d.screenSize(ctx)
@@ -181,7 +198,7 @@ func (d *Device) startCasting(ctx context.Context, opt driver.StreamOptions) (*l
 	case <-first:
 	case <-time.After(castingFirstFrame):
 		live.Close()
-		return nil, fmt.Errorf("harmony: no H.264 frame within %s (extension loaded but encoder silent; unlock the phone or check the casting .so matches this OS)", castingFirstFrame)
+		return nil, fmt.Errorf("no H.264 frame within %s", castingFirstFrame)
 	case <-ctx.Done():
 		live.Close()
 		return nil, ctx.Err()
@@ -234,7 +251,7 @@ func (d *Device) pushCastingSO(ctx context.Context, local, remote string) error 
 		_, _ = d.c.Shell(ctx, d.info.ID, "chmod", "755", remote)
 		return nil
 	}
-	d.killCasting(ctx, castingRemoteName)
+	d.killAllCasting(ctx)
 	_, _ = d.c.Shell(ctx, d.info.ID, "rm", "-f", remote)
 	if err := d.c.FileSend(ctx, d.info.ID, local, remote); err != nil {
 		return fmt.Errorf("harmony: push casting .so: %w", err)
@@ -244,26 +261,80 @@ func (d *Device) pushCastingSO(ctx context.Context, local, remote string) error 
 }
 
 func (d *Device) findOnDeviceCasting(ctx context.Context) (bool, string, error) {
-	for _, name := range []string{castingRemoteName, "libscreen_casting.z.so", "hoscpy_server.z.so"} {
-		out, err := d.c.ShellText(ctx, d.info.ID, "ls", "/data/local/tmp/"+name)
-		if err == nil && strings.Contains(out, name) && !strings.Contains(strings.ToLower(out), "no such") {
-			return true, name, nil
+	out, err := d.c.ShellText(ctx, d.info.ID, "ls", "/data/local/tmp")
+	if err != nil {
+		return false, "", err
+	}
+	best := ""
+	bestRank := -1
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		name := fields[len(fields)-1]
+		name = strings.TrimPrefix(name, "/data/local/tmp/")
+		if strings.Contains(name, "/") {
+			continue
+		}
+		if !isCastingSOName(name) {
+			continue
+		}
+		rank := castingNameRank(name)
+		// Prefer a versioned vendor library over the unversioned copy we push.
+		if name == castingRemoteName {
+			rank--
+		}
+		if best == "" || rank > bestRank {
+			best = name
+			bestRank = rank
 		}
 	}
-	return false, "", nil
+	if best == "" {
+		return false, "", nil
+	}
+	return true, best, nil
 }
 
 func (d *Device) killCasting(ctx context.Context, extName string) {
+	d.killCastingMatch(ctx, func(line string) bool {
+		return extName != "" && strings.Contains(line, extName)
+	})
+}
+
+// killAllCasting stops every HOScrcpy-style uitest casting daemon, regardless
+// of which extension name it was started with. dumpLayout uitest processes are
+// left alone because they are not "start-daemon".
+func (d *Device) killAllCasting(ctx context.Context) {
+	d.killCastingMatch(ctx, isCastingDaemonLine)
+}
+
+func isCastingDaemonLine(line string) bool {
+	low := strings.ToLower(line)
+	if strings.Contains(low, "grep") {
+		return false
+	}
+	if !strings.Contains(low, "start-daemon") {
+		return false
+	}
+	return strings.Contains(low, "extension-name") ||
+		strings.Contains(low, "singleness") ||
+		strings.Contains(low, ".z.so") ||
+		strings.Contains(low, "scrcpy") ||
+		strings.Contains(low, "casting")
+}
+
+func (d *Device) killCastingMatch(ctx context.Context, match func(string) bool) {
 	out, err := d.c.ShellText(ctx, d.info.ID, "ps", "-ef")
 	if err != nil {
 		return
 	}
 	var pids []string
 	for _, line := range strings.Split(out, "\n") {
-		if !strings.Contains(line, extName) {
+		if strings.Contains(line, "grep") {
 			continue
 		}
-		if strings.Contains(line, "grep") {
+		if !match(line) {
 			continue
 		}
 		fields := strings.Fields(line)
@@ -279,7 +350,65 @@ func (d *Device) killCasting(ctx context.Context, extName string) {
 	_, _ = d.c.Shell(ctx, d.info.ID, args...)
 }
 
-func (d *Device) waitCastingSocket(ctx context.Context, name string) error {
+func unixSocketPresent(procNetUnix, name string) bool {
+	return strings.Contains(procNetUnix, "@"+name)
+}
+
+func (d *Device) waitCastingSocketGone(ctx context.Context) {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := d.c.ShellText(ctx, d.info.ID, "cat", "/proc/net/unix")
+		if err == nil && !unixSocketPresent(out, castingSocket) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+// castingMapped reports whether a casting daemon has extName mapped.
+// If /proc/<pid>/maps cannot be read, it returns true so a permissions
+// failure does not skip a library that may still produce frames.
+func (d *Device) castingMapped(ctx context.Context, extName string) bool {
+	ps, err := d.c.ShellText(ctx, d.info.ID, "ps", "-ef")
+	if err != nil {
+		return true
+	}
+	var pids []string
+	for _, line := range strings.Split(ps, "\n") {
+		if !isCastingDaemonLine(line) && !strings.Contains(line, extName) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pids = append(pids, fields[1])
+	}
+	if len(pids) == 0 {
+		return true
+	}
+	readAny := false
+	for _, pid := range pids {
+		maps, err := d.c.ShellText(ctx, d.info.ID, "cat", "/proc/"+pid+"/maps")
+		if err != nil || strings.TrimSpace(maps) == "" || strings.Contains(strings.ToLower(maps), "permission denied") {
+			continue
+		}
+		readAny = true
+		if strings.Contains(maps, extName) {
+			return true
+		}
+	}
+	if !readAny {
+		return true
+	}
+	return false
+}
+
+func (d *Device) waitCastingSocket(ctx context.Context, name, extName string) error {
 	deadline := time.Now().Add(castingExtTimeout)
 	sawProc := false
 	for time.Now().Before(deadline) {
@@ -291,7 +420,7 @@ func (d *Device) waitCastingSocket(ctx context.Context, name string) error {
 			return nil
 		}
 		ps, _ := d.c.ShellText(ctx, d.info.ID, "ps", "-ef")
-		if strings.Contains(ps, castingRemoteName) || strings.Contains(ps, "libscreen_casting") || strings.Contains(ps, "hoscpy_server") {
+		if strings.Contains(ps, extName) || strings.Contains(ps, castingRemoteName) || strings.Contains(ps, "libscreen_casting") || strings.Contains(ps, "libscrcpy_server") || strings.Contains(ps, "server_unix_") || strings.Contains(ps, "hoscpy_server") {
 			sawProc = true
 		} else if sawProc {
 			// Process appeared then vanished: loader rejected the .so.

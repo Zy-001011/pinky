@@ -66,6 +66,7 @@ func TestIsCastingSOName(t *testing.T) {
 		"libscreen_casting.z.so",
 		"libscreen_casting_6.5.z.so",
 		"server_unix_6.5.z.so",
+		"libscrcpy_server_unix_6.6-20260629.z.so",
 		"pinky_casting.z.so",
 		"hoscpy_server.z.so",
 	} {
@@ -73,7 +74,7 @@ func TestIsCastingSOName(t *testing.T) {
 			t.Fatalf("expected %s to match", name)
 		}
 	}
-	for _, name := range []string{"agent.so", "readme.txt", "libfoo.so"} {
+	for _, name := range []string{"agent.so", "readme.txt", "libfoo.so", "libscrcpy_server_emulator.z.so", "server_static.z.so"} {
 		if isCastingSOName(name) {
 			t.Fatalf("did not expect %s", name)
 		}
@@ -179,5 +180,67 @@ func writeTestJAR(t *testing.T, path string, files map[string][]byte) {
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCastingNameRankPrefersNewerUnix(t *testing.T) {
+	older := castingNameRank("server_unix_6.5.z.so")
+	newer := castingNameRank("libscrcpy_server_unix_6.6-20260629.z.so")
+	sameVerOlderDate := castingNameRank("libscrcpy_server_unix_6.6-20260418.z.so")
+	if !(newer > sameVerOlderDate && sameVerOlderDate > older) {
+		t.Fatalf("rank older=%d mid=%d newer=%d", older, sameVerOlderDate, newer)
+	}
+}
+
+func TestDedupPrefersApril66OverJuneProtobufBreak(t *testing.T) {
+	dir := "/workspace/hos-libs/all"
+	apr := filepath.Join(dir, "libscrcpy_server_unix_6.6-20260418.z.so")
+	jun := filepath.Join(dir, "libscrcpy_server_unix_6.6-20260629.z.so")
+	v65 := filepath.Join(dir, "libscrcpy_server_unix_6.5-20260313.z.so")
+	for _, p := range []string{apr, jun, v65} {
+		if _, err := os.Stat(p); err != nil {
+			t.Skip("sdk libs not on this machine")
+		}
+	}
+	aprSum, err := fileMD5(apr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	junSum, err := fileMD5(jun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v65Sum, err := fileMD5(v65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !elfImportsClearTableImpl(jun) {
+		t.Fatal("june 6.6 should import ClearTableImpl")
+	}
+	if elfImportsClearTableImpl(apr) {
+		t.Fatal("april 6.6 should not import ClearTableImpl")
+	}
+	got := dedupCandidates([]castingCandidate{
+		{hostPath: jun, remoteName: filepath.Base(jun), sum: junSum, rank: castingNameRank(filepath.Base(jun)), badProtobuf: true},
+		{hostPath: v65, remoteName: filepath.Base(v65), sum: v65Sum, rank: castingNameRank(filepath.Base(v65))},
+		{hostPath: apr, remoteName: filepath.Base(apr), sum: aprSum, rank: castingNameRank(filepath.Base(apr))},
+	})
+	if len(got) != 3 {
+		t.Fatalf("len %d", len(got))
+	}
+	if got[0].remoteName != filepath.Base(apr) {
+		t.Fatalf("first = %s, want april 6.6", got[0].remoteName)
+	}
+	if got[len(got)-1].remoteName != filepath.Base(jun) {
+		t.Fatalf("last = %s, want june 6.6", got[len(got)-1].remoteName)
+	}
+}
+
+func TestCastingDaemonLineIgnoresDumpLayout(t *testing.T) {
+	if isCastingDaemonLine("shell  12  1  0 uitest dumpLayout") {
+		t.Fatal("dumpLayout should not be treated as a casting daemon")
+	}
+	if !isCastingDaemonLine("shell  99  1  0 uitest start-daemon singleness --extension-name server_unix_6.5.z.so") {
+		t.Fatal("casting daemon not recognized")
 	}
 }

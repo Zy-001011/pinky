@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -110,6 +112,7 @@ func findCastingUnder(root string) (castingSO, bool) {
 		return castingSO{}, false
 	}
 	var foundSO, foundJAR string
+	bestRank := -1
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			// Cap walk depth roughly by skipping huge trees.
@@ -123,9 +126,12 @@ func findCastingUnder(root string) (castingSO, bool) {
 		}
 		name := d.Name()
 		low := strings.ToLower(name)
-		if foundSO == "" && isCastingSOName(name) {
-			foundSO = path
-			return filepath.SkipAll
+		if isCastingSOName(name) {
+			rank := castingNameRank(name)
+			if foundSO == "" || rank > bestRank {
+				foundSO = path
+				bestRank = rank
+			}
 		}
 		if foundJAR == "" && strings.HasPrefix(low, "hosscrcpy") && strings.HasSuffix(low, ".jar") {
 			foundJAR = path
@@ -148,17 +154,42 @@ func findCastingUnder(root string) (castingSO, bool) {
 
 func isCastingSOName(name string) bool {
 	low := strings.ToLower(name)
-	if !strings.HasSuffix(low, ".so") && !strings.HasSuffix(low, ".z.so") {
-		// libscreen_casting.z.so ends with .so; also accept .z.so explicitly.
-	}
 	if !strings.HasSuffix(low, ".so") {
+		return false
+	}
+	if strings.Contains(low, "emulator") || strings.Contains(low, "server_static") {
 		return false
 	}
 	return strings.Contains(low, "libscreen_casting") ||
 		strings.Contains(low, "screen_casting") ||
 		strings.HasPrefix(low, "server_unix_") ||
+		strings.Contains(low, "libscrcpy_server") ||
 		low == "pinky_casting.z.so" ||
 		low == "hoscpy_server.z.so"
+}
+
+var castingVersionRE = regexp.MustCompile(`(?i)(?:^|[^0-9])(\d+)\.(\d+)(?:\.(\d+))?(?:-(\d{8}))?`)
+
+// castingNameRank orders Huawei-signed casting libraries. Higher is newer.
+// The official SDK names them libscrcpy_server_unix_6.6-20260629.z.so.
+func castingNameRank(name string) int {
+	low := strings.ToLower(filepath.Base(name))
+	m := castingVersionRE.FindStringSubmatch(low)
+	if m == nil {
+		return 0
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	patch := 0
+	if m[3] != "" {
+		patch, _ = strconv.Atoi(m[3])
+	}
+	date := 0
+	if m[4] != "" {
+		date, _ = strconv.Atoi(m[4])
+	}
+	// version dominates; date breaks ties between same version builds.
+	return ((major*100+minor)*100+patch)*100000000 + date
 }
 
 // extractCastingFromJAR pulls the first matching casting .so from a HOScrcpy
@@ -176,13 +207,10 @@ func extractCastingFromJAR(jar string) (castingSO, error) {
 		if !isCastingSOName(base) {
 			continue
 		}
-		score := 0
+		score := castingNameRank(base)
 		low := strings.ToLower(base)
-		if strings.Contains(low, "libscreen_casting") {
-			score += 10
-		}
-		if strings.Contains(low, "6.5") || strings.Contains(low, "unix") {
-			score += 2
+		if strings.Contains(low, "unix") {
+			score += 1
 		}
 		if score > bestScore {
 			bestScore = score
