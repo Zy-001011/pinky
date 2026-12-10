@@ -75,6 +75,52 @@ func (d *Device) startCasting(ctx context.Context, opt driver.StreamOptions) (*l
 	return nil, fmt.Errorf("harmony: no casting extension produced video (%s)", strings.Join(failures, "; "))
 }
 
+// shouldReuseCasting reports whether an already-running casting daemon for
+// wantExt can be reattached instead of killed. Pure helper for tests.
+func shouldReuseCasting(wantExt, runningExt string, socketPresent bool) bool {
+	return socketPresent && wantExt != "" && runningExt == wantExt
+}
+
+// runningCastingExt returns the extension basename of a live casting daemon,
+// if one is present in ps.
+func (d *Device) runningCastingExt(ctx context.Context) string {
+	out, err := d.c.ShellText(ctx, d.info.ID, "ps", "-ef")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if !isCastingDaemonLine(line) {
+			continue
+		}
+		if name := extensionNameFromPS(line); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+func extensionNameFromPS(line string) string {
+	const marker = "--extension-name"
+	i := strings.Index(line, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(line[i+len(marker):])
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+func (d *Device) castingSocketPresent(ctx context.Context) bool {
+	out, err := d.c.ShellText(ctx, d.info.ID, "cat", "/proc/net/unix")
+	if err != nil {
+		return false
+	}
+	return unixSocketPresent(out, castingSocket)
+}
+
 func (d *Device) startCastingCandidate(ctx context.Context, scale int, c castingCandidate) (*liveCasting, error) {
 	extName := c.remoteName
 	if extName == "" {
@@ -82,8 +128,20 @@ func (d *Device) startCastingCandidate(ctx context.Context, scale int, c casting
 	}
 	remotePath := "/data/local/tmp/" + extName
 
-	// Drop every casting daemon first. A leftover 6.5 process can keep
-	// @scrcpy_grpc_socket bound, and singleness then refuses the new one.
+	running := d.runningCastingExt(ctx)
+	socketOK := d.castingSocketPresent(ctx)
+	if shouldReuseCasting(extName, running, socketOK) {
+		d.cfg.Logf("harmony: reusing casting daemon %s", extName)
+		live, err := d.attachCasting(ctx, scale, extName)
+		if err == nil {
+			return live, nil
+		}
+		d.cfg.Logf("harmony: reattach of %s failed (%v); restarting that candidate once", extName, err)
+		// Fall through: kill and start this same candidate once.
+	}
+
+	// Different (or no) daemon, or reattach failed: drop casting processes so
+	// @scrcpy_grpc_socket is free, then start this candidate.
 	d.killAllCasting(ctx)
 	d.waitCastingSocketGone(ctx)
 
@@ -107,7 +165,12 @@ func (d *Device) startCastingCandidate(ctx context.Context, scale int, c casting
 	if !d.castingMapped(ctx, extName) {
 		return nil, fmt.Errorf("%s is not loaded in the casting process (socket belongs to another extension)", extName)
 	}
+	return d.attachCasting(ctx, scale, extName)
+}
 
+// attachCasting fports the existing @scrcpy_grpc_socket, dials gRPC OnStart,
+// and waits for the first H.264 frame. It does not start or kill the daemon.
+func (d *Device) attachCasting(ctx context.Context, scale int, extName string) (*liveCasting, error) {
 	port, err := freeLocalPort()
 	if err != nil {
 		return nil, err
@@ -167,6 +230,7 @@ func (d *Device) startCastingCandidate(ctx context.Context, scale int, c casting
 	closeFirst := func() { once.Do(func() { close(first) }) }
 
 	go func() {
+		_, _ = client.OnRequestIDRFrame(context.Background(), &hosproto.Empty{})
 		defer closeFirst()
 		defer live.end(errors.New("harmony: casting stream ended"))
 		for {
@@ -526,7 +590,10 @@ func (l *liveCasting) RequestKeyFrame() {
 	}
 }
 
-// Close implements driver.Stream.
+// Close implements driver.Stream. It drops the host gRPC session and fport
+// but leaves the device casting daemon running so the next Stream open can
+// reattach. Daemons are killed only when switching to a different candidate
+// after this one failed to produce frames (startCasting / startCastingCandidate).
 func (l *liveCasting) Close() error {
 	l.mu.Lock()
 	d := l.d
@@ -541,17 +608,14 @@ func (l *liveCasting) Close() error {
 	if l.cancel != nil {
 		l.cancel()
 	}
-	if l.client != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = l.client.OnEnd(ctx, &hosproto.Empty{})
-		cancel()
-	}
+	// Do not call OnEnd here. OnEnd stops the device encoder, and the next
+	// onStart on the same daemon then often sends no H.264. The host grpc
+	// stream is canceled above; the daemon stays for reattach.
 	if l.conn != nil {
 		_ = l.conn.Close()
 	}
 	if d != nil {
 		_ = d.c.RemoveFport(context.Background(), d.info.ID, l.local, l.remote)
-		d.killCasting(context.Background(), l.ext)
 	}
 	l.end(nil)
 	return nil

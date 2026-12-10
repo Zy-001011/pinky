@@ -38,13 +38,19 @@ type mirror struct {
 	player  *video.Player
 	bitmap  *mg.Bitmap   // the picture at its own size
 	frame   *video.Frame // the picture the bitmap shows
-	state   string       // "connecting", "playing", "failed", "still" (held: no stream, the last picture kept)
-	opening bool         // a try to open the stream is under way
-	err     error
-	remote  remoteInput // input over a stream from another Pinky
-	retry   time.Time
-	used    int
-	closed  bool
+	// shotYUV is a private copy of the last good picture for screenshots.
+	// frame.YUV belongs to the player and is rewritten (or dropped) when the
+	// stream fails or the player closes; keeping a clone means Save screenshot
+	// still works after "没有画面" / EOF.
+	shotYUV  *video.YUV
+	shotTurn int
+	state    string // "connecting", "playing", "failed", "still" (held: no stream, the last picture kept)
+	opening  bool   // a try to open the stream is under way
+	err      error
+	remote   remoteInput // input over a stream from another Pinky
+	retry    time.Time
+	used     int
+	closed   bool
 
 	// halves are the picture halved, once and more, for the surfaces that
 	// show it at half its size or less (mirrorLevel), made as they draw.
@@ -232,6 +238,7 @@ func (m *mirror) open() {
 		m.cancel()
 	}
 	if m.player != nil {
+		m.retainShot()
 		p := m.player
 		go p.Close()
 		m.player = nil
@@ -436,6 +443,19 @@ func (m *mirror) nudge() {
 	m.a.post(func() {})
 }
 
+
+// retainShot copies the picture now on screen before the player is closed.
+// The player rewrites or drops its planes when it closes, so a screenshot
+// taken after the stream fails would otherwise find no picture. Copying
+// every decoded frame would add a full-screen allocation to the live path.
+func (m *mirror) retainShot() {
+	if m.frame == nil || m.frame.YUV == nil {
+		return
+	}
+	m.shotYUV = m.frame.YUV.Clone()
+	m.shotTurn = m.frame.Turn
+}
+
 // hold lets the mirror's stream go and keeps its picture: a still, until
 // mirrorFor opens the stream again. A stream still opening is dropped.
 func (m *mirror) hold() {
@@ -447,6 +467,7 @@ func (m *mirror) hold() {
 		m.cancel = nil
 	}
 	if p := m.player; p != nil {
+		m.retainShot()
 		m.player = nil
 		go p.Close()
 	}
@@ -462,6 +483,7 @@ func (m *mirror) close() {
 		m.cancel()
 	}
 	if p := m.player; p != nil {
+		m.retainShot()
 		m.player = nil
 		go p.Close()
 	}
@@ -477,9 +499,13 @@ func (m *mirror) aspect(d gateway.DeviceView) float32 {
 	return bezelOf(d).defaultAspect()
 }
 
-// lastPicture copies the picture the mirror shows, for a screenshot: the
-// player writes its planes again. turn puts it the right way up.
+// lastPicture copies the picture the mirror shows, for a screenshot.
+// Prefer the retained shotYUV clone so a failed/EOF stream still has a
+// picture after the player recycles its planes. turn puts it the right way up.
 func (m *mirror) lastPicture() (pic *video.YUV, turn int) {
+	if m.shotYUV != nil {
+		return m.shotYUV.Clone(), m.shotTurn
+	}
 	if m.frame == nil || m.frame.YUV == nil {
 		return nil, 0
 	}
@@ -771,6 +797,10 @@ func (a *app) mirrorView(c *mg.Context, m *mirror, d gateway.DeviceView, t *gate
 				// are made as surfaces draw them (halvings).
 				m.bitmap = showPlanes(m.bitmap, f.YUV)
 				m.frame = f
+				// A newer picture is on screen; drop the copy kept from
+				// before the previous player closed, so a screenshot is
+				// the picture now shown.
+				m.shotYUV = nil
 				m.halves.next(f.YUV)
 				w, h := f.Width, f.Height
 				if f.Turn%2 == 1 {

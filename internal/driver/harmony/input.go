@@ -3,6 +3,7 @@ package harmony
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -108,8 +109,47 @@ func (d *Device) Drag(ctx context.Context, g driver.Drag) error {
 	return nil
 }
 
+// touchClickDist is the max pixel travel treated as a tap (HOScrcpy).
+const touchClickDist = 16
+
+// touchLongPress is how long a nearly-stationary press becomes longClick.
+const touchLongPress = 700 * time.Millisecond
+
+// touchGesture is the single uitest action emitted on TouchUp.
+type touchGesture struct {
+	Kind     string // "click", "longClick", or "swipe"
+	From, To screen.Point
+	Speed    int // swipe velocity only
+}
+
+// decideTouchGesture chooses click / longClick / swipe from a down→up path.
+// Pure: used by Touch and unit tests. No hdc I/O.
+func decideTouchGesture(start, end screen.Point, elapsed time.Duration) touchGesture {
+	dx, dy := end.X-start.X, end.Y-start.Y
+	dist := int(math.Sqrt(float64(dx*dx + dy*dy)))
+	if dist < touchClickDist {
+		if elapsed >= touchLongPress {
+			return touchGesture{Kind: "longClick", From: start, To: start}
+		}
+		return touchGesture{Kind: "click", From: start, To: start}
+	}
+	speed := 600
+	if elapsed > 0 {
+		speed = int(float64(dist) / elapsed.Seconds())
+		if speed < 200 {
+			speed = 200
+		}
+		if speed > 40000 {
+			speed = 40000
+		}
+	}
+	return touchGesture{Kind: "swipe", From: start, To: end, Speed: speed}
+}
+
 // Touch implements driver.Toucher. hdc uitest has no raw down/move/up
-// stream like scrcpy; each phase is mapped to the nearest discrete action.
+// stream like scrcpy: mirror sends down/move/up, but we only talk to the
+// phone on up — one click, longClick, or swipe. Invoking hdc on down or
+// move flooded the per-device call queue and broke swipes and dock keys.
 // Points are in the live Stream's picture pixels (driver.Toucher); when a
 // casting session is running at a scaled size they are mapped to screen
 // pixels for uitest.
@@ -119,20 +159,49 @@ func (d *Device) Touch(ctx context.Context, a driver.TouchAction, p screen.Point
 	}
 	p = d.pictureToScreen(p)
 	switch a {
-	case driver.TouchDown, driver.TouchUp:
-		_, err := d.c.Shell(ctx, d.info.ID, "uitest", "uiInput", "click", itoa(p.X), itoa(p.Y))
+	case driver.TouchDown:
+		d.touchMu.Lock()
+		d.touchDown = true
+		d.touchStart = time.Now()
+		d.touchStartP, d.touchLastP = p, p
+		d.touchMu.Unlock()
+		return nil
+	case driver.TouchMove:
+		d.touchMu.Lock()
+		if d.touchDown {
+			d.touchLastP = p
+		}
+		d.touchMu.Unlock()
+		return nil
+	case driver.TouchUp:
+		d.touchMu.Lock()
+		start := d.touchStartP
+		last := d.touchLastP
+		began := d.touchStart
+		wasDown := d.touchDown
+		d.touchDown = false
+		d.touchMu.Unlock()
+		if !wasDown {
+			// Orphan up: treat as a tap at the up point.
+			start, last, began = p, p, time.Now()
+		} else {
+			last = p // final up position wins over last move
+		}
+		g := decideTouchGesture(start, last, time.Since(began))
+		var err error
+		switch g.Kind {
+		case "longClick":
+			_, err = d.c.Shell(ctx, d.info.ID, "uitest", "uiInput", "longClick", itoa(g.From.X), itoa(g.From.Y))
+		case "swipe":
+			_, err = d.c.Shell(ctx, d.info.ID, "uitest", "uiInput", "swipe",
+				itoa(g.From.X), itoa(g.From.Y), itoa(g.To.X), itoa(g.To.Y), itoa(g.Speed))
+		default:
+			_, err = d.c.Shell(ctx, d.info.ID, "uitest", "uiInput", "click", itoa(g.From.X), itoa(g.From.Y))
+		}
 		if err != nil {
 			return fmt.Errorf("harmony touch: %w", err)
 		}
 		return nil
-	case driver.TouchMove:
-		// No continuous move without a prior down tracking id; treat as a
-		// short swipe from a nearby point so mirror drags still move.
-		from := screen.Point{X: p.X, Y: p.Y - 1}
-		if from.Y < 0 {
-			from.Y = 0
-		}
-		return d.Swipe(ctx, from, p, 50*time.Millisecond)
 	default:
 		return fmt.Errorf("harmony touch %q: %w", a, driver.ErrUnsupported)
 	}
@@ -199,8 +268,9 @@ func keyName(k driver.Key) (string, bool) {
 	case driver.KeyTab:
 		return "Tab", true
 	case driver.KeyRecents:
-		// Recent apps: mapped to the common Harmony shortcut.
-		return "Recent", true
+		// KEYCODE_VIRTUAL_MULTITASK (2210). "Recent" prints Invalid parameters
+		// on HarmonyOS NEXT; numeric 2210 prints No Error (same as Back/Home).
+		return "2210", true
 	default:
 		return "", false
 	}

@@ -244,3 +244,35 @@ func TestCastingDaemonLineIgnoresDumpLayout(t *testing.T) {
 		t.Fatal("casting daemon not recognized")
 	}
 }
+
+func TestShouldReuseCasting(t *testing.T) {
+	ext := "libscrcpy_server_unix_6.6-20260418.z.so"
+	if !shouldReuseCasting(ext, ext, true) {
+		t.Fatal("same ext + socket should reuse")
+	}
+	if shouldReuseCasting(ext, ext, false) {
+		t.Fatal("no socket: must not reuse")
+	}
+	if shouldReuseCasting(ext, "server_unix_6.5.z.so", true) {
+		t.Fatal("different ext: must not reuse (avoid keeping wrong lib)")
+	}
+	if shouldReuseCasting(ext, "", true) {
+		t.Fatal("no running daemon")
+	}
+	// June protobuf-incompatible lib must not win reuse just because it is running
+	// when we want April; preference stays in candidate list, reuse is exact name.
+	june := "libscrcpy_server_unix_6.6-20260629.z.so"
+	if shouldReuseCasting(ext, june, true) {
+		t.Fatal("must not reuse june when wanting april")
+	}
+}
+
+func TestExtensionNameFromPS(t *testing.T) {
+	line := "shell  58244  1  0 uitest start-daemon singleness --extension-name libscrcpy_server_unix_6.6-20260418.z.so -scale 1 -frameRate 60"
+	if got := extensionNameFromPS(line); got != "libscrcpy_server_unix_6.6-20260418.z.so" {
+		t.Fatalf("got %q", got)
+	}
+	if extensionNameFromPS("uitest dumpLayout") != "" {
+		t.Fatal("dumpLayout has no extension-name")
+	}
+}

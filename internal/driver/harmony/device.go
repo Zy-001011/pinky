@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/screen"
 )
 
 // Device is one HarmonyOS phone driven through hdc + uitest.
@@ -20,6 +22,14 @@ type Device struct {
 	sizeW     int
 	sizeH     int
 	cast      *liveCasting // active H.264 mirror session, if any
+
+	// Mirror touch is coalesced: hdc uitest has no raw down/move/up stream.
+	// Down/move only record points; up emits one click, longClick, or swipe.
+	touchMu     sync.Mutex
+	touchDown   bool
+	touchStart  time.Time
+	touchStartP screen.Point
+	touchLastP  screen.Point
 }
 
 func newDevice(cfg Config, info driver.Info) *Device {

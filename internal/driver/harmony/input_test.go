@@ -100,3 +100,96 @@ func TestTypeUnreadNote(t *testing.T) {
 func writeFile(path, body string) error {
 	return os.WriteFile(path, []byte(body), 0o644)
 }
+
+func TestDecideTouchGesture(t *testing.T) {
+	start := screen.Point{X: 100, Y: 200}
+	click := decideTouchGesture(start, screen.Point{X: 105, Y: 203}, 50*time.Millisecond)
+	if click.Kind != "click" {
+		t.Fatalf("short stay: %+v", click)
+	}
+	long := decideTouchGesture(start, screen.Point{X: 102, Y: 201}, 800*time.Millisecond)
+	if long.Kind != "longClick" {
+		t.Fatalf("long stay: %+v", long)
+	}
+	end := screen.Point{X: 100, Y: 800}
+	swipe := decideTouchGesture(start, end, 200*time.Millisecond)
+	if swipe.Kind != "swipe" || swipe.From != start || swipe.To != end || swipe.Speed < 200 {
+		t.Fatalf("swipe: %+v", swipe)
+	}
+}
+
+func TestKeyNameRecentsUsesMultitaskCode(t *testing.T) {
+	name, ok := keyName(driver.KeyRecents)
+	if !ok || name != "2210" {
+		t.Fatalf("KeyRecents = %q ok=%v, want 2210", name, ok)
+	}
+	if name == "Recent" {
+		t.Fatal("Recent is rejected by uitest on HarmonyOS NEXT")
+	}
+	back, ok := keyName(driver.KeyBack)
+	if !ok || back != "Back" {
+		t.Fatalf("Back = %q", back)
+	}
+	home, ok := keyName(driver.KeyHome)
+	if !ok || home != "Home" {
+		t.Fatalf("Home = %q", home)
+	}
+}
+
+func TestTouchEmitsSingleCommandOnUp(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	run := func(ctx context.Context, args ...string) ([]byte, []byte, error) {
+		mu.Lock()
+		calls = append(calls, strings.Join(args, " "))
+		mu.Unlock()
+		return []byte("ok"), nil, nil
+	}
+	d := newDevice(Config{Client: &Client{Run: run}}, testInfo())
+	d.rememberSize(1080, 2400)
+	ctx := context.Background()
+	if err := d.Touch(ctx, driver.TouchDown, screen.Point{X: 10, Y: 20}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Touch(ctx, driver.TouchMove, screen.Point{X: 12, Y: 40}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Touch(ctx, driver.TouchMove, screen.Point{X: 14, Y: 200}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(calls) != 0 {
+		t.Fatalf("down/move must not call hdc, got %v", calls)
+	}
+	mu.Unlock()
+	if err := d.Touch(ctx, driver.TouchUp, screen.Point{X: 14, Y: 400}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 {
+		t.Fatalf("want one hdc call on up, got %d: %v", len(calls), calls)
+	}
+	if !strings.Contains(calls[0], "uiInput swipe") {
+		t.Fatalf("want swipe, got %s", calls[0])
+	}
+	if !strings.Contains(calls[0], "10 20 14 400") {
+		t.Fatalf("swipe coords: %s", calls[0])
+	}
+}
+
+func TestTouchClickOnTap(t *testing.T) {
+	var calls []string
+	run := func(ctx context.Context, args ...string) ([]byte, []byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		return []byte("ok"), nil, nil
+	}
+	d := newDevice(Config{Client: &Client{Run: run}}, testInfo())
+	d.rememberSize(1080, 2400)
+	ctx := context.Background()
+	_ = d.Touch(ctx, driver.TouchDown, screen.Point{X: 50, Y: 60})
+	_ = d.Touch(ctx, driver.TouchUp, screen.Point{X: 52, Y: 61})
+	if len(calls) != 1 || !strings.Contains(calls[0], "uiInput click 50 60") {
+		t.Fatalf("tap: %v", calls)
+	}
+}
