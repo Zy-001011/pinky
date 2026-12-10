@@ -238,9 +238,17 @@ func (d *Device) pictureToScreen(p screen.Point) screen.Point {
 }
 
 // Key implements driver.Device via uitest uiInput keyEvent.
+// Recents is different: on this HarmonyOS NEXT phone, keyEvent 2210
+// (KEYCODE_VIRTUAL_MULTITASK) prints No Error and leaves the screen
+// unchanged. Recent tasks opens when a finger starts at the bottom edge,
+// swipes up, and pauses before lifting. uinput can hold after the move;
+// uitest swipe cannot.
 func (d *Device) Key(ctx context.Context, k driver.Key) error {
 	if err := d.acting(ctx); err != nil {
 		return err
+	}
+	if k == driver.KeyRecents {
+		return d.openRecents(ctx)
 	}
 	name, ok := keyName(k)
 	if !ok {
@@ -251,6 +259,42 @@ func (d *Device) Key(ctx context.Context, k driver.Key) error {
 		return fmt.Errorf("harmony key: %w", err)
 	}
 	return nil
+}
+
+// openRecents injects the gesture-navigation recent-tasks gesture:
+// bottom-edge upward swipe, then hold. Verified on Mate 60 Pro
+// (1260x2720): from the home screen and from an app, this opens RecentView.
+func (d *Device) openRecents(ctx context.Context) error {
+	w, h, err := d.screenSize(ctx)
+	if err != nil {
+		return fmt.Errorf("harmony recents: %w", err)
+	}
+	x, y1, y2 := recentsGesture(w, h)
+	_, err = d.c.Shell(ctx, d.info.ID, "uinput", "-T", "-m",
+		itoa(x), itoa(y1), itoa(x), itoa(y2), "-k", "800", "400")
+	if err != nil {
+		return fmt.Errorf("harmony recents: %w", err)
+	}
+	return nil
+}
+
+// recentsGesture returns bottom-center start and a point about 45% up the
+// screen. Start is 10px above the bottom edge so it stays inside the
+// gesture area without crossing the boundary uinput rejects.
+func recentsGesture(w, h int) (x, yStart, yEnd int) {
+	x = w / 2
+	yStart = h - 10
+	if yStart < 1 {
+		yStart = 1
+	}
+	yEnd = h * 55 / 100
+	if yEnd >= yStart {
+		yEnd = yStart / 2
+	}
+	if yEnd < 0 {
+		yEnd = 0
+	}
+	return x, yStart, yEnd
 }
 
 func keyName(k driver.Key) (string, bool) {
@@ -268,8 +312,8 @@ func keyName(k driver.Key) (string, bool) {
 	case driver.KeyTab:
 		return "Tab", true
 	case driver.KeyRecents:
-		// KEYCODE_VIRTUAL_MULTITASK (2210). "Recent" prints Invalid parameters
-		// on HarmonyOS NEXT; numeric 2210 prints No Error (same as Back/Home).
+		// Handled by openRecents before keyName. Kept so callers that only
+		// ask for the name still see the virtual multitask code.
 		return "2210", true
 	default:
 		return "", false

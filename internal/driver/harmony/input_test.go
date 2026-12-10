@@ -123,9 +123,6 @@ func TestKeyNameRecentsUsesMultitaskCode(t *testing.T) {
 	if !ok || name != "2210" {
 		t.Fatalf("KeyRecents = %q ok=%v, want 2210", name, ok)
 	}
-	if name == "Recent" {
-		t.Fatal("Recent is rejected by uitest on HarmonyOS NEXT")
-	}
 	back, ok := keyName(driver.KeyBack)
 	if !ok || back != "Back" {
 		t.Fatalf("Back = %q", back)
@@ -133,6 +130,41 @@ func TestKeyNameRecentsUsesMultitaskCode(t *testing.T) {
 	home, ok := keyName(driver.KeyHome)
 	if !ok || home != "Home" {
 		t.Fatalf("Home = %q", home)
+	}
+}
+
+func TestRecentsGestureStartsAtBottomEdge(t *testing.T) {
+	x, y1, y2 := recentsGesture(1260, 2720)
+	if x != 630 || y1 != 2710 || y2 != 1496 {
+		t.Fatalf("gesture = (%d,%d)->(%d,%d), want (630,2710)->(630,1496)", x, y1, x, y2)
+	}
+	if y2 >= y1 {
+		t.Fatalf("end %d is not above start %d", y2, y1)
+	}
+}
+
+func TestRecentsKeyUsesSwipeHoldNotKeyEvent(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	run := func(ctx context.Context, args ...string) ([]byte, []byte, error) {
+		mu.Lock()
+		calls = append(calls, strings.Join(args, " "))
+		mu.Unlock()
+		return []byte("ok"), nil, nil
+	}
+	d := newDevice(Config{Client: &Client{Run: run}}, testInfo())
+	d.rememberSize(1260, 2720)
+	if err := d.Key(context.Background(), driver.KeyRecents); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	joined := strings.Join(calls, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, "uinput -T -m 630 2710 630 1496 -k 800 400") {
+		t.Fatalf("recents command missing swipe-hold:\n%s", joined)
+	}
+	if strings.Contains(joined, "keyEvent 2210") || strings.Contains(joined, "keyEvent Recent") {
+		t.Fatalf("recents still sent a key event:\n%s", joined)
 	}
 }
 
