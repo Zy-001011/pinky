@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/driver/ios/netmux"
 	goios "github.com/danielpaulus/go-ios/ios"
 )
 
@@ -46,7 +47,7 @@ func newWiFiProvider(list ...goios.DeviceEntry) *wifiProvider {
 		}
 		return driver.Info{ID: id, Platform: driver.IOS, Name: id, Connection: conn, State: driver.StateOnline, Backend: backendCoreDevice}
 	}
-	w.lost.pairFn = func(string) (string, error) { return "", errors.New("no pair record in tests") }
+	w.lost.pairFn = func(string) (netmux.PairInfo, error) { return netmux.PairInfo{}, errors.New("no pair record in tests") }
 	w.wifi.namesFn = func(_ context.Context, e goios.DeviceEntry) (phoneNames, error) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -541,5 +542,120 @@ func TestWiFiConnectionState(t *testing.T) {
 	}
 	if count("Wi-Fi connections not looked at") != 3 { // off, untrusted, no answer
 		t.Fatalf("logs:\n%s", logs.String())
+	}
+}
+
+// A listing that keeps coming and going (a locked iPad, every 10 to 60 s)
+// is logged a few times, then once per listingFlapWindow.
+func TestWiFiListingFlapsQuiet(t *testing.T) {
+	var logs bytes.Buffer
+	now := time.Date(2026, 11, 11, 9, 0, 0, 0, time.UTC)
+	p := &Provider{Log: slog.New(slog.NewTextHandler(&logs, nil)), now: func() time.Time { return now }}
+	lines := func() []string { return strings.Split(strings.TrimSpace(logs.String()), "\n") }
+	changes := func() (n int) {
+		for _, l := range lines() {
+			if strings.Contains(l, `listed over Wi-Fi"`) {
+				n++
+			}
+		}
+		return n
+	}
+	p.wifiConnection("ipad", true)
+	for i := 0; i < 40; i++ { // 20 minutes of a change every 30 s
+		now = now.Add(30 * time.Second)
+		p.wifiConnection("ipad", i%2 == 1)
+	}
+	if n, q := changes(), strings.Count(logs.String(), "keeps changing"); n != listingFlaps || q != 2 {
+		t.Fatalf("%d listing lines, %d quiet notes:\n%s", n, q, logs.String())
+	}
+	// Steady for a while: the next change is logged.
+	now = now.Add(2 * listingFlapWindow)
+	p.wifiConnection("ipad", false)
+	if l := lines(); !strings.Contains(l[len(l)-1], "no longer listed over Wi-Fi") {
+		t.Fatalf("after a steady time:\n%s", logs.String())
+	}
+}
+
+// TestUSBDropoutFallsBackToNetworkWithoutWiFiSetting: a phone the person
+// already uses that was on a cable stays listed over the leftover Network
+// entry after USB disappears, even when "Use iPhones and iPads over Wi-Fi"
+// is off. The stored setting is not turned on. A stranger iPad, a phone
+// never on a cable, and a dropout with no Network entry are not listed.
+func TestUSBDropoutFallsBackToNetworkWithoutWiFiSetting(t *testing.T) {
+	w := newWiFiProvider(entry("phone", 3, "USB"), entry("phone", 7, "Network"), entry("ipad", 8, "Network"))
+	w.UseOverWiFi("phone")
+	if w.wifi.on {
+		t.Fatal("the stored Wi-Fi setting started on")
+	}
+	got := listed(t, w.Provider)
+	if got["phone"].Connection != "usb" || got["phone"].State != driver.StateOnline {
+		t.Fatalf("on the cable, Wi-Fi off: %+v", got["phone"])
+	}
+	if _, ok := got["ipad"]; ok {
+		t.Fatalf("a stranger iPad was listed with the setting off: %+v", got)
+	}
+
+	w.set(entry("phone", 7, "Network"), entry("ipad", 8, "Network"))
+	got = listed(t, w.Provider)
+	if got["phone"].Connection != "wifi" || got["phone"].State != driver.StateOnline {
+		t.Fatalf("USB gone, Network still listed: %+v", got["phone"])
+	}
+	if _, ok := got["ipad"]; ok {
+		t.Fatalf("fallback listed a stranger iPad: %+v", got)
+	}
+	if w.wifi.on {
+		t.Fatal("fallback turned the stored Wi-Fi setting on")
+	}
+
+	// USB back: the cable wins, and the fallback is cleared.
+	w.set(entry("phone", 11, "USB"), entry("phone", 7, "Network"))
+	if got := listed(t, w.Provider)["phone"]; got.Connection != "usb" {
+		t.Fatalf("plugged in again: %+v", got)
+	}
+
+	// USB gone and no Network entry: nothing to fall back to.
+	w.set()
+	if got := listed(t, w.Provider); len(got) != 0 {
+		t.Fatalf("no USB and no Network: %+v", got)
+	}
+
+	// Network comes back a moment later, still within usbFallbackRecent.
+	w.set(entry("phone", 12, "Network"))
+	if got := listed(t, w.Provider)["phone"]; got.Connection != "wifi" || got.State != driver.StateOnline {
+		t.Fatalf("Network reappeared after a short USB-only gap: %+v", got)
+	}
+
+	// Too long after the last cable listing: a later Network appearance
+	// is not a dropout fallback (unless the fallback was already started,
+	// which this phone still has). Start a fresh used phone to prove the
+	// recent window.
+	w2 := newWiFiProvider(entry("other", 3, "USB"))
+	w2.UseOverWiFi("other")
+	if got := listed(t, w2.Provider)["other"]; got.Connection != "usb" {
+		t.Fatalf("other on the cable: %+v", got)
+	}
+	w2.set()
+	listed(t, w2.Provider)
+	w2.after(usbFallbackRecent + time.Second)
+	w2.set(entry("other", 7, "Network"))
+	if got := listed(t, w2.Provider); len(got) != 0 {
+		t.Fatalf("Network after the recent window: %+v", got)
+	}
+
+	// Never on a cable, used, setting off: still not listed.
+	w3 := newWiFiProvider(entry("air", 7, "Network"))
+	w3.UseOverWiFi("air")
+	if got := listed(t, w3.Provider); len(got) != 0 {
+		t.Fatalf("never cabled, setting off: %+v", got)
+	}
+
+	// Forgotten phones stay off the Network list.
+	w4 := newWiFiProvider(entry("old", 3, "USB"), entry("old", 7, "Network"))
+	w4.UseOverWiFi("old")
+	listed(t, w4.Provider)
+	w4.Forget("old")
+	w4.set(entry("old", 7, "Network"))
+	if got := listed(t, w4.Provider); len(got) != 0 {
+		t.Fatalf("forgotten phone fell back: %+v", got)
 	}
 }

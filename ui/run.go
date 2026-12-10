@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"os"
 	"runtime"
 	"slices"
@@ -18,6 +19,8 @@ import (
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
+	"github.com/DIYgod/pinky/internal/pilot"
+	"github.com/DIYgod/pinky/internal/schedule"
 	"github.com/DIYgod/pinky/internal/secret"
 	"github.com/DIYgod/pinky/internal/telemetry"
 	"github.com/DIYgod/pinky/internal/update"
@@ -53,8 +56,9 @@ type Options struct {
 	Settings   *Settings
 	OnSettings func(old, s Settings)
 	// GatewaySettings reads again what the gateway keeps of Settings ›
-	// Safety (Preset, HideCodes, ReadOnly and BlockedApps), which hand
-	// edits of rules.yaml and apps.yaml change while Pinky runs. since is
+	// Safety (Preset, HideCodes, VirtualCredentials, PhoneCredentials,
+	// ReadOnly and BlockedApps), which hand edits of rules.yaml and
+	// apps.yaml change while Pinky runs. since is
 	// the version of the policy it returned last, -1 at first; ok is false
 	// while the policy is still at it. The client calls it off the main
 	// thread every two seconds while Settings shows, and shows what it
@@ -106,6 +110,64 @@ type Options struct {
 	// agents listening at addr (Settings › Agents › Remote agents); nil
 	// leaves that out.
 	RemoteTailnet func(ctx context.Context, addr string) RemoteTailnet
+	// WebMirror shows the phones in a web browser (Settings › Phones ›
+	// Web mirror); nil leaves it out.
+	WebMirror WebMirror
+	// WebApprovals answers approvals in a browser on the person's phone,
+	// through the web mirror (Settings › Phones › Web mirror); nil leaves
+	// it out.
+	WebApprovals WebApprovals
+	// Log writes what the client does to the app's log: the log the
+	// person's feedback carries, and the one whoever fixes a broken live
+	// picture goes on. nil writes nothing, as before.
+	Log *slog.Logger
+	// Pilot runs Ask Pinky, Pinky's own agent (a *pilot.Runner): the box
+	// at the top of Tasks and its part of Settings › Agents. nil leaves
+	// them out.
+	Pilot Pilot
+	// Schedules keeps Ask Pinky's scheduled tasks, which the client runs
+	// while it runs, through a Pilot that also has StartScheduled
+	// (schedules.go); nil leaves them out.
+	Schedules *schedule.Store
+}
+
+// Pilot runs Pinky's own agent, one task a phone at a time, as
+// pilot.Runner does. The client calls it on the main thread: each call
+// returns at once.
+type Pilot interface {
+	Start(cfg pilot.Config, device, task string) error
+	// StartWith starts a task with what goes with it: a question about
+	// the screen the phone shows (pilot.Extra.Screen).
+	StartWith(cfg pilot.Config, device, task string, x pilot.Extra) error
+	Stop(device string)
+	StopAll()
+	Status(device string) (pilot.Status, bool)
+	Dismiss(device string)
+	// Steer, Edit and Withdraw are the person's messages to the task while
+	// it runs; Continue goes on with the task that ended (pilot.Runner).
+	Steer(device, text string) (pilot.Message, error)
+	Edit(device, id, text string) error
+	Withdraw(device, id string) error
+	Continue(device, text string) error
+	// Keep and Drop decide a note the task on device suggested, by its
+	// index in Status.Suggested; Memories are the notes kept (nil when
+	// the runner keeps none).
+	Keep(device string, i int) error
+	Drop(device string, i int) error
+	Memories() *pilot.Memories
+}
+
+// PilotChecker is a Pilot that can check a model before a task, as
+// pilot.Runner.Check does: one tiny request with one tool. Check blocks;
+// the client calls it off the main thread.
+type PilotChecker interface {
+	Check(ctx context.Context, cfg pilot.Config) pilot.CheckResult
+}
+
+// PilotUsage is a Pilot that counts the tokens its model used, as
+// pilot.Runner.Usage does: by day, service and model, newest first.
+type PilotUsage interface {
+	Usage(since string) []pilot.UsageRow
 }
 
 // Settings are what the Settings screen changes.
@@ -114,14 +176,55 @@ type Settings struct {
 	BlockedApps        []BlockedApp
 	ReadOnly           bool
 	UnlockFromComputer bool
-	HideCodes          bool
-	KeepDays           int
-	Record             bool
-	DeveloperMode      bool
+	// AutoUnlock and AutoEnterPassword stay off unless the person turns
+	// them on. They no longer unlock or prompt just because the phone
+	// locked or its screen went off, even if a PIN is saved.
+	// PhoneUnlock overrides either switch for one phone; a nil pointer
+	// follows the switch here. Official Unlock without asking, which
+	// lasts a set time for an agent's work, is separate.
+	AutoUnlock        bool
+	AutoEnterPassword bool
+	PhoneUnlock       map[string]PhoneUnlockPref `json:",omitempty"`
+	HideCodes         bool
+	// VirtualCredentials lets agents type passwords and one-time codes on
+	// virtual phones (policy.File.VirtualCredentials).
+	VirtualCredentials bool
+	// PhoneCredentials lets agents type passwords and one-time codes on
+	// phones, asking the person in each app (policy.File.PhoneCredentials).
+	PhoneCredentials bool
+	KeepDays         int
+	Record           bool
+	// SmallerRecordings makes each task's recording smaller when the task
+	// ends (internal/recording.Smaller); off keeps the phone's own stream.
+	SmallerRecordings bool
+	// RecordingsDir is the folder new recordings go to; "" is Pinky's own
+	// (gateway.SetRecordingsDir).
+	RecordingsDir string
+	DeveloperMode bool
 	// RemoteAgents serves MCP over Streamable HTTP at RemoteAddr, for agents
 	// that cannot start `pinky mcp`; each request needs the agent token.
 	RemoteAgents bool
 	RemoteAddr   string
+	// RemoteAllowOthers listens on every address of this computer when
+	// RemoteAgents is on and RemoteAddr is only this computer (127.0.0.1),
+	// so another computer can reach the endpoint. Off by default. The
+	// agent token is still required. Prefer Tailscale serve when possible.
+	RemoteAllowOthers bool
+	// RemotePinky uses phones held by a Pinky on another computer, over
+	// that computer's Remote agents URL and agent token. Off by default.
+	// The token is in the keychain (secret.RemotePinkyTokenAccount), not here.
+	RemotePinky    bool
+	RemotePinkyURL string
+	// WebMirror shows the phones' screens in a web browser, on this
+	// computer and through Tailscale; each viewer needs the mirror's token.
+	WebMirror bool
+	// WebMirrorControl lets pages opened with the mirror's control token
+	// use the phone: taps, drags, Back and Home, as on the window mirror.
+	WebMirrorControl bool
+	// WebApprovals lets phones the person added answer approvals in a
+	// browser, through the web mirror and Tailscale, each answer confirmed
+	// with the phone's passkey (internal/webapproval). Off by default.
+	WebApprovals bool
 	// UsageStats shares anonymous usage statistics and crash reports
 	// (docs/TELEMETRY.md).
 	UsageStats bool
@@ -134,6 +237,195 @@ type Settings struct {
 	// IOSWiFi uses iPhones and iPads over Wi-Fi when this computer reaches
 	// them there (gateway.SetWiFi); off, only on a cable.
 	IOSWiFi bool
+	// StopADBOnQuit stops, when Pinky quits, the adb server that runs the
+	// adb that comes with Pinky, unless another program uses it
+	// (adb.Client.StopPinkyADB); not when Pinky quits for an update.
+	StopADBOnQuit bool
+	// AskPinky shows the box at the top of Tasks that gives Pinky's own
+	// agent a task (Options.Pilot).
+	AskPinky bool
+	// PilotService is the service Pinky's own agent reaches its model
+	// through (pilot.Services, by ID). Each service keeps its own model
+	// and address in PilotModels and PilotURLs, so switching back finds
+	// them; empty ones are the service's defaults (pilot.Config.Normalize).
+	// The API keys are in the system's keychain (secret.ModelKeyAccount of
+	// pilot.Config.KeyName), never here.
+	PilotService string
+	PilotModels  map[string]string `json:",omitempty"`
+	PilotURLs    map[string]string `json:",omitempty"`
+	// PilotProvider and the four after it are the settings of before
+	// there were services: the API, pilot.Anthropic or pilot.OpenAI, and
+	// each API's model and address. PilotConfig still reads them when
+	// PilotService, or its model or address, is not set.
+	PilotProvider       string
+	PilotAnthropicModel string
+	PilotAnthropicURL   string
+	PilotOpenAIModel    string
+	PilotOpenAIURL      string
+	// The limits of each task: steps, minutes (time spent waiting for the
+	// person aside) and US dollars.
+	PilotMaxSteps   int
+	PilotMaxMinutes int
+	PilotMaxCost    float64
+	// PilotNoMemory keeps tasks from reading and suggesting the person's
+	// notes (Settings › Agents › Ask Pinky › Memory); the notes stay.
+	PilotNoMemory bool
+}
+
+// PhoneUnlockPref is one phone's choice of the automatic unlock switches.
+// A nil pointer follows Settings.AutoUnlock or Settings.AutoEnterPassword.
+type PhoneUnlockPref struct {
+	AutoUnlock *bool `json:",omitempty"`
+	AutoEnter  *bool `json:",omitempty"`
+}
+
+// phoneAutoUnlock reports the switch for one phone, before the master
+// UnlockFromComputer switch is applied.
+func (s Settings) phoneAutoUnlock(id string) bool {
+	if p, ok := s.PhoneUnlock[id]; ok && p.AutoUnlock != nil {
+		return *p.AutoUnlock
+	}
+	return s.AutoUnlock
+}
+
+// phoneAutoEnter reports whether Pinky may type the saved passcode when
+// it unlocks this phone by itself.
+func (s Settings) phoneAutoEnter(id string) bool {
+	if p, ok := s.PhoneUnlock[id]; ok && p.AutoEnter != nil {
+		return *p.AutoEnter
+	}
+	return s.AutoEnterPassword
+}
+
+// autoUnlockOn reports whether Pinky may unlock this phone by itself.
+func (s Settings) autoUnlockOn(id string) bool {
+	return s.UnlockFromComputer && s.phoneAutoUnlock(id)
+}
+
+func (s *Settings) setPhoneAutoUnlock(id string, on bool) {
+	p := s.phoneUnlock(id)
+	p.AutoUnlock = boolPtr(on)
+	s.storePhoneUnlock(id, p)
+}
+
+func (s *Settings) setPhoneAutoEnter(id string, on bool) {
+	p := s.phoneUnlock(id)
+	p.AutoEnter = boolPtr(on)
+	s.storePhoneUnlock(id, p)
+}
+
+func (s *Settings) clearPhoneAutoUnlock(id string) {
+	p := s.phoneUnlock(id)
+	p.AutoUnlock = nil
+	s.storePhoneUnlock(id, p)
+}
+
+func (s *Settings) clearPhoneAutoEnter(id string) {
+	p := s.phoneUnlock(id)
+	p.AutoEnter = nil
+	s.storePhoneUnlock(id, p)
+}
+
+func (s *Settings) phoneUnlock(id string) PhoneUnlockPref {
+	if s.PhoneUnlock == nil {
+		return PhoneUnlockPref{}
+	}
+	return s.PhoneUnlock[id]
+}
+
+func (s *Settings) storePhoneUnlock(id string, p PhoneUnlockPref) {
+	if s.PhoneUnlock == nil {
+		s.PhoneUnlock = map[string]PhoneUnlockPref{}
+	}
+	if p.AutoUnlock == nil && p.AutoEnter == nil {
+		delete(s.PhoneUnlock, id)
+		if len(s.PhoneUnlock) == 0 {
+			s.PhoneUnlock = nil
+		}
+		return
+	}
+	s.PhoneUnlock[id] = p
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// PilotConfig is the pilot.Config of the settings.
+func (s Settings) PilotConfig() pilot.Config {
+	svc := s.pilotService()
+	if _, ok := pilot.ServiceByID(svc); !ok {
+		// A service this version does not know: the API of before.
+		s.PilotService = ""
+		svc = s.pilotService()
+	}
+	cfg := pilot.Config{
+		Service: svc, Model: s.pilotModel(svc), BaseURL: s.pilotURL(svc),
+		MaxSteps: s.PilotMaxSteps, MaxTime: time.Duration(s.PilotMaxMinutes) * time.Minute, MaxCost: s.PilotMaxCost,
+		NoMemory: s.PilotNoMemory,
+	}
+	return cfg.Normalize()
+}
+
+// pilotService is the service chosen, or the one the settings of before
+// there were services name.
+func (s Settings) pilotService() string {
+	if s.PilotService != "" {
+		return s.PilotService
+	}
+	url := s.PilotAnthropicURL
+	if s.PilotProvider == pilot.OpenAI {
+		url = s.PilotOpenAIURL
+	}
+	return pilot.ServiceFor(s.PilotProvider, url)
+}
+
+// pilotModel is the model chosen for a service: the one saved for it, else
+// the one saved for its API before there were services.
+func (s Settings) pilotModel(svc string) string {
+	if m, ok := s.PilotModels[svc]; ok {
+		return m
+	}
+	switch svc {
+	case pilot.Anthropic, pilot.CustomAnthropic:
+		return s.PilotAnthropicModel
+	case pilot.OpenAI, pilot.CustomOpenAI:
+		return s.PilotOpenAIModel
+	}
+	return ""
+}
+
+// pilotURL is the address chosen for a service, as pilotModel.
+func (s Settings) pilotURL(svc string) string {
+	if u, ok := s.PilotURLs[svc]; ok {
+		return u
+	}
+	switch svc {
+	case pilot.CustomAnthropic:
+		return s.PilotAnthropicURL
+	case pilot.CustomOpenAI:
+		return s.PilotOpenAIURL
+	}
+	return ""
+}
+
+// setPilotModel saves the model chosen for a service.
+func (s *Settings) setPilotModel(svc, model string) {
+	s.PilotModels = setIn(s.PilotModels, svc, model)
+}
+
+// setPilotURL saves the address chosen for a service.
+func (s *Settings) setPilotURL(svc, url string) {
+	s.PilotURLs = setIn(s.PilotURLs, svc, url)
+}
+
+// setIn sets m[k] in a copy of m, so that the settings reported before
+// keep theirs (clone).
+func setIn(m map[string]string, k, v string) map[string]string {
+	out := make(map[string]string, len(m)+1)
+	for mk, mv := range m {
+		out[mk] = mv
+	}
+	out[k] = v
+	return out
 }
 
 // DefaultRemoteAddr is where Pinky serves MCP over HTTP: this computer
@@ -162,11 +454,15 @@ func DefaultSettings() Settings {
 		BlockedApps: []BlockedApp{
 			{Name: "Northbank", Kind: "Banking"}, {Name: "Vaultly", Kind: "Passwords"}, {Name: "Coinpouch", Kind: "Wallet"},
 		},
-		UnlockFromComputer: true, HideCodes: true, KeepDays: 30, Record: true, RemoteAddr: DefaultRemoteAddr,
+		UnlockFromComputer: true, HideCodes: true, KeepDays: 30, Record: true, SmallerRecordings: true, RemoteAddr: DefaultRemoteAddr,
 		UsageStats:    usageStatsByDefault,
 		AutoUpdate:    true,
 		KeepAwakeAway: true,
 		IOSWiFi:       true,
+		StopADBOnQuit: true,
+		AskPinky:      true,
+		PilotProvider: pilot.Anthropic,
+		PilotMaxSteps: pilot.DefaultMaxSteps, PilotMaxMinutes: int(pilot.DefaultMaxTime / time.Minute), PilotMaxCost: pilot.DefaultMaxCost,
 	}
 }
 
@@ -206,6 +502,13 @@ type app struct {
 	sel       string // the selected phone, or allPhones
 	selShown  string // the selection the sidebar last scrolled into view
 
+	// unseen is true while the window being built isn't visible
+	// (hidden, minimized, or covered). Builds skip opening streams then,
+	// and the main window's sweep lets go of its mirrors so an unwatched
+	// iPhone can stop its stream and sleep.
+	unseen bool
+	hidAt  time.Time // when the main window last hid or minimized (mainHid)
+
 	mirrors map[string]*mirror
 	shots   map[string]*mg.Bitmap // approval screenshots by need ID
 	// An approval's screenshot shown larger: in viewer, a window beside
@@ -240,14 +543,24 @@ type app struct {
 	rm       removeState     // the Remove this phone dialog (removephone.go)
 	found    foundState      // phones found on Wi-Fi: Use and Ignore on their way (wifi.go)
 	toasts   []string
+	// lastInputDropToast rate-limits toasts when mirror input is dropped
+	// (offline / no frame / call queue full).
+	lastInputDropToast time.Time
 
 	// control is the banner above each phone's mirror as it shows, which
 	// changes between the person's gestures on the mirror (phone.go).
 	control map[string]controlText
 
+	// phoneWins are the phones' own windows, by phone, and winTop the
+	// phones whose window stays on top of other apps' (phonewindow.go).
+	phoneWins map[string]*phoneWin
+	winTop    map[string]bool
+
 	quitting  bool
 	focused   bool // the main window has the keyboard
 	shortcut  string
+	keys      string // the keys the desktop bound to the shortcut, where it binds them (Wayland): none when the person declined it
+	keysTold  bool   // the desktop told keys
 	videoErr  error
 	buildSeq  int
 	updating  atomic.Bool
@@ -256,8 +569,10 @@ type app struct {
 	setq      settingsQueue // settings on their way to the gateway
 	postHook  func(func())  // tests run posted functions themselves
 	shownOnce bool          // the main window has shown (Options.Hidden)
+	docked    bool          // a hidden-started app has its Dock icon (regularApp)
 
 	mediaCache map[string]*mediaEntry // step screenshots by media id
+	mediaSweep bool                   // a sweepMedia is due (mediaKeep)
 	previews   map[string]bool        // steps whose screenshot shows in a task card
 	agents     agentsState
 	always     alwaysState       // Settings › Safety › Always allowed
@@ -271,16 +586,29 @@ type app struct {
 	early   []func()     // posts made before that
 
 	pin       pinState       // PINs for unlocking from this computer
+	logs      logsState      // a phone's runtime log (devicelogs.go)
+	uw        uwState        // unlock without asking, per phone (unlockwindow.go)
 	t         telState       // usage statistics, crash reports and feedback
 	comp      companionState // the Android companion app, per phone
 	bg        bgState        // background displays, per phone
+	traffic   trafficState   // Read network traffic, per phone (traffic.go)
 	conn      connState      // iPhones: how Pinky connects, per phone
+	helper    helperState    // iPhones: installing the helper from the window (helper.go)
+	tasksTip  tasksTipState  // the card about tasks on the phone itself (phonetasks.go)
 	rec       recState       // task recordings in Activity
 	remote    remoteState    // Settings › Agents › Remote agents
+	link      linkState      // Settings › Agents › Pinky on another computer
+	webMirror webMirrorState // Settings › Phones › Web mirror
 	setup     setupState     // Settings › Agents › Connect an agent, and the sidebar's card
 	upd       updateState    // new versions of Pinky and the companion app
 	tn        tailnetState   // phones away from this computer's network, through Tailscale
 	phoneWiFi phoneWiFiState // phones without Wireless debugging moved to Wi-Fi (wifiswitch.go)
+	ask       askState       // Ask Pinky: the box at the top of Tasks, and its settings (ask.go)
+	sched     schedState     // Ask Pinky's scheduled tasks (schedules.go)
+	mem       memState       // Ask Pinky's notes, after a task and in its settings (memory.go)
+	rotate    rotateState    // Rotate in ⋯ under the mirror (rotate.go)
+
+	vit phoneVitalsState // phones' battery and storage (vitals.go)
 
 	awake   func(on bool) // keeps the computer awake while agent tasks run; tests replace it
 	awakeOn bool
@@ -290,6 +618,10 @@ type app struct {
 	awayAwakeOn bool
 	exportTo    func() (string, error) // where exports go; tests replace it
 	reveal      func(path string)      // shows an exported file; tests replace it
+	openPath    func(path string)      // opens a file in the default viewer; tests replace it
+	// openDialog is the system's open dialog (mygo.Dialog.Open) when nil;
+	// tests replace it.
+	openDialog func(mygo.OpenDialogOptions) ([]string, error)
 }
 
 // Run starts the client and returns when it quits. It owns the main
@@ -337,14 +669,17 @@ func newApp(api gateway.API, opt Options) *app {
 		callQueue:  map[string]chan func(){},
 		mediaCache: map[string]*mediaEntry{}, previews: map[string]bool{},
 		awake: keepAwake, awayAwake: keepAwakeAway, exportTo: exportFolder, reveal: revealFile,
+		openPath: func(path string) { _ = mygo.Shell.OpenPath(path) },
 	}
 	a.pin = pinState{saved: map[string]bool{}, asked: map[string]bool{}, unlocking: map[string]bool{}, later: map[string]bool{},
-		wrong: map[string]bool{}}
+		wrong: map[string]bool{}, autoTried: map[string]bool{}}
+	a.uw = uwState{busy: map[string]bool{}, want: map[string]bool{}, refused: map[string]bool{}}
 	a.comp = companionState{state: map[string]driver.CompanionState{}, checked: map[string]time.Time{},
-		loading: map[string]bool{}, installing: map[string]time.Time{}, err: map[string]string{}, later: map[string]bool{}}
+		loading: map[string]bool{}, installing: map[string]time.Time{}, err: map[string]string{}, failure: map[string]string{}, later: map[string]bool{}}
 	a.bg = bgState{on: map[string]bool{}, busy: map[string]bool{}, phone: map[string]string{}}
 	a.rec = recState{views: map[string]*recEntry{}}
 	a.control = map[string]controlText{}
+	a.phoneWins, a.winTop = map[string]*phoneWin{}, map[string]bool{}
 	if opt.Settings != nil {
 		a.settings = opt.Settings.clone()
 	} else {
@@ -377,16 +712,21 @@ func (a *app) ready() {
 	a.devices, a.tasks = a.api.Devices(), a.api.Tasks()
 	a.setNeeds(a.api.Needs())
 	a.setBackgrounds(a.readBackground(a.devices))
+	a.setTraffics(a.readTraffic(a.devices))
 	a.loaded = true
 	a.applySettings()
 	a.afterRefresh(true)
+	a.startSchedules()
 
 	a.main = mygo.NewWindow(mygo.WindowOptions{
 		Title: "Pinky", Width: 1280, Height: 820, MinWidth: 960, MinHeight: 620,
 		StateKey: "main", TitleBarStyle: mygo.TitleBarHidden, Hidden: a.opt.Hidden,
-		TrafficLightPosition: &mygo.Point{X: 18, Y: 17},
+		TrafficLightPosition: &mygo.Point{X: 18, Y: 19},
 		BackgroundColor:      "light-dark(#f7f7f8, #212125)",
-		Content:              mg.View(a.view),
+		// The sidebar shows the desktop through, blurred, on macOS and
+		// Windows 11 (Mica); elsewhere it is the wings' gray.
+		Vibrancy: mygo.VibrancySidebar,
+		Content:  mg.View(a.view),
 	})
 	a.postMu.Lock()
 	a.postWin = a.main
@@ -407,11 +747,11 @@ func (a *app) ready() {
 	})
 	// Hidden or minimized, the mirrors stop streaming; shown again, the
 	// view builds anew and opens them.
-	a.main.OnHide(a.closeMirrors)
-	a.main.OnMinimize(a.closeMirrors)
+	a.main.OnHide(a.mainHid)
+	a.main.OnMinimize(a.mainHid)
 	a.main.OnShow(a.main.Invalidate)
 	a.main.OnRestore(a.main.Invalidate)
-	a.main.OnFocus(func() { a.focused = true; a.syncPanel() })
+	a.main.OnFocus(func() { a.focused = true; a.regularApp(); a.syncPanel() })
 	a.main.OnBlur(func() { a.focused = false; a.syncPanel() })
 	a.focused = a.main.IsFocused()
 
@@ -443,6 +783,7 @@ func (a *app) ready() {
 
 func (a *app) shutdown() {
 	a.end()
+	a.stopSchedules()
 	a.setAwake(false)
 	a.setAwayAwake(false)
 	for id, m := range a.mirrors {
@@ -480,6 +821,11 @@ func (a *app) post(fn func()) {
 func (a *app) invalidate() {
 	for _, w := range []*mygo.Window{a.panel, a.flyout, a.viewer} {
 		if w != nil && !w.IsDestroyed() {
+			w.Invalidate()
+		}
+	}
+	for _, pw := range a.phoneWins {
+		if w := pw.win; w != nil && !w.IsDestroyed() {
 			w.Invalidate()
 		}
 	}
@@ -531,10 +877,11 @@ func (a *app) refresh(devs, tasks, needs bool) {
 	var d []gateway.DeviceView
 	var t []gateway.TaskView
 	var n []gateway.NeedView
-	var bg map[string]bool
+	var bg, tr map[string]bool
 	if devs {
 		d = a.api.Devices()
 		bg = a.readBackground(d)
+		tr = a.readTraffic(d)
 	}
 	if tasks {
 		t = a.api.Tasks()
@@ -544,8 +891,9 @@ func (a *app) refresh(devs, tasks, needs bool) {
 	}
 	a.post(func() {
 		if devs {
-			a.devices = d
+			a.devices = a.withRemotePhones(d)
 			a.setBackgrounds(bg)
+			a.setTraffics(tr)
 			for id := range a.pin.wrong {
 				if dv := a.device(id); dv != nil && dv.Status != gateway.DeviceLocked && dv.Status != gateway.DeviceNeedsYou {
 					delete(a.pin.wrong, id) // unlocked on the phone: the person may try again
@@ -580,6 +928,8 @@ func (a *app) afterRefresh(first bool) {
 		}
 	}
 	a.loadPINs()
+	a.considerAutoUnlock()
+	a.noteRefusedPINs()
 	a.setAwake(a.anyRunning())
 	a.setAwayAwake(a.settings.KeepAwakeAway && a.anyAway())
 	a.updateTray()
@@ -619,6 +969,7 @@ func (a *app) setAwake(on bool) {
 // them, at start; Settings passes each change the same way.
 func (a *app) applySettings() {
 	a.applyRecording(a.settings.Record)
+	a.applyRecordingSize(a.settings.SmallerRecordings)
 	a.applyRetention(a.settings.KeepDays)
 }
 
@@ -629,6 +980,12 @@ func (a *app) applySettings() {
 func (a *app) applyRecording(on bool) {
 	if rs, ok := a.api.(recordingSetter); ok {
 		a.setq.push("record", func() { rs.SetRecording(on) })
+	}
+}
+
+func (a *app) applyRecordingSize(smaller bool) {
+	if rs, ok := a.api.(recordingSizeSetter); ok {
+		a.setq.push("record-size", func() { rs.SetSmallerRecordings(smaller) })
 	}
 }
 
@@ -702,6 +1059,9 @@ func (a *app) setNeeds(n []gateway.NeedView) {
 	sort.SliceStable(n, func(i, j int) bool { return n[i].Created.Before(n[j].Created) })
 	// A handoff on a locked phone shows as one card, with the unlock
 	// button in it, rather than as a handoff and an unlock card.
+	// So does a handoff on a phone that waits for the person to do a step
+	// on it (the passcode before the helper starts): the agent asked for
+	// that step in its own words.
 	a.unlocks = map[string]bool{}
 	handoff := map[string]bool{}
 	for _, x := range n {
@@ -714,7 +1074,7 @@ func (a *app) setNeeds(n []gateway.NeedView) {
 	}
 	shown := n[:0:0]
 	for _, x := range n {
-		if x.Kind != gateway.NeedUnlock || !handoff[x.DeviceID] {
+		if (x.Kind != gateway.NeedUnlock && x.Kind != gateway.NeedSetup) || !handoff[x.DeviceID] {
 			shown = append(shown, x)
 		}
 	}
@@ -730,6 +1090,7 @@ func (a *app) setNeeds(n []gateway.NeedView) {
 	if asks != a.agents.asks {
 		a.agents.asks, a.agents.lastLoad = asks, time.Time{}
 	}
+	a.agents.cardsChanged(a.needs, n)
 	a.needs = n
 	live := map[string]bool{}
 	for _, x := range n {
@@ -787,11 +1148,11 @@ func (a *app) taskOf(deviceID string) *gateway.TaskView {
 }
 
 // approvals are the needs the floating panel shows: approvals and
-// handoffs, everything but unlocks.
+// handoffs, everything but unlocks and steps on the phone.
 func (a *app) approvals() []gateway.NeedView {
 	var out []gateway.NeedView
 	for _, n := range a.needs {
-		if n.Kind != gateway.NeedUnlock {
+		if inPanel(n) {
 			out = append(out, n)
 		}
 	}
@@ -833,7 +1194,18 @@ func (a *app) call(deviceID, what string, fn func() error) {
 	case q <- job:
 	default:
 		// The gateway stopped answering; drop rather than block the UI.
+		a.post(func() { a.toastInputDropped("too many inputs waiting") })
 	}
+}
+
+// toastInputDropped shows why mirror/control input was not sent, at most
+// once every two seconds so a held finger does not spam toasts.
+func (a *app) toastInputDropped(reason string) {
+	if time.Since(a.lastInputDropToast) < 2*time.Second {
+		return
+	}
+	a.lastInputDropToast = time.Now()
+	a.toasts = append(a.toasts, locales.ToastCouldNot(locales.MirrorCallTouch(), reason))
 }
 
 // --- actions ---
@@ -848,6 +1220,7 @@ func (a *app) selectPhone(id string) {
 }
 
 func (a *app) decide(n gateway.NeedView, d gateway.Decision, note string) {
+	a.agents.answered(n)
 	a.remember(n, d, note)
 	a.call(n.DeviceID, locales.CallAnswer(), func() error {
 		err := a.api.Decide(n.ID, d, note)
@@ -871,14 +1244,28 @@ func (a *app) handBack(id string) {
 	a.call(id, locales.CallHandBack(), func() error { return a.api.HandBack(id, "") })
 }
 
+// stop stops the task on a phone. Pinky's own agent stops after the
+// gateway's task: a task whose agent just goes away counts as done.
 func (a *app) stop(id string) {
-	a.call(id, locales.CallStop(), func() error { return a.api.Stop(id) })
+	a.call(id, locales.CallStop(), func() error {
+		err := a.api.Stop(id)
+		if a.opt.Pilot != nil {
+			a.opt.Pilot.Stop(id)
+		}
+		return err
+	})
 }
 
 // stopAll is the emergency stop, from the sidebar, the flyout and the
 // global shortcut.
 func (a *app) stopAll() {
-	a.call("", locales.CallStopAll(), a.api.StopAll)
+	a.call("", locales.CallStopAll(), func() error {
+		err := a.api.StopAll()
+		if a.opt.Pilot != nil {
+			a.opt.Pilot.StopAll()
+		}
+		return err
+	})
 }
 
 func (a *app) showMain() {
@@ -900,16 +1287,27 @@ func (a *app) openForNeed(n gateway.NeedView) {
 		return
 	}
 	a.selectPhone(n.DeviceID)
-	a.regularApp()
+	a.shownOnce = true
 	a.main.ShowInactive()
 }
 
-// regularApp gives a hidden-started app its Dock icon once a window shows.
+// regularApp gives a hidden-started app its Dock icon when the person
+// opens or focuses its window. On macOS that also makes it the active app,
+// whose front window takes the keyboard, so a window that opened by itself
+// (openForNeed) waits for the person to come to it.
 func (a *app) regularApp() {
-	if a.opt.Hidden && !a.shownOnce && runtime.GOOS == "darwin" {
+	if a.opt.Hidden && !a.docked && runtime.GOOS == "darwin" {
 		mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 	}
+	a.docked = true
 	a.shownOnce = true
+}
+
+// inPanel reports whether the floating panel shows a need: a card to
+// answer. An unlock card or a step on the phone (NeedSetup) is done at the
+// phone, so a click on its row or notification opens that phone instead.
+func inPanel(n gateway.NeedView) bool {
+	return n.Kind != gateway.NeedUnlock && n.Kind != gateway.NeedSetup
 }
 
 // openNeed brings the main window up at the phone a need is about.
@@ -939,7 +1337,7 @@ func (a *app) notify(n gateway.NeedView) {
 	}
 	nt := mygo.NewNotification(mygo.NotificationOptions{ID: n.ID, Group: "needs", Title: title, Subtitle: sub, Body: needDetail(n)})
 	nt.OnClick(func() {
-		if n.Kind != gateway.NeedUnlock {
+		if inPanel(n) {
 			a.showPanel(true)
 		} else {
 			a.openNeed(n.ID)
@@ -961,15 +1359,34 @@ func (a *app) registerShortcut() {
 	if acc == "" {
 		acc = "CmdOrCtrl+Alt+."
 	}
-	if err := mygo.GlobalShortcut.Register(acc, a.stopAll); err != nil {
+	opts := mygo.GlobalShortcutOptions{
+		// What the desktop calls the shortcut where it asks about it and
+		// in its settings.
+		Description: locales.SidebarStopAll(),
+		OnKeys: func(keys string) {
+			a.keys, a.keysTold = keys, true
+			if a.main != nil && !a.main.IsDestroyed() {
+				a.main.Invalidate()
+			}
+			a.invalidate()
+		},
+	}
+	if err := mygo.GlobalShortcut.RegisterWith(acc, opts, a.stopAll); err != nil {
 		log.Printf("pinky: global shortcut %s: %v", acc, err)
 		return
 	}
 	a.shortcut = acc
 }
 
-// shortcutLabel is how the sidebar and the flyout write the shortcut.
-func shortcutLabel() string {
+// shortcutLabel is how the sidebar and the flyout write the shortcut:
+// nothing when there is none, or when the desktop bound no keys to it.
+func (a *app) shortcutLabel() string {
+	if a.shortcut == "" {
+		return ""
+	}
+	if a.keysTold {
+		return a.keys
+	}
 	if runtime.GOOS == "darwin" {
 		return "⌥⌘."
 	}
@@ -1018,4 +1435,14 @@ func logf(format string, args ...any) {
 	if os.Getenv("PINKY_UI_DEBUG") != "" {
 		log.Printf(format, args...)
 	}
+}
+
+// logInfo writes one line to the app's log, when it has one: the log the
+// person's feedback carries, and the one whoever fixes a broken live
+// picture goes on. The chatty traces stay in logf, behind PINKY_UI_DEBUG.
+func (a *app) logInfo(msg string, args ...any) {
+	if a.opt.Log == nil {
+		return
+	}
+	a.opt.Log.Info(msg, args...)
 }

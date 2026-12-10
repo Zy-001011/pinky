@@ -1,8 +1,12 @@
 package ios
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"log/slog"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +14,7 @@ import (
 
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/driver/android/mdns"
+	"github.com/DIYgod/pinky/internal/driver/ios/netmux"
 	goios "github.com/danielpaulus/go-ios/ios"
 )
 
@@ -54,11 +59,11 @@ func TestLostPhone(t *testing.T) {
 	net := &fakeBonjour{}
 	browses := 0
 	w.lost.browseFn = func() (bonjourSource, error) { browses++; return net, nil }
-	w.lost.pairFn = func(udid string) (string, error) {
+	w.lost.pairFn = func(udid string) (netmux.PairInfo, error) {
 		if udid == "iphone" {
-			return "08:87:C7:2A:8A:DB", nil
+			return netmux.PairInfo{WiFiMAC: "08:87:C7:2A:8A:DB"}, nil
 		}
-		return "", errors.New("ReadPair failed with errorcode '22'")
+		return netmux.PairInfo{}, errors.New("ReadPair failed with errorcode '22'")
 	}
 	w.SetWiFi(true)
 	w.UseOverWiFi("iphone")
@@ -107,10 +112,123 @@ func TestLostPhone(t *testing.T) {
 	}
 }
 
+// TestLostPhonePrivateAddress: a phone on iOS 26.4 or later names its
+// instance after a private Wi-Fi address, which is not the one in the pair
+// record; the TXT record's tags for this computer still say it is the
+// phone, so it is lost, not off the network (#88). Tags for another
+// computer do not match it.
+func TestLostPhonePrivateAddress(t *testing.T) {
+	const hostID = "6A1C9B2E-3F4D-4E5A-8B7C-9D0E1F2A3B4C"
+	w := newWiFiProvider(entry("iphone", 7, "Network"))
+	w.lost.anyOS = true
+	bonjour := &fakeBonjour{}
+	w.lost.browseFn = func() (bonjourSource, error) { return bonjour, nil }
+	w.lost.pairFn = func(string) (netmux.PairInfo, error) {
+		return netmux.PairInfo{HostID: hostID, WiFiMAC: "08:87:c7:2a:8a:db"}, nil
+	}
+	advertise := func(host string) {
+		tag := netmux.AuthTag(host, "8F2D41A7")
+		bonjour.mu.Lock()
+		bonjour.services = []mdns.Service{{
+			Instance: "be:3f:0a:91:6c:25@fe80::bc3f:aff:fe91:6c25-supportsRP-26",
+			Type:     mobdevService,
+			TXT:      []string{"identifier=8F2D41A7", "authTag=" + base64.StdEncoding.EncodeToString(tag[:])},
+		}}
+		bonjour.mu.Unlock()
+	}
+	w.SetWiFi(true)
+	w.UseOverWiFi("iphone")
+	listed(t, w.Provider)
+
+	w.set() // usbmuxd lost it
+	advertise(hostID)
+	listed(t, w.Provider)
+	w.after(lostAfter)
+	if got := listed(t, w.Provider)["iphone"]; got.Setup != driver.SetupDeviceService || got.State != driver.StateNeedsSetup {
+		t.Fatalf("on the network with a private address: %+v; want lost", got)
+	}
+
+	// Another computer's record on the network: not this phone.
+	advertise("0B9E7D3C-1A2F-4C6E-9D8B-7A6F5E4D3C2B")
+	if got := listed(t, w.Provider); len(got) != 0 {
+		t.Fatalf("another computer's record: %+v", got)
+	}
+}
+
+// TestLostPhoneOwnHotspot: a phone usbmuxd does not list, whose record
+// names its address on its own Personal Hotspot (172.20.10.1) while this
+// Mac has an address on that network, and that no usbmuxd of Pinky's own
+// reaches there (none here: WiFiMux is off; TestHotspotMuxNoAnswer), is
+// listed as on its own hotspot after the same wait as a lost one, and
+// logged once (#235). With this Mac on another network, or the phone only
+// a client of a hotspot (another 172.20.10.x), it is lost as before.
+func TestLostPhoneOwnHotspot(t *testing.T) {
+	const instance = "08:87:c7:2a:8a:db@fe80::a87:c7ff:fe2a:8adb-supportsRP-26"
+	w := newWiFiProvider(entry("iphone", 7, "Network"))
+	var logs bytes.Buffer
+	w.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	w.lost.anyOS = true
+	bonjour := &fakeBonjour{}
+	w.lost.browseFn = func() (bonjourSource, error) { return bonjour, nil }
+	w.lost.pairFn = func(string) (netmux.PairInfo, error) { return netmux.PairInfo{WiFiMAC: "08:87:c7:2a:8a:db"}, nil }
+	addrs := func(list ...string) []netip.Addr {
+		var out []netip.Addr
+		for _, a := range list {
+			out = append(out, netip.MustParseAddr(a))
+		}
+		return out
+	}
+	local := addrs("127.0.0.1", "fe80::1c2b:3a4d:5e6f:7081", "172.20.10.3") // this Mac on the iPhone's hotspot
+	w.lost.localFn = func() []netip.Addr { return local }
+	advertise := func(list ...string) {
+		bonjour.mu.Lock()
+		bonjour.services = []mdns.Service{{Instance: instance, Type: mobdevService, Addrs: addrs(list...)}}
+		bonjour.mu.Unlock()
+	}
+	w.SetWiFi(true)
+	w.UseOverWiFi("iphone")
+	listed(t, w.Provider)
+
+	w.set() // usbmuxd does not list it
+	advertise("172.20.10.1", "fe80::a87:c7ff:fe2a:8adb")
+	if got := listed(t, w.Provider); len(got) != 0 {
+		t.Fatalf("at once: %+v", got)
+	}
+	w.after(lostAfter - time.Second)
+	if got := listed(t, w.Provider); len(got) != 0 {
+		t.Fatalf("before lostAfter: %+v", got)
+	}
+	w.after(time.Second)
+	got := listed(t, w.Provider)["iphone"]
+	if got.Setup != driver.SetupOwnHotspot || got.State != driver.StateNeedsSetup || got.Detail != ownHotspotDetail ||
+		got.Connection != "wifi" || got.Name != "iphone" {
+		t.Fatalf("on its own hotspot: %+v", got)
+	}
+	listed(t, w.Provider)
+	if n := strings.Count(logs.String(), "own Personal Hotspot"); n != 1 || !strings.Contains(logs.String(), "addr=172.20.10.1 local=172.20.10.3") {
+		t.Errorf("logged %d times, want once with the addresses: %s", n, logs.String())
+	}
+
+	// This Mac on another network: lost, as before.
+	local = addrs("127.0.0.1", "192.168.1.20")
+	if got := listed(t, w.Provider)["iphone"]; got.Setup != driver.SetupDeviceService || got.Detail != lostDetail {
+		t.Fatalf("this Mac on another network: %+v; want lost", got)
+	}
+
+	// The phone only a client of a hotspot this Mac is on too: lost, as
+	// before.
+	local = addrs("172.20.10.3")
+	advertise("172.20.10.5")
+	if got := listed(t, w.Provider)["iphone"]; got.Setup != driver.SetupDeviceService {
+		t.Fatalf("a hotspot's client: %+v; want lost", got)
+	}
+}
+
 // TestRestartDeviceService runs usbmuxd's restart through the system's
 // request for an administrator, and reads a declined one as canceled.
 func TestRestartDeviceService(t *testing.T) {
 	p := NewProvider()
+	p.quiet.path = t.TempDir() + "/pinky-usbmuxd" // not this computer's rule
 	var got []string
 	p.restartFn = func(_ context.Context, command, reason string) error {
 		got = append(got, command, reason)
@@ -141,7 +259,7 @@ func TestLostSearchPauses(t *testing.T) {
 	browses := 0
 	var last *fakeBonjour
 	w.lost.browseFn = func() (bonjourSource, error) { browses++; last = &fakeBonjour{}; return last, nil }
-	w.lost.pairFn = func(string) (string, error) { return "08:87:c7:2a:8a:db", nil }
+	w.lost.pairFn = func(string) (netmux.PairInfo, error) { return netmux.PairInfo{WiFiMAC: "08:87:c7:2a:8a:db"}, nil }
 	w.SetWiFi(true)
 	w.UseOverWiFi("iphone") // away from home: not on usbmuxd's list, not on the network
 	listed(t, w.Provider)
@@ -179,7 +297,7 @@ func TestUnpluggedPhone(t *testing.T) {
 		w.lost.anyOS = true
 		net := &fakeBonjour{}
 		w.lost.browseFn = func() (bonjourSource, error) { return net, nil }
-		w.lost.pairFn = func(string) (string, error) { return mac, nil }
+		w.lost.pairFn = func(string) (netmux.PairInfo, error) { return netmux.PairInfo{WiFiMAC: mac}, nil }
 		w.wifi.allowFn = conn
 		w.SetWiFi(true)
 		w.UseOverWiFi("iphone")

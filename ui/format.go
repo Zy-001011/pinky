@@ -7,14 +7,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/egoist/mygo/i18n"
 
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
+	"github.com/DIYgod/pinky/internal/remotepinky"
 )
 
 // How the client reads a step. The gateway writes steps in plain words;
@@ -158,17 +157,23 @@ func taskDuration(t gateway.TaskView, now time.Time) time.Duration {
 // connectionLine is the header's second line: "Android · USB".
 func connectionLine(d gateway.DeviceView) string {
 	kind := "Android"
-	if d.Info.Platform == driver.IOS {
+	switch d.Info.Platform {
+	case driver.IOS:
 		kind = "iPhone"
 		if strings.HasPrefix(d.Info.Model, "iPad") {
 			kind = "iPad"
 		}
+	case driver.Harmony:
+		kind = "HarmonyOS"
 	}
-	if lockedOnWiFi(d) || d.Status == gateway.DeviceConnecting {
+	if lockedOnWiFi(d) || d.Status == gateway.DeviceConnecting || d.Paused {
 		return kind + " · " + statusLine(d)
 	}
 	if d.Info.Virtual {
 		kind += " · " + virtualKind(d.Info.Platform)
+	}
+	if remotepinky.IsRemote(d.Info.ID) {
+		return kind + " · " + locales.LinkPinkyOnOther()
 	}
 	if d.Status == gateway.DeviceOffline || d.Info.State == driver.StateOffline {
 		return locales.ConnectionOffline(kind)
@@ -191,8 +196,11 @@ func connectionLine(d gateway.DeviceView) string {
 // osLine is the settings line: "Android 16 · USB".
 func osLine(d gateway.DeviceView) string {
 	kind := "Android"
-	if d.Info.Platform == driver.IOS {
+	switch d.Info.Platform {
+	case driver.IOS:
 		kind = "iOS"
+	case driver.Harmony:
+		kind = "HarmonyOS"
 	}
 	s := strings.TrimSpace(kind + " " + d.Info.OSVersion)
 	if lockedOnWiFi(d) {
@@ -224,20 +232,6 @@ func virtualKind(pf driver.Platform) string {
 		return locales.PhoneKindSimulator()
 	}
 	return locales.PhoneKindEmulator()
-}
-
-// lowerFirst lowers a sentence's first letter for use mid-sentence,
-// keeping acronyms such as "USB" as they are. It works on runes: text in
-// Chinese, Japanese or Russian keeps its first character whole.
-func lowerFirst(s string) string {
-	r, n := utf8.DecodeRuneInString(s)
-	if n == 0 || !unicode.IsUpper(r) {
-		return s
-	}
-	if next, _ := utf8.DecodeRuneInString(s[n:]); unicode.IsUpper(next) {
-		return s // an acronym
-	}
-	return string(unicode.ToLower(r)) + s[n:]
 }
 
 // dayLabel groups Activity by day.

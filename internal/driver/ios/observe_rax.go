@@ -48,8 +48,18 @@ const (
 )
 
 // raxRecheckFailures is how long a phone whose remoteAXService failed is
-// left on the inspector path before Observe tries the service again.
+// left on the inspector path before Observe tries the service again. On the
+// phone itself (tunnelOnly) there is no inspector to be left on: every read
+// tries again.
 const raxRecheckFailures = 30 * time.Second
+
+// tunnelOnly reports whether the device was opened over the tunnel alone
+// (OpenOverTunnel): Pinky runs on the phone itself, with no usbmuxd and so
+// no inspector.
+func (d *Device) tunnelOnly() bool {
+	l := d.cur()
+	return l != nil && l.tunnelOnly
+}
 
 // raxLimits bound one walk over remoteAXService.
 var raxLimits = walkLimits{MaxElements: 400, Budget: 4 * time.Second}
@@ -74,19 +84,23 @@ func (d *Device) walkLimits() walkLimits {
 
 // raxReady returns the remote accessibility session, connecting on first
 // use. A phone that refused it is asked again only after a while, so every
-// Observe on it does not pay for a failed connection.
+// Observe on it does not pay for a failed connection, except on the phone
+// itself (tunnelOnly), where nothing else can read the screen: there every
+// call asks again, and waits longer for the first answer.
+//
+// The dial holds raxDialMu, not svcMu: on the phone it may wait 15 s, and
+// the other services (screenshots, app lists, the lock) should not wait
+// behind it.
 func (d *Device) raxReady(ctx context.Context) (*raxSession, error) {
-	d.svcMu.Lock()
-	defer d.svcMu.Unlock()
-	if d.rax != nil {
-		if d.rax.alive() {
-			return d.rax, nil
-		}
-		d.rax.Close()
-		d.rax = nil
+	onPhone := d.tunnelOnly()
+	if s, err, ok := d.raxHeld(onPhone); ok {
+		return s, err
 	}
-	if d.raxErr != nil && time.Since(d.raxFailedAt) < raxRecheckFailures {
-		return nil, d.raxErr
+	d.raxDialMu.Lock()
+	defer d.raxDialMu.Unlock()
+	// Another call may have dialed meanwhile.
+	if s, err, ok := d.raxHeld(onPhone); ok {
+		return s, err
 	}
 	d.mu.Lock()
 	closed := d.closed
@@ -94,15 +108,55 @@ func (d *Device) raxReady(ctx context.Context) (*raxSession, error) {
 	if closed {
 		return nil, fmt.Errorf("device closed: %w", driver.ErrOffline)
 	}
-	s, err := dialRAX(ctx, d.l.entry)
+	wait := raxAnswerWait
+	if onPhone {
+		wait = raxAnswerWaitTunnel
+	}
+	start := time.Now()
+	s, err := dialRAX(ctx, d.link().entry, wait)
+	d.svcMu.Lock()
+	defer d.svcMu.Unlock()
 	if err != nil {
 		if ctx.Err() == nil {
 			d.raxErr, d.raxFailedAt = err, time.Now()
 		}
+		if onPhone {
+			d.log.Warn("iphone: remoteAXService did not connect", "device", d.info.ID,
+				"after", time.Since(start).Round(time.Millisecond), "err", err)
+		}
 		return nil, err
+	}
+	d.mu.Lock()
+	closed = d.closed
+	d.mu.Unlock()
+	if closed {
+		// Closed during the dial: Close did not see this session.
+		s.Close()
+		return nil, fmt.Errorf("device closed: %w", driver.ErrOffline)
+	}
+	if onPhone {
+		d.log.Info("iphone: remoteAXService connected", "device", d.info.ID, "in", time.Since(start).Round(time.Millisecond))
 	}
 	d.rax, d.raxErr = s, nil
 	return s, nil
+}
+
+// raxHeld is the session raxReady has, or the recent failure it repeats
+// without dialing; ok is false when it should dial.
+func (d *Device) raxHeld(onPhone bool) (s *raxSession, err error, ok bool) {
+	d.svcMu.Lock()
+	defer d.svcMu.Unlock()
+	if d.rax != nil {
+		if d.rax.alive() {
+			return d.rax, nil, true
+		}
+		d.rax.Close()
+		d.rax = nil
+	}
+	if d.raxErr != nil && !onPhone && time.Since(d.raxFailedAt) < raxRecheckFailures {
+		return nil, d.raxErr, true
+	}
+	return nil, nil, false
 }
 
 // observeRAX reads the screen through remoteAXService: every element with
@@ -134,6 +188,7 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 	var els []raxElement
 	var complete bool
 	var walkErr error
+	var treeAt time.Time // when the tree was in
 	walked := make(chan struct{})
 	go func() {
 		defer close(walked)
@@ -145,7 +200,8 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 			default:
 			}
 		})
-		st.Walk = time.Since(t)
+		treeAt = time.Now()
+		st.Walk = treeAt.Sub(t)
 		if pushed {
 			st.Source = "remoteax-push"
 		}
@@ -153,6 +209,7 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 	var lines []ocrLine
 	var ocrErr error
 	var shot image.Image // the screenshot, for what it does not show (capture.go)
+	var shotAt time.Time // when the picture was begun
 	var pictured sync.WaitGroup
 	var gate *captureGate
 	if opt.OCR {
@@ -162,6 +219,7 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 			go func() {
 				defer pictured.Done()
 				t := time.Now()
+				shotAt = t
 				png, pic, from, err := d.ocrPicture(ctx, opt)
 				st.Shot, st.ShotFrom = time.Since(t), from
 				if err != nil {
@@ -177,7 +235,7 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 					decoded <- decodeShot(png)
 				}()
 				t = time.Now()
-				lines, ocrErr = recognizeText(png, ocrOptions{Languages: ocrLanguages})
+				lines, ocrErr = d.readText(png)
 				st.OCR = time.Since(t)
 				shot = <-decoded
 			}()
@@ -234,11 +292,19 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 		Width: si.Width, Height: si.Height,
 		Orientation: orientationOf(si.Width, si.Height),
 		Locked:      locked,
+		Partial:     !st.Complete,
 		CapturedAt:  time.Now(),
 	}
-	s.App = d.screenApp(ctx, els, locked, func(format string, args ...any) {
+	var named bool
+	s.App, named = d.screenApp(ctx, els, locked, func(format string, args ...any) {
 		st.Trace = append(st.Trace, fmt.Sprintf(format, args...))
 	})
+	if web := hasWeb(els); web || st.Complete {
+		// A read that ended early (the app's own two or three elements
+		// before the phone stopped answering) does not tell that a page
+		// is gone.
+		d.noteReadWeb(web)
+	}
 	if gate != nil {
 		use := gate.late(s)
 		pictured.Wait()
@@ -248,10 +314,8 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 		}
 		st.OCRError = ocrErr
 	}
-	scale := si.Scale
-	if app.HasFrame && app.Frame.W > 0 {
-		scale = float64(si.Width) / app.Frame.W
-	}
+	scale := raxScale(app, si)
+	els = turnRaxFrames(els, si, scale)
 	frontApp, _ := d.appForPID(ctx, uint64(app.Object.PID))
 	frontSB := frontApp.ID == springBoard
 	d.noteFront(app.Object, frontSB)
@@ -267,7 +331,11 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 			d.overlayEvents(ctx, nil, scale, si.Width, si.Height) // forget the ones gone
 		}
 	}
-	s.Elements, s.Keyboard = raxScreenElements(els, scale, si.Width, si.Height, s.App.ID, covered...)
+	if shown, n := shownInPicture(els, scale, si.Width, si.Height, lines); n > 0 {
+		els = shown
+		st.Trace = append(st.Trace, fmt.Sprintf("%d elements the phone calls not visible are in the picture", n))
+	}
+	s.Elements, s.Keyboard, s.KeyboardFrame = raxScreenElements(els, scale, si.Width, si.Height, s.App.ID, covered...)
 	// Notifications over the app come first, as they are on top.
 	s.Elements = append(append(notes, s.Elements...), dialog...)
 	if asleepRead(ctx, s, d.ScreenOn) {
@@ -275,9 +343,16 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 		lines, shot = nil, nil // a dark screen
 		st.Trace = append(st.Trace, "the screen is off: read as locked")
 	}
+	// What a read that cannot tell the app may name (knownfront.go).
+	switch {
+	case s.Locked:
+		d.forgetFront(start)
+	case named:
+		d.knewFront(s.App, start)
+	}
 	if opt.OCR && len(lines) > 0 {
 		if top, kb := keyboardFromOCR(lines); kb {
-			s.Keyboard = true
+			noteOCRKeyboard(s, top)
 			kept := lines[:0:0]
 			for _, l := range lines {
 				if l.Y < top {
@@ -289,7 +364,18 @@ func (d *Device) observeRAX(ctx context.Context, opt driver.ObserveOptions, st *
 		s.Elements = append(s.Elements, ocrExtras(s.Elements, lines, si.Width, si.Height)...)
 	}
 	if shot != nil {
-		d.capture.mark(s, uncaptured(s.Elements, shot, lines, si.Width, si.Height))
+		// A picture begun before the tree was in may show an earlier
+		// screen, such as an app's launch screen (capture.go).
+		retook := false
+		found := uncapturedNow(s.Elements, shot, lines, si.Width, si.Height, shotAt.Before(treeAt), func() image.Image {
+			retook = true
+			return d.pictureNow(ctx, opt)
+		})
+		if retook {
+			st.Trace = append(st.Trace, fmt.Sprintf("the picture came %v before the tree and showed some elements blank: %d of them blank on a new picture",
+				treeAt.Sub(shotAt).Round(time.Millisecond), len(found)))
+		}
+		d.capture.mark(s, found)
 	} else {
 		d.capture.apply(s)
 	}
@@ -375,7 +461,27 @@ const (
 	// before it lists any element; a walk that finds none waits this long
 	// for the phone's push, then walks again.
 	raxEmptyWait = 1500 * time.Millisecond
+	// raxPushLate is how long after it arrived a push still answers for a
+	// walk that ended early (earlyWalk), whatever raxPushTrust says: a
+	// tree a few seconds old that has every element beats the start of
+	// one.
+	raxPushLate = 10 * time.Second
+	// raxRewalkWait is how long a walk that ended early, with no push to
+	// answer for it, waits before one more walk. Requests are slow while
+	// the phone builds a push, and quick again once it is done: on an
+	// iPhone 14 Pro a walk of about 100 elements took 0.9 s on a still
+	// screen and 3 to 4 s, the whole budget, while a push came.
+	raxRewalkWait = 1500 * time.Millisecond
 )
+
+// latePush reports whether the pushed tree t may answer for a walk of app
+// that ended early at now: it is of that app, its first tree came at least
+// raxPushAfter after the last input (so it does not show the screen before
+// that input), and it arrived within raxPushLate.
+func latePush(t *raxTree, app *axpObject, input, now time.Time) bool {
+	return t != nil && app != nil && len(t.els) > 0 && t.appPID == app.PID &&
+		t.start.After(input.Add(raxPushAfter)) && now.Sub(t.at) < raxPushLate
+}
 
 // raxTree returns the elements on screen: the tree the phone pushed after
 // Pinky's last input, while that is recent, else a walk. A walk right after
@@ -387,6 +493,16 @@ const (
 // the next input, and then describes the screen before it. onApp, when
 // set, learns the frontmost app as soon as the walk finds it, before the
 // tree.
+//
+// A walk that ends early (its budget ran out, or a request got no answer)
+// has only the first elements of the screen. That happens while the phone
+// builds a push: on a long list in a web view, an iPhone 14 Pro answered
+// each request in about 30 ms then, against 9 ms otherwise, and far slower
+// with the display stream and a recording running (2026-11-18: reads of 0
+// to 10 elements out of about 100 for half an hour). Then the latest push
+// answers when it may (latePush), which by then the trust rule above has
+// often given up on, since the slow first answer took the read past
+// raxPushTrust; else the walk is made once more after raxRewalkWait.
 func (d *Device) raxTree(ctx context.Context, rax *raxSession, trace *[]string, onApp func(*axpObject)) ([]raxElement, bool, bool, error) {
 	input := d.lastInputAt()
 	trusted := time.Since(input) < raxPushTrust
@@ -403,10 +519,58 @@ func (d *Device) raxTree(ctx context.Context, rax *raxSession, trace *[]string, 
 		}
 		apps <- app
 	})
+	// earlyWalk answers for a walk that has ended: as it is when it went
+	// through the whole screen, else from the latest push or one more walk.
+	earlyWalk := func(r walkResult, app *axpObject) ([]raxElement, bool, bool, error) {
+		if r.complete && r.err == nil {
+			return r.els, true, false, nil
+		}
+		if r.err == nil && len(r.els) >= d.walkLimits().MaxElements {
+			// Not early: the screen has more elements than a read takes.
+			return r.els, false, false, nil
+		}
+		usePush := func() []raxElement {
+			if t, _ := rax.pushed(); latePush(t, app, input, time.Now()) && len(t.els) > len(r.els) {
+				note("the walk ended early with %d elements; using the push of %d", len(r.els), len(t.els))
+				els, _ := rax.fill(t.els)
+				return els
+			}
+			return nil
+		}
+		if els := usePush(); els != nil {
+			return els, true, true, nil
+		}
+		if r.err != nil || !rax.alive() {
+			return r.els, false, false, r.err
+		}
+		note("the walk ended early with %d elements; walking again in %v", len(r.els), raxRewalkWait)
+		if err := sleepCtx(ctx, raxRewalkWait); err != nil {
+			return r.els, false, false, nil
+		}
+		if els := usePush(); els != nil {
+			return els, true, true, nil
+		}
+		select {
+		case r2 := <-walkDetached(ctx, rax, d.walkLimits(), &stop, nil):
+			note("second walk: %d elements, complete %v, err %v", len(r2.els), r2.complete, r2.err)
+			if r2.err == nil && (r2.complete || len(r2.els) > len(r.els)) {
+				return r2.els, r2.complete, false, nil
+			}
+		case <-ctx.Done():
+			stop.Store(true)
+		}
+		return r.els, false, false, nil
+	}
 	if !trusted {
 		select {
 		case r := <-walked:
-			return r.els, r.complete, false, r.err
+			var app *axpObject
+			select {
+			case app = <-apps:
+			default:
+			}
+			note("walk: %d elements, complete %v, err %v", len(r.els), r.complete, r.err)
+			return earlyWalk(r, app)
 		case <-ctx.Done():
 			stop.Store(true)
 			return nil, false, false, ctx.Err()
@@ -446,9 +610,15 @@ func (d *Device) raxTree(ctx context.Context, rax *raxSession, trace *[]string, 
 	for {
 		select {
 		case r := <-walked:
-			note("walk: %d elements, err %v", len(r.els), r.err)
+			note("walk: %d elements, complete %v, err %v", len(r.els), r.complete, r.err)
 			if r.err != nil || len(r.els) > 1 || rewalked {
-				return r.els, r.complete, false, r.err
+				if app == nil {
+					select {
+					case app = <-apps:
+					default:
+					}
+				}
+				return earlyWalk(r, app)
 			}
 			empty = time.After(raxEmptyWait)
 			walked = nil
@@ -513,10 +683,11 @@ func walkDetached(ctx context.Context, rax *raxSession, lim walkLimits, stop *at
 // widgets) cannot be placed and are left out, except those of web content
 // (Web), which a browser lists without a host and with frames in screen
 // points. A process whose elements are mostly single characters is the
-// on-screen keyboard: it only marks the keyboard as shown.
-func raxScreenElements(els []raxElement, scale float64, w, h int, appID string, covered ...screen.Rect) ([]screen.Element, bool) {
+// on-screen keyboard: it only marks the keyboard as shown. The keyboard's
+// frame is the box of its keys, empty when none could be placed.
+func raxScreenElements(els []raxElement, scale float64, w, h int, appID string, covered ...screen.Rect) ([]screen.Element, bool, screen.Rect) {
 	if len(els) == 0 {
-		return nil, false
+		return nil, false, screen.Rect{}
 	}
 	appPID := els[0].Object.PID
 	keyboard := false
@@ -600,7 +771,7 @@ func raxScreenElements(els []raxElement, scale float64, w, h int, appID string, 
 		}
 		out = append(out, screen.Element{
 			Role: role, Label: label, Bounds: r, States: states,
-			Source: screen.SourceTree, Path: paths[i], ID: e.Ident,
+			Source: screen.SourceTree, Path: paths[i], ID: e.Ident, Content: raxContent(e, role), Hint: raxHint(e, role),
 		})
 	}
 	var over []occluder
@@ -613,7 +784,7 @@ func raxScreenElements(els []raxElement, scale float64, w, h int, appID string, 
 	if tb, ok := tabBar(out, scale, w, h); ok {
 		over = append(over, tb)
 	}
-	return unoccluded(out, over, int(math.Round(minVisiblePoints*scale))), keyboard
+	return unoccluded(out, over, int(math.Round(minVisiblePoints*scale))), keyboard, kb
 }
 
 // An occluder is something drawn over the app's own elements: the keyboard,
@@ -871,6 +1042,34 @@ func raxRole(e raxElement, inTabBar bool) (string, []string) {
 		states = appendState(states, screen.StateDisabled)
 	}
 	return role, states
+}
+
+// raxContent is the text typed into a text field that raxLabel shows: its
+// value, unless that is its placeholder (an empty field on iOS 27 has its
+// placeholder as its value too), its label, or a password field's dots.
+func raxContent(e raxElement, role string) string {
+	if role != screen.RoleInput {
+		return ""
+	}
+	value := strings.TrimSpace(e.ValueText)
+	if value == "" {
+		value = strings.TrimSpace(e.Value)
+	}
+	if value == "" || value == strings.TrimSpace(e.Placeholder) || value == strings.TrimSpace(e.Label) ||
+		e.Type == xcSecureTextField || e.Traits&traitSecureText != 0 {
+		return ""
+	}
+	return value
+}
+
+// raxHint is a text field's placeholder, which names it to the policy
+// where raxLabel names it by its typed text (screen.Element.Hint): a field
+// with no label, such as a web page's password field that shows its text.
+func raxHint(e raxElement, role string) string {
+	if role != screen.RoleInput {
+		return ""
+	}
+	return strings.TrimSpace(e.Placeholder)
 }
 
 func appendState(states []string, s string) []string {

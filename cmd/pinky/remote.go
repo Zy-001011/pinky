@@ -13,6 +13,7 @@ import (
 
 	"github.com/DIYgod/pinky/internal/mcp"
 	"github.com/DIYgod/pinky/internal/tailnet"
+	"github.com/DIYgod/pinky/internal/webmirror"
 	"github.com/DIYgod/pinky/ui"
 )
 
@@ -25,15 +26,27 @@ type remoteAgents struct {
 	token string
 	log   *slog.Logger
 
-	mu   sync.Mutex
-	addr string
-	ln   net.Listener
-	srv  *http.Server
-	h    *mcp.HTTP
+	mu     sync.Mutex
+	addr   string
+	ln     net.Listener
+	srv    *http.Server
+	h      *mcp.HTTP
+	mirror *webmirror.Server
 }
 
 func newRemoteAgents(m *mcp.Server, token string, log *slog.Logger) *remoteAgents {
 	return &remoteAgents{mcp: m, token: token, log: log}
+}
+
+// AttachMirror hangs the official web mirror on this Remote agents HTTP
+// server, at /mirror/ws, once Set starts it.
+func (r *remoteAgents) AttachMirror(m *webmirror.Server) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mirror = m
+	if r.h != nil {
+		r.h.SetMirror(m)
+	}
 }
 
 // Set starts, moves or stops the HTTP endpoint.
@@ -57,6 +70,9 @@ func (r *remoteAgents) Set(on bool, addr string) error {
 	}
 	h := r.mcp.HTTP(r.token)
 	h.OwnNames = tailnetNames
+	if r.mirror != nil {
+		h.SetMirror(r.mirror)
+	}
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	r.addr, r.ln, r.srv, r.h = addr, ln, srv, h
 	go func() {

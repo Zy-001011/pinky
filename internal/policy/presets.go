@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -159,6 +160,63 @@ func (e *Engine) SetHideCodes(on bool) error {
 	return e.saveRulesLocked()
 }
 
+// VirtualCredentials reports whether agents may type credentials on
+// virtual phones (File.VirtualCredentials).
+func (e *Engine) VirtualCredentials() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.file.VirtualCredentials
+}
+
+// SetVirtualCredentials lets agents type credentials on virtual phones, or
+// not, and saves the rules file.
+func (e *Engine) SetVirtualCredentials(on bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.syncLocked(&e.rulesDisk); err != nil {
+		return err
+	}
+	if e.file.VirtualCredentials == on {
+		return nil
+	}
+	e.file.VirtualCredentials = on
+	return e.saveRulesLocked()
+}
+
+// PhoneCredentials reports whether agents may type credentials on phones,
+// with the person's approval (File.PhoneCredentials).
+func (e *Engine) PhoneCredentials() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.file.PhoneCredentials
+}
+
+// SetPhoneCredentials lets agents type credentials on phones, asking the
+// person, or not, and saves the rules file.
+func (e *Engine) SetPhoneCredentials(on bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.syncLocked(&e.rulesDisk); err != nil {
+		return err
+	}
+	if e.file.PhoneCredentials == on {
+		return nil
+	}
+	e.file.PhoneCredentials = on
+	return e.saveRulesLocked()
+}
+
+// CredentialTypingAllowed reports whether the credentials rule is lifted
+// outright for a phone: a virtual one, while VirtualCredentials is on. On
+// a phone it never is: PhoneCredentials makes typing into a field it can
+// name ask (Evaluate), and an app's hidden passcode keypad or a password
+// field beside an unknown focus stay refused.
+func (e *Engine) CredentialTypingAllowed(virtual bool) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return virtual && e.file.VirtualCredentials
+}
+
 // rulesHeader starts a saved rules file.
 const rulesHeader = `# Pinky policy rules. Settings writes this file; you may edit it too.
 # preset: 1 = payments, messages, deletions and other commits ask,
@@ -168,6 +226,10 @@ const rulesHeader = `# Pinky policy rules. Settings writes this file; you may ed
 # always_allow holds your "Always allow" answers to approvals: in that app,
 # those rules no longer ask (never a deny or read-only mode; not with preset
 # 3). Settings > Safety lists them.
+# virtual_credentials: true lets agents type passwords and one-time codes on
+# emulators and Simulators. phone_credentials: true lets them on phones, each
+# time asking you unless you always allow it in that app; never the phone's
+# own passcode.
 # The bundled defaults, with every field explained, are in Pinky's source:
 # internal/policy/defaults.yaml.
 
@@ -296,6 +358,14 @@ var ErrBlockedByRule = errors.New("blocked by a rule in rules.yaml that names th
 // SetAppBlocked blocks or unblocks an app for agents and saves apps.yaml.
 // app needs an ID, a Name or both. Unblocking an app that the bundled table
 // blocks (a banking app) adds it to apps.yaml's exclude list.
+//
+// An app with an ID is that app alone: unblocking it never unblocks, nor
+// hides from BlockedApps, another app that the table blocks and that only
+// shares its name ("Trust": Trust Bank's iPhone app and Trust Wallet's
+// Android app). Its name is excluded too only when the name alone is
+// blocked by the table, so that reads that know only the name agree. A
+// name the person typed is one entry for every app of that name, and goes
+// when a row it blocks is removed.
 func (e *Engine) SetAppBlocked(app screen.App, blocked bool) error {
 	app.ID, app.Name = clonePackage(strings.TrimSpace(app.ID)), strings.TrimSpace(app.Name)
 	if app.ID == "" && app.Name == "" {
@@ -312,9 +382,11 @@ func (e *Engine) SetAppBlocked(app screen.App, blocked bool) error {
 	}
 	entries := o.Add[CatBlocked]
 	entries.IDs = without(entries.IDs, app.ID)
-	entries.Names = without(entries.Names, app.Name)
-	o.Exclude = without(without(o.Exclude, app.ID), app.Name)
+	if app.ID == "" {
+		entries.Names = without(entries.Names, app.Name)
+	}
 	if blocked {
+		o.Exclude = without(without(o.Exclude, app.ID), app.Name)
 		if app.ID != "" {
 			entries.IDs = append(entries.IDs, app.ID)
 		} else {
@@ -324,15 +396,30 @@ func (e *Engine) SetAppBlocked(app screen.App, blocked bool) error {
 	o.Add[CatBlocked] = entries
 	e.setOverridesLocked(o)
 	if !blocked {
-		// Still blocked by the bundled table: exclude it there.
-		if rule, ok := e.blockedLocked(app); ok && rule != RuleBlocked {
-			// The table may list it by id and by name; exclude both.
-			for _, key := range []string{app.ID, app.Name} {
-				if key != "" {
-					o.Exclude = append(o.Exclude, key)
-				}
-			}
+		// Still blocked by a name the person typed, which Settings lists
+		// on the rows of the apps of that name: removing such a row
+		// removes that name, the person's own entry.
+		if rule, ok := e.blockedLocked(app); ok && rule == RuleBlocked && app.ID != "" && app.Name != "" &&
+			slices.ContainsFunc(entries.Names, func(n string) bool { return strings.EqualFold(n, app.Name) }) {
+			entries.Names = without(entries.Names, app.Name)
+			o.Add[CatBlocked] = entries
 			e.setOverridesLocked(o)
+		}
+		// Still blocked, by the bundled table: exclude the app by its id,
+		// which takes it out of every category whatever its name
+		// (Apps.Categories), so another app of that name stays blocked.
+		if _, ok := e.blockedLocked(app); ok && app.ID != "" {
+			o.Exclude = appendFold(o.Exclude, app.ID)
+			e.setOverridesLocked(o)
+		}
+		// The name alone still blocked by the table (it lists the app by
+		// name too, or the name says bank): exclude the name as well, for
+		// reads that know only the name.
+		if app.Name != "" {
+			if rule, ok := e.blockedLocked(screen.App{Name: app.Name}); ok && rule != RuleBlocked {
+				o.Exclude = appendFold(o.Exclude, app.Name)
+				e.setOverridesLocked(o)
+			}
 		}
 	}
 	rule, still := e.blockedLocked(app)
@@ -345,6 +432,16 @@ func (e *Engine) SetAppBlocked(app screen.App, blocked bool) error {
 		return fmt.Errorf("%w (%s)", ErrBlockedByRule, rule)
 	}
 	return nil
+}
+
+// appendFold appends s to list unless list has it already, without case.
+func appendFold(list []string, s string) []string {
+	for _, x := range list {
+		if strings.EqualFold(x, s) {
+			return list
+		}
+	}
+	return append(list, s)
 }
 
 func without(list []string, s string) []string {
@@ -372,6 +469,9 @@ func (e *Engine) setOverridesLocked(o AppOverrides) {
 
 // blockedLocked is Blocked with e.mu held.
 func (e *Engine) blockedLocked(app screen.App) (string, bool) {
+	if IsPinkyScreen(app) {
+		return RulePinkyApps, true
+	}
 	cats := e.apps.Categories(app)
 	for _, r := range e.rulesLocked() {
 		if r.Decision == Deny && r.Match.appLevel() && r.matchesApp(app, cats) {

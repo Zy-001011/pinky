@@ -339,6 +339,79 @@ func screenHasCurrency(s *screen.Screen) bool {
 	return false
 }
 
+// sendWords are labels of a chat's send button, alone: a Latin label of
+// one of these words, or a CJK label of one of cjkSendLabels.
+var sendWords = words("send", "enviar", "envoyer", "senden", "absenden", "invia", "inviare", "отправить")
+
+var cjkSendLabels = []string{"发送", "傳送", "發送", "送信", "보내기", "전송"}
+
+// isSendLabel reports whether a label says only "send", in any supported
+// language: "Send", "发送", "送信". "Send money", "发送红包" or "Send
+// $20" say more, and are not.
+func isSendLabel(label string) bool {
+	if hasCJK(label) {
+		core := cjkCore(label)
+		for _, l := range cjkSendLabels {
+			if core == l {
+				return true
+			}
+		}
+		return false
+	}
+	ws := tokenize(label)
+	return len(ws) == 1 && sendWords[ws[0]]
+}
+
+// bareNumberRe matches a field's text that is a number alone, as a
+// wallet's amount field holds it ("0.5", "1,200").
+var bareNumberRe = regexp.MustCompile(`^[\s+\-]*\d[\d.,\s]*$`)
+
+// sendsChatMessage reports whether tapping t sends what a chat's composer
+// beside it holds, so that an amount elsewhere on the screen, as prices in
+// the chat's history, does not make the tap a payment (GitHub issue #132).
+// It stays a commit, which the person's rules for sending messages judge.
+//
+// It takes all of: a label that says only "send" (isSendLabel); an app
+// outside the finance and store categories; exactly one text field on the
+// screen that is not a search box, the composer, which is no password or
+// code field and sits on the button's row (sameRow); and no text field,
+// search boxes included, that holds or is named by an amount or holds a
+// number alone. It does not hold without bounds for the button and the
+// field. A wallet's "Send" below its amount field, or on a confirmation
+// page without a field, stays a payment. When unsure, the tap is a payment.
+func sendsChatMessage(t *screen.Element, s *screen.Screen, cats []string) bool {
+	if t == nil || s == nil || t.Bounds.Empty() || !isSendLabel(t.Label) ||
+		contains(cats, CatFinance) || contains(cats, CatStores) {
+		return false
+	}
+	composer := false
+	for i := range s.Elements {
+		e := &s.Elements[i]
+		if !isInput(e) {
+			continue
+		}
+		if hasCurrency(e.Label) || hasCurrency(e.Content) || bareNumberRe.MatchString(e.Content) {
+			return false
+		}
+		if IsSearchField(e) {
+			continue
+		}
+		if composer || IsCredentialField(e) || e.Bounds.Empty() || !sameRow(e.Bounds, t.Bounds) {
+			return false
+		}
+		composer = true
+	}
+	return composer
+}
+
+// sameRow reports whether a text field and a button sit on one row: their
+// vertical extents overlap, or are apart by at most half the button's
+// height, as a send button just below a composer's text inside one box.
+func sameRow(field, button screen.Rect) bool {
+	gap := button.H / 2
+	return field.Y < button.Y+button.H+gap && button.Y < field.Y+field.H+gap
+}
+
 var domainRe = regexp.MustCompile(`(?i)^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/?#]\S*)?$`)
 
 // looksLikeURL reports whether a link label is a web address.
@@ -361,14 +434,190 @@ func IsSearchField(e *screen.Element) bool {
 	return containsAny(text, searchWords)
 }
 
+// IsSearchBox reports whether a text field typed into is a search box:
+// target, the field, reads as one (IsSearchField) or sits where a search
+// box does (searchBoxByPlace), or, when the screen shows no field with
+// focus (target nil), the field is one the app draws itself and the
+// screen shows a search box at its top (impliedSearchBox).
+func IsSearchBox(target *screen.Element, s *screen.Screen) bool {
+	if target != nil {
+		return IsSearchField(target) || searchBoxByPlace(target, s)
+	}
+	return impliedSearchBox(s)
+}
+
+// searchBoxByPlace reports whether target, a text field that does not
+// name itself a search box, is one by where it sits. Pinduoduo's search
+// box shows only a suggested term ("羽绒服女冬季") in place of a hint, and
+// its resource id says nothing (GitHub issue #156). It takes all of:
+//
+//   - target is a text field, no password or code field, and holds no
+//     amount;
+//   - it is the only text field on the screen, search boxes aside: forms
+//     (an address, a payment, a sign-in) have more than one;
+//   - it is one line high and sits in the top quarter of the screen, where
+//     apps put their search box; a chat's or a comment's compose field
+//     sits at the bottom, above the keyboard;
+//   - on its row, a "Search" button or text ("搜索", "検索"), or a button
+//     whose resource id names search (a magnifier icon); or, anywhere on
+//     the screen, a search page's heading: "历史搜索", "Recent searches".
+//
+// A "Send" or "Post" button beside a field at the top does not count, nor
+// do search words in a message's text.
+func searchBoxByPlace(target *screen.Element, s *screen.Screen) bool {
+	if target == nil || s == nil || s.Height <= 0 || target.Bounds.Empty() || !isInput(target) ||
+		IsCredentialField(target) || hasCurrency(target.Label) || hasCurrency(target.Content) {
+		return false
+	}
+	b := target.Bounds
+	if b.Center().Y >= s.Height/4 || b.H*searchBoxMaxHeight > s.Height {
+		return false
+	}
+	signal := false
+	for i := range s.Elements {
+		e := &s.Elements[i]
+		if isInput(e) {
+			if sameElement(e, target) || IsSearchField(e) {
+				continue
+			}
+			return false
+		}
+		if e.Bounds.Empty() || sameElement(e, target) {
+			continue
+		}
+		if isSearchHeading(e.Label) ||
+			sameRow(b, e.Bounds) && !overlaps(b, e.Bounds) && isSearchButton(e) {
+			signal = true
+		}
+	}
+	return signal
+}
+
+// searchBoxMaxHeight bounds a one-line field: at most an eighth of the
+// screen's height.
+const searchBoxMaxHeight = 8
+
+// sameElement reports whether e is target, read from the same screen.
+func sameElement(e, target *screen.Element) bool {
+	if e.Ref != 0 && e.Ref == target.Ref {
+		return true
+	}
+	return e.Bounds == target.Bounds && e.Role == target.Role && e.Label == target.Label
+}
+
+// overlaps reports whether two rectangles share any area: a button inside
+// the field (a clear button) is not one beside it.
+func overlaps(a, b screen.Rect) bool {
+	return a.X < b.X+b.W && b.X < a.X+a.W && a.Y < b.Y+b.H && b.Y < a.Y+a.H
+}
+
+var cjkSearchLabels = []string{"搜索", "搜尋", "搜", "搜一搜", "检索", "検索", "검색"}
+
+var searchLabelWords = words("search", "find", "buscar", "rechercher", "suchen", "pesquisar", "cerca", "cercare",
+	"поиск", "найти", "искать")
+
+// searchHeadings head a search page's history and suggestions.
+var searchHeadings = []string{
+	"历史搜索", "搜索历史", "最近搜索", "搜索发现", "热门搜索", "大家都在搜", "猜你想搜",
+	"歷史搜尋", "搜尋紀錄", "最近搜尋", "熱門搜尋", "検索履歴", "最近の検索", "最近検索した項目", "최근 검색어",
+	"recent searches", "search history", "recent search", "popular searches", "trending searches",
+}
+
+// isSearchButton reports whether e, on a text field's row, searches: its
+// label says only "search" ("搜索", "Search"), or it is a button or image
+// without text of its own whose resource id names search (a magnifier).
+func isSearchButton(e *screen.Element) bool {
+	if isSearchLabel(e.Label) {
+		return true
+	}
+	if e.Role != screen.RoleButton && e.Role != screen.RoleImage {
+		return false
+	}
+	id := e.ID
+	if i := strings.LastIndex(id, "/"); i >= 0 {
+		id = id[i+1:]
+	}
+	if id == "" || (e.Label != "" && e.Label != id) {
+		return false
+	}
+	for _, w := range identifierWords(id) {
+		if searchLabelWords[strings.ToLower(w)] {
+			return true
+		}
+	}
+	return false
+}
+
+// isSearchLabel reports whether a label says only "search", in any
+// supported language. "搜索聊天记录" or "Search history" say more.
+func isSearchLabel(label string) bool {
+	if hasCJK(label) {
+		core := cjkCore(label)
+		for _, l := range cjkSearchLabels {
+			if core == l {
+				return true
+			}
+		}
+		return false
+	}
+	ws := tokenize(label)
+	return len(ws) == 1 && searchLabelWords[ws[0]]
+}
+
+// isSearchHeading reports whether a label is a search page's heading.
+func isSearchHeading(label string) bool {
+	l := strings.ToLower(strings.TrimSpace(label))
+	if hasCJK(l) {
+		l = cjkCore(l)
+	}
+	for _, h := range searchHeadings {
+		if hasCJK(h) {
+			h = cjkCore(h)
+		}
+		if l == h {
+			return true
+		}
+	}
+	return false
+}
+
+// impliedSearchBox reports whether the field that has focus, which s does
+// not show, is most likely the app's search box. Apps that draw their own
+// text field read as no field at all: Xianyu's search box, empty, is only
+// the text of its placeholder, "搜索宝贝/帖子/用户" (GitHub issue #76). It
+// takes all of: the keyboard up, so something takes text; no element that
+// reads as a text field, which could be the one with focus; and a search
+// box's placeholder or label, not a button, in the top quarter of the
+// screen, where apps put their search box. A chat's own compose field at
+// the bottom with a search button at the top does not count.
+func impliedSearchBox(s *screen.Screen) bool {
+	if s == nil || !s.Keyboard || s.Height <= 0 {
+		return false
+	}
+	found := false
+	for i := range s.Elements {
+		e := &s.Elements[i]
+		if e.Role == screen.RoleInput || e.Has(screen.StateEditable) || e.Has(screen.StateFocused) {
+			return false
+		}
+		if e.Role == screen.RoleButton || e.Role == screen.RoleLink || e.Bounds.Empty() {
+			continue
+		}
+		if c := e.Bounds.Center(); c.Y < s.Height/4 && IsSearchField(e) {
+			found = true
+		}
+	}
+	return found
+}
+
 // IsCredentialField reports whether typing into e would hand a password or a
 // one-time code to the agent.
 //
-// The label counts as people read it: a code word anywhere in it. The
-// identifier, which agents do not see, counts by whole words (see
-// identifierWords), since apps join words there: a note's body named
-// "footprintTextView" or "barcodeNotes" must not turn into a code field
-// for the "otp" or "code" inside a longer word (GitHub issue #47). A
+// The field's name (fieldName) counts as people read it: a code word
+// anywhere in it. The identifier, which agents do not see, counts by whole
+// words (see identifierWords), since apps join words there: a note's body
+// named "footprintTextView" or "barcodeNotes" must not turn into a code
+// field for the "otp" or "code" inside a longer word (GitHub issue #47). A
 // password word counts anywhere in both.
 func IsCredentialField(e *screen.Element) bool {
 	if e == nil {
@@ -377,7 +626,7 @@ func IsCredentialField(e *screen.Element) bool {
 	if e.Has(screen.StatePassword) {
 		return true
 	}
-	label, id := strings.ToLower(e.Label), strings.ToLower(e.ID)
+	label, id := strings.ToLower(fieldName(e)), strings.ToLower(e.ID)
 	if containsAny(label, passwordWords) || containsAny(id, passwordWords) {
 		return true
 	}
@@ -397,6 +646,35 @@ func IsCredentialField(e *screen.Element) bool {
 		}
 	}
 	return false
+}
+
+// fieldName is what a text field is called: its label without the text
+// typed into it (screen.Element.Content), or its hint where the text is all
+// of the label (Android), and without an identifier that stands in for a
+// missing label, which counts as an identifier instead.
+// What someone wrote says nothing about what the field is for: a message
+// that mentions "the code review", or an address bar showing a page about
+// codes, is no code field (GitHub issue #67).
+func fieldName(e *screen.Element) string {
+	name := e.Label
+	if c := e.Content; c != "" {
+		if name == c {
+			// A hint that is the field's text is no name either: a driver
+			// that falls back to the description may get the text there.
+			if name = e.Hint; name == c {
+				name = ""
+			}
+		} else if n, ok := strings.CutSuffix(name, ", "+c); ok {
+			name = n
+		}
+	}
+	// Android drivers label an unnamed field by the end of its resource id
+	// ("com.app:id/footprint_text" gives "footprint_text"), iOS by its
+	// identifier.
+	if id := e.ID; name != "" && id != "" && (name == id || strings.HasSuffix(id, "/"+name)) {
+		name = ""
+	}
+	return name
 }
 
 // identifierWords splits an identifier into lower-case words: at anything
@@ -534,6 +812,12 @@ func detect(in Input, cats []string) []Kind {
 		if t == nil || isInput(t) || t.Role == screen.RoleList || t.Role == screen.RoleTab {
 			break
 		}
+		// A long press on the home screen or in system UI opens a menu
+		// (an icon's, to rearrange or remove it; a notification's) and
+		// presses nothing: a "PayPal" or "支付宝" icon is no payment.
+		if in.LongPress && has(CatSystem) {
+			break
+		}
 		commit, money := commitParts(t)
 		if commit || (isAffirmative(label) && screenAsksCommit(in.Screen, t)) || isCommitIcon(t) {
 			add(Commit)
@@ -551,21 +835,24 @@ func detect(in Input, cats []string) []Kind {
 			add(ChangeSetting)
 		}
 		// A payment: a commit that moves money by itself, or any commit on
-		// a screen that shows an amount.
+		// a screen that shows an amount, but for a chat's send button,
+		// whose message an amount in the chat's history does not make one.
 		if (hasKind(kinds, Commit) || hasKind(kinds, InstallApp)) &&
-			(money || isMoneyIcon(t) || hasCurrency(label) || screenHasCurrency(in.Screen)) {
+			(money || isMoneyIcon(t) || hasCurrency(label) ||
+				(screenHasCurrency(in.Screen) && (hasKind(kinds, InstallApp) || !sendsChatMessage(t, in.Screen, cats)))) {
 			add(Payment)
 		}
 	case OpSwipe:
-		// Sliders such as "Slide to pay", also by their id ("slide_to_pay");
-		// a list that scrolls is no slider.
-		if t == nil {
+		// Sliders such as "Slide to pay", also by their id ("slide_to_pay").
+		// Only a slider commits by a swipe: a swipe that starts on anything
+		// else, a list or a button in it ("删除订单" in an order list),
+		// scrolls.
+		if t == nil || !slidesAlong(t, in.Move) {
 			break
 		}
-		slider := !t.Has(screen.StateScrollable) && t.Role != screen.RoleList
-		if commit, money := commitParts(t); commit || (slider && isCommitIcon(t)) {
+		if commit, money := commitParts(t); commit || isCommitIcon(t) {
 			add(Commit)
-			if money || (slider && isMoneyIcon(t)) || hasCurrency(label) || screenHasCurrency(in.Screen) {
+			if money || isMoneyIcon(t) || hasCurrency(label) || screenHasCurrency(in.Screen) {
 				add(Payment)
 			}
 		}
@@ -588,6 +875,32 @@ func detect(in Input, cats []string) []Kind {
 		}
 	}
 	return kinds
+}
+
+// slidesAlong reports whether a swipe that moves the finger by move,
+// starting on t, may slide t as a slider. It may unless t scrolls, is a
+// list, or the swipe scrolls across it: t is wider than it is tall, and
+// the swipe moves along its width less than a third of what it moves up
+// or down, as when an order list is scrolled from a button in a row
+// ("删除订单"). A diagonal swipe on "Slide to pay" still drags its knob,
+// and a sideways swipe on an element taller than it is wide may be a full
+// swipe on a row's revealed "删除" action, so both may slide. An element
+// without bounds, or a swipe without a known move, may be a slider.
+func slidesAlong(t *screen.Element, move screen.Point) bool {
+	if t.Has(screen.StateScrollable) || t.Role == screen.RoleList {
+		return false
+	}
+	if t.Bounds.Empty() || (move.X == 0 && move.Y == 0) {
+		return true
+	}
+	return !(t.Bounds.W > t.Bounds.H && 3*abs(move.X) < abs(move.Y))
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
 
 func hasKind(ks []Kind, k Kind) bool {

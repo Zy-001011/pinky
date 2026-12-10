@@ -16,9 +16,11 @@ import (
 // timeout and lock apply between steps and tasks. Before an agent's call
 // reads or acts on the phone's screen, the gateway wakes it (driver.Waker);
 // a locked phone then shows its lock screen, and the agent gets
-// device_locked as before. Unlocking from the computer (decision 5) enters
-// the saved PIN through driver.Unlocker, only when the person asks in the
-// client, and leaves a step in the task's history, never the PIN.
+// device_locked as before, unless the person opened an unlock window for
+// the phone (unlockwindow.go). Unlocking from the computer (decision 5)
+// enters the saved PIN through driver.Unlocker only when the person asks in
+// the client, or confirmed such a window once, and leaves a step in the
+// task's history, never the PIN.
 
 // wakeFresh is how long a wake counts: the shortest screen timeouts are 15
 // s (Android) and 30 s (iOS), so a phone woken this recently is still on
@@ -48,6 +50,7 @@ func (g *Gateway) wake(ctx context.Context, d *device) {
 	g.mu.Lock()
 	d.wokeAt = time.Now()
 	g.mu.Unlock()
+	g.setScreenOff(d, false)
 }
 
 // unlockPINTimeout bounds getting the PIN, which waits for the person to
@@ -121,6 +124,10 @@ func (g *Gateway) Unlock(deviceID string) error {
 	g.recordUnlock(l, start, err)
 	if err != nil {
 		if errors.Is(err, driver.ErrLocked) {
+			// The PIN is wrong: an unlock window would only enter it again.
+			g.mu.Lock()
+			g.endWindowLocked(d.id, "the phone did not accept the PIN")
+			g.mu.Unlock()
 			g.setLocked(d, true)
 			// Both: the client words a wrong PIN by driver.ErrLocked.
 			return fmt.Errorf("%w: %w", ErrWrongPIN, driver.ErrLocked)
@@ -269,6 +276,119 @@ func (g *Gateway) lockedNow(ctx context.Context, dev driver.Device) (locked, kno
 	return s.Locked, true
 }
 
+// freshLockTimeout bounds the read of the lock state an action makes when
+// the gateway last saw the phone locked (unlockedNow). A variable for tests.
+var freshLockTimeout = 3 * time.Second
+
+// unlockedNow asks the phone whether it is still locked, for an action the
+// cached lock state would refuse, and clears that state when the phone
+// answers in time that it is unlocked. seq is d.lockSeq when the cache was
+// seen locked: if another lock state was recorded while the phone
+// answered, the cache stands, since nothing tells which came last. It
+// reports whether the cache was cleared; a read that fails or runs out of
+// time, or a phone that says it is locked, leaves the phone locked.
+func (g *Gateway) unlockedNow(l *lease, seq uint64) bool {
+	d := l.dev
+	dev := g.driverOf(d) // the phone's own screen, where its lock shows
+	if dev == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, freshLockTimeout)
+	defer cancel()
+	locked, known := g.lockedNow(ctx, dev)
+	if !known || locked {
+		return false
+	}
+	g.mu.Lock()
+	if d.lockSeq != seq || !d.locked {
+		g.mu.Unlock()
+		return false
+	}
+	g.setLockedLocked(d, false)
+	return true
+}
+
+// ReachLock brings up the phone's lock screen without typing a passcode,
+// through driver.ReachLocker. It does not read the saved PIN. A phone that
+// unlocks by itself (no passcode, or Face ID) is recorded as unlocked; a
+// passcode still required returns ErrPINNotEntered and types nothing.
+func (g *Gateway) ReachLock(deviceID string) error {
+	d, err := g.device(deviceID)
+	if err != nil {
+		return err
+	}
+	dev := g.driverOf(d)
+	if dev == nil {
+		return driver.ErrOffline
+	}
+	u, ok := dev.(driver.ReachLocker)
+	if !ok {
+		return fmt.Errorf("%w (%s cannot bring up the lock screen from the computer)", driver.ErrUnsupported, d.name())
+	}
+	ctx, cancel := context.WithTimeout(g.ctx, unlockTimeout)
+	defer cancel()
+	d.act.Lock()
+	g.mu.Lock()
+	g.inputLocked(d)
+	if l := d.lease; l == nil || l.bg == nil {
+		g.pauseVideoLocked(d)
+	}
+	l := d.lease
+	g.mu.Unlock()
+	if locked, known := g.lockedNow(ctx, dev); known && !locked {
+		d.act.Unlock()
+		g.log.Info("reach lock: the phone is already unlocked", "device", d.id)
+		g.setLocked(d, false)
+		g.answerUnlockHandoffs(d)
+		return nil
+	}
+	start := time.Now()
+	err = u.ReachLock(ctx)
+	d.act.Unlock()
+	g.recordReach(l, start, err)
+	if err != nil && !errors.Is(err, driver.ErrPINNotEntered) {
+		g.log.Info("reach lock", "device", d.id, "ok", false, "err", err.Error())
+		return err
+	}
+	g.checkLock(ctx, d)
+	if _, ok := dev.(driver.LockReporter); !ok {
+		g.readLock(ctx, d, dev)
+	}
+	g.mu.Lock()
+	unlocked := !d.locked
+	g.mu.Unlock()
+	if unlocked {
+		g.log.Info("reach lock", "device", d.id, "ok", true)
+		g.answerUnlockHandoffs(d)
+		return nil
+	}
+	g.log.Info("reach lock", "device", d.id, "ok", false, "passcode", true)
+	return err
+}
+
+// recordReach adds bringing up the lock screen to the task, if any. It
+// never mentions a passcode's value: none was read.
+func (g *Gateway) recordReach(l *lease, start time.Time, err error) {
+	if l == nil {
+		return
+	}
+	st := StepView{Text: "Brought up the lock screen", Status: string(StatusSettled), At: start, Elapsed: time.Since(start)}
+	switch {
+	case err == nil:
+		st.Text = "Unlocked from the computer without a passcode"
+	case errors.Is(err, driver.ErrPINNotEntered):
+		st.Text, st.Status = "Brought up the passcode screen without entering it", "pin_not_entered"
+	case err != nil:
+		st.Text, st.Status = "Could not bring up the lock screen", string(ErrInternal)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if l.ended {
+		return
+	}
+	g.addStepLocked(l.task, st, "", "")
+}
+
 // recordUnlock adds the unlock to the task running on the phone, if any.
 func (g *Gateway) recordUnlock(l *lease, start time.Time, err error) {
 	if l == nil {
@@ -301,4 +421,84 @@ func (g *Gateway) readLock(ctx context.Context, d *device, dev driver.Device) {
 		return
 	}
 	g.setLocked(d, s.Locked)
+}
+
+// A phone whose screen is off without a lock screen sends the mirror no
+// picture: an Android TV in standby (TVs have no lock screen), or a phone
+// whose lock waits a while after its screen goes off. Without a word the
+// mirror would look as if it were still connecting. While someone watches
+// an idle phone, the gateway reads its screen with the lock (pollLocks),
+// says "Screen off" for it, and the person wakes it from the client
+// (Wake). Pinky still never wakes a phone by itself when nobody asked.
+
+// checkScreen reads whether an idle, unlocked phone's own screen is off.
+func (g *Gateway) checkScreen(ctx context.Context, d *device) {
+	g.mu.Lock()
+	dev, skip := d.dev, d.locked || d.lease != nil || !d.online
+	g.mu.Unlock()
+	w, ok := dev.(driver.Waker)
+	if !ok || skip {
+		g.setScreenOff(d, false)
+		return
+	}
+	on, err := w.ScreenOn(ctx)
+	if err != nil {
+		if errors.Is(err, driver.ErrOffline) {
+			g.setOffline(d, "")
+		}
+		return
+	}
+	g.setScreenOff(d, !on)
+}
+
+// setScreenOff records whether the phone's screen is off and tells the
+// clients when that changed.
+func (g *Gateway) setScreenOff(d *device, off bool) {
+	g.mu.Lock()
+	if d.screenOff == off {
+		g.mu.Unlock()
+		return
+	}
+	d.screenOff = off
+	g.mu.Unlock()
+	g.emit(Event{Kind: EventDevices, DeviceID: d.id})
+}
+
+// wakeTimeout bounds the person's Wake: the drivers wait about 2 s for the
+// screen, after opening their session when it is not open yet.
+const wakeTimeout = 15 * time.Second
+
+// Wake implements API: it turns the phone's screen on, as the person asked
+// from the client. It never unlocks: a phone with a lock screen wakes to
+// it.
+func (g *Gateway) Wake(deviceID string) error {
+	d, err := g.device(deviceID)
+	if err != nil {
+		return err
+	}
+	dev := g.driverOf(d)
+	if dev == nil {
+		return driver.ErrOffline
+	}
+	w, ok := dev.(driver.Waker)
+	if !ok {
+		return fmt.Errorf("%s cannot turn its screen on from the computer: %w", d.name(), driver.ErrUnsupported)
+	}
+	ctx, cancel := context.WithTimeout(g.ctx, wakeTimeout)
+	defer cancel()
+	if err := w.Wake(ctx); err != nil {
+		if errors.Is(err, driver.ErrOffline) {
+			g.setOffline(d, "")
+		}
+		g.log.Info("wake from the computer", "device", d.id, "ok", false, "err", err.Error())
+		return err
+	}
+	g.log.Info("wake from the computer", "device", d.id, "ok", true)
+	g.mu.Lock()
+	d.wokeAt = time.Now()
+	g.mu.Unlock()
+	g.setScreenOff(d, false)
+	// A phone with a lock screen shows it now.
+	g.checkLock(ctx, d)
+	return nil
 }

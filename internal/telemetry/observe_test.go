@@ -242,7 +242,16 @@ func TestCountsAgentsAndPerson(t *testing.T) {
 	wg := WrapGateway(g, c)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go c.Observe(ctx, wg)
+	observed := make(chan struct{})
+	go func() {
+		c.Observe(ctx, wg)
+		close(observed)
+	}()
+	// Observe reads observeEvery: it is over before the interval goes back.
+	t.Cleanup(func() {
+		cancel()
+		<-observed
+	})
 
 	m := mcp.New(g, "test")
 	m.Use(c.MCPMiddleware())
@@ -351,8 +360,8 @@ func TestPlatformName(t *testing.T) {
 		{driver.Info{Platform: driver.IOS}, "ios"},
 		{driver.Info{Platform: driver.Android, Virtual: true}, "android_emulator"},
 		{driver.Info{Platform: driver.IOS, Virtual: true}, "ios_simulator"},
-		{driver.Info{Platform: "harmony"}, "other"},
-		{driver.Info{Platform: "harmony", Virtual: true}, "other"},
+		{driver.Info{Platform: driver.Harmony}, "harmony"},
+		{driver.Info{Platform: driver.Harmony, Virtual: true}, "other"},
 	} {
 		if got := platformName(c.info); got != c.want {
 			t.Errorf("platformName(%+v) = %q, want %q", c.info, got, c.want)

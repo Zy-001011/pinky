@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -99,6 +100,14 @@ func (s *addState) iphoneFollowed(a *app) (d *gateway.DeviceView, already bool) 
 			return d, true
 		}
 	}
+	// A phone already in the list that does not answer: show it on the
+	// plug-in step instead of keeping "Looking for your iPhone…".
+	for i := range a.devices {
+		d := &a.devices[i]
+		if d.Info.Platform == driver.IOS && d.Info.State == driver.StateOffline && !foundOnWiFi(*d) {
+			return d, false
+		}
+	}
 	return nil, false
 }
 
@@ -142,13 +151,14 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 	heading(c, locales.AddPhoneIPhoneTitle(), locales.AddPhoneIPhoneDetail())
 	a.foundBox(c)
 	// Which steps need the cable, while Pinky also uses iPhones over Wi-Fi.
-	wifi := a.settings.IOSWiFi
+	usbOnly := d != nil && usbOnlyIPhone(d.Info.OSVersion)
+	wifi := a.settings.IOSWiFi && !usbOnly
 	onWiFi := d != nil && d.Info.Connection == "wifi"
 
 	if d != nil && d.Info.Setup == driver.SetupUpdate {
-		mg.Column(c).Padding(16, 18).Radius(12).Background(p.amberTint).Border(1, p.amberLine).Gap(8).Role(mg.RoleStatus).Children(func() {
-			mg.Text(c, locales.AddPhoneIPhoneTooOldTitle(d.Info.Name)).FontSize(15).FontWeight(650)
-			mg.Text(c, locales.AddPhoneIPhoneTooOld(d.Info.OSVersion)).FontSize(13.5).TextColor(p.ink2)
+		mg.Column(c).Padding(sp4, 18).Radius(rCard).Background(p.amberTint).Border(1, p.amberLine).Gap(8).Role(mg.RoleStatus).Children(func() {
+			mg.Text(c, locales.AddPhoneIPhoneTooOldTitle(d.Info.Name)).FontSize(fsHeadline).FontWeight(fwSemibold)
+			mg.Text(c, locales.AddPhoneIPhoneTooOld(d.Info.OSVersion)).FontSize(fsSmall).TextColor(p.ink2)
 		})
 		return
 	}
@@ -197,6 +207,9 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 				return
 			}
 			guideWaiting(c, locales.AddPhoneLookingIPhone())
+			if s.afterHelper {
+				guideNote(c, locales.AddPhoneIPhoneAfterHelper())
+			}
 			// usbmuxd on Linux starts when an iPhone is plugged in; say
 			// how to start it if nothing shows up for a while.
 			if host.Missing == "usbmuxd_stopped" && time.Since(s.since) > 8*time.Second {
@@ -204,7 +217,7 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 			}
 		})
 		if cur > iphonePlug && d != nil {
-			mg.Text(c, strings.TrimSpace(locales.AddPhoneFoundIOS(d.Info.Name, d.Info.OSVersion))).FontSize(13).TextColor(p.ink2).Margin(-10, 0, 0, 36)
+			mg.Text(c, strings.TrimSpace(locales.AddPhoneFoundIOS(d.Info.Name, d.Info.OSVersion))).FontSize(fsSmall).TextColor(p.ink2).Margin(-10, 0, 0, 36)
 		}
 		row(iphoneTrust, locales.AddPhoneIPhoneStepTrust(), func() {
 			if d != nil && d.Info.Setup == driver.SetupTrustRecord {
@@ -243,7 +256,11 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 			}
 		})
 		row(iphonePrepare, locales.AddPhoneIPhoneStepPrepare(), func() {
-			guideText(c, locales.AddPhoneIPhoneStepPrepareDetail())
+			if usbOnly {
+				guideText(c, locales.LegacyWDAUSB())
+			} else {
+				guideText(c, locales.AddPhoneIPhoneStepPrepareDetail())
+			}
 			switch d.Info.Setup {
 			case driver.SetupPreparing:
 				guideWaiting(c, locales.AddPhoneIPhoneStepPreparing())
@@ -251,6 +268,11 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 				// macOS's device service lost it on Wi-Fi (wifi.go).
 				guideProblem(c, locales.LostTitle(d.Info.Name), locales.LostDetail(d.Info.Name))
 				a.restartControls(c, *d, false)
+			case driver.SetupOwnHotspot:
+				// This Mac is on the phone's own Personal Hotspot, where
+				// the device service does not reach it, and a restart does
+				// not help (wifi.go).
+				guideProblem(c, locales.LostHotspotTitle(d.Info.Name), locales.LostHotspotDetail(d.Info.Name))
 			case driver.SetupUnlock:
 				if lockedOnWiFi(*d) {
 					// Pinky connects to it over Wi-Fi once it is unlocked.
@@ -258,6 +280,12 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 				} else {
 					guideProblem(c, locales.AddPhoneIPhoneStepUnlock(), "")
 				}
+			case driver.SetupMediaInUse:
+				// An app holds the camera or microphone: nothing to set
+				// up, and Pinky connects once it lets go.
+				title, text, note := setupWords(*d, d.Info.Setup, a.canInstallHelper())
+				guideProblem(c, title, text)
+				guideWaiting(c, note)
 			case driver.SetupPasscode:
 				// Driven through the helper, which iOS lets control the
 				// phone only once its passcode is entered.
@@ -270,7 +298,22 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 						a.chooseConnection()
 					}
 				})
+			case driver.SetupWDAUSB, driver.SetupWDAExternal:
+				title, text, _ := setupWords(*d, d.Info.Setup, a.canInstallHelper())
+				guideProblem(c, title, text)
+				if d.Info.Setup == driver.SetupWDAExternal {
+					mg.Row(c).Children(func() {
+						if linkButton(c, locales.CheckHelperHow()).Clicked() {
+							openURL(c, legacyWDADocs, func(error) {})
+						}
+					})
+				}
 			case driver.SetupNoDiskImage:
+				if ios16(d.Info.OSVersion) {
+					guideProblem(c, locales.AddPhoneIPhoneNoImageTitle(), locales.AddPhoneIPhoneNoImageLegacy())
+					a.mirrorOffer(c, d.Info.OSVersion)
+					break
+				}
 				// Apple's image comes with Xcode; Pinky does not ship it.
 				if guideOS == "darwin" {
 					guideProblem(c, locales.AddPhoneIPhoneNoImageTitle(), locales.AddPhoneIPhoneNoImageMac())
@@ -285,11 +328,11 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 				}
 				// The person chose to offer a third-party copy too, after
 				// the official ways and only on a click.
-				a.mirrorOffer(c)
+				a.mirrorOffer(c, d.Info.OSVersion)
 			case driver.SetupDiskImageRefused:
 				// Apple will not sign the image on this computer: trying
 				// it again cannot help, a newer one can.
-				title, text, note := setupWords(*d, d.Info.Setup)
+				title, text, note := setupWords(*d, d.Info.Setup, a.canInstallHelper())
 				guideProblem(c, title, text)
 				if refusedNeedsXcode(d.Info.DiskImage) {
 					mg.Row(c).Children(func() {
@@ -302,19 +345,25 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 				// Apple refuses Xcode's image or one in Pinky's folder, only
 				// on a click.
 				if refusedOffersMirror(d.Info.DiskImage) {
-					a.mirrorOffer(c)
+					a.mirrorOffer(c, d.Info.OSVersion)
 				}
 				guideNote(c, note)
 			case driver.SetupInstallHelper:
 				// Driven through the helper, which is missing or ran out:
 				// nothing for Pinky to retry (checkup_iphone.go).
-				title, text, _ := setupWords(*d, d.Info.Setup)
-				guideProblem(c, title, text)
-				mg.Row(c).Children(func() {
-					if linkButton(c, locales.CheckHelperHow()).Clicked() {
-						openURL(c, helperLink(*d), func(error) {})
-					}
-				})
+				// On a Mac with Xcode, Pinky installs it from here.
+				title, text, _ := setupWords(*d, d.Info.Setup, a.canInstallHelper())
+				if !a.helperRunning(d.Info.ID) {
+					guideProblem(c, title, text)
+				}
+				again := !d.Info.HelperExpires.IsZero()
+				if !a.helperInstall(c, d.Info.ID, d.Info.Name, helperOpt{again: again, note: true}) {
+					mg.Row(c).Children(func() {
+						if linkButton(c, locales.CheckHelperHow()).Clicked() {
+							openURL(c, helperLink(*d), func(error) {})
+						}
+					})
+				}
 			default:
 				guideProblem(c, locales.AddPhoneIPhoneStuck(), d.Info.Detail)
 				guideNote(c, locales.AddPhoneIPhoneRetrying())
@@ -325,7 +374,7 @@ func (a *app) addIPhoneSteps(c *mg.Context) {
 	if cur == iphoneReady {
 		statusBox(c, func() {
 			dot(c, p.green, false)
-			mg.Text(c, locales.AddPhoneReady(d.Info.Name)).FontWeight(600)
+			mg.Text(c, locales.AddPhoneReady(d.Info.Name)).FontWeight(fwSemibold)
 		})
 		if already {
 			guideNote(c, locales.AddPhoneIPhoneAnother())
@@ -362,6 +411,16 @@ type diskImageDownloader interface {
 	DownloadDiskImage(ctx context.Context, progress func(done, total int64)) error
 }
 
+type legacyDiskImageDownloader interface {
+	LegacyDiskImageMirror(version string) (driver.DiskImageMirror, bool)
+	DownloadLegacyDiskImage(ctx context.Context, version string, progress func(done, total int64)) error
+}
+
+func parseIOSMajor(version string) int {
+	major, _ := strconv.Atoi(strings.SplitN(version, ".", 2)[0])
+	return major
+}
+
 // diskDownload is the download the person started from the steps.
 type diskDownload struct {
 	seq         int64
@@ -378,18 +437,25 @@ var dlSeq atomic.Int64
 // mirrorOffer offers the developer disk image from the third-party mirror:
 // where it comes from and that it is not Apple, a Download button, the
 // progress, and what to do when it fails.
-func (a *app) mirrorOffer(c *mg.Context) {
+func (a *app) mirrorOffer(c *mg.Context, version string) {
 	dl, ok := a.api.(diskImageDownloader)
 	if !ok {
 		return
 	}
 	m, ok := dl.DiskImageMirror()
+	legacy, legacyOK := a.api.(legacyDiskImageDownloader)
+	if parseIOSMajor(version) == 16 {
+		if !legacyOK {
+			return
+		}
+		m, ok = legacy.LegacyDiskImageMirror(version)
+	}
 	if !ok {
 		return
 	}
 	st := &a.add.dl
 	mg.Column(c).Gap(8).Margin(6, 0, 0, 0).Children(func() {
-		mg.Text(c, locales.AddPhoneIPhoneMirrorTitle()).FontSize(13.5).FontWeight(600)
+		mg.Text(c, locales.AddPhoneIPhoneMirrorTitle()).FontSize(fsBody).FontWeight(fwSemibold)
 		guideText(c, locales.AddPhoneIPhoneMirrorDetail(m.Name, m.Image, megabytes(m.Size)))
 		switch {
 		case st.running:
@@ -413,7 +479,7 @@ func (a *app) mirrorOffer(c *mg.Context) {
 			}
 			mg.Row(c).Children(func() {
 				if button(c, label, btnOpt{}).Clicked() {
-					a.downloadDiskImage(dl)
+					a.downloadDiskImage(dl, legacy, version)
 				}
 			})
 		}
@@ -422,13 +488,13 @@ func (a *app) mirrorOffer(c *mg.Context) {
 
 // downloadDiskImage downloads the image in the background, reporting its
 // progress a few times a second.
-func (a *app) downloadDiskImage(dl diskImageDownloader) {
+func (a *app) downloadDiskImage(dl diskImageDownloader, legacy legacyDiskImageDownloader, version string) {
 	st := &a.add.dl
 	seq := dlSeq.Add(1)
 	*st = diskDownload{seq: seq, running: true}
 	go func() {
 		var last time.Time
-		err := dl.DownloadDiskImage(a.ctx, func(done, total int64) {
+		progress := func(done, total int64) {
 			if now := time.Now(); now.Sub(last) >= 200*time.Millisecond || done == total {
 				last = now
 				a.post(func() {
@@ -437,7 +503,13 @@ func (a *app) downloadDiskImage(dl diskImageDownloader) {
 					}
 				})
 			}
-		})
+		}
+		var err error
+		if parseIOSMajor(version) == 16 {
+			err = legacy.DownloadLegacyDiskImage(a.ctx, version, progress)
+		} else {
+			err = dl.DownloadDiskImage(a.ctx, progress)
+		}
 		a.post(func() {
 			if st.seq == seq {
 				st.running, st.finished, st.err = false, err == nil, err

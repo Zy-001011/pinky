@@ -17,16 +17,17 @@ import (
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/driver/android"
 	"github.com/DIYgod/pinky/internal/driver/android/adb"
+	"github.com/DIYgod/pinky/internal/driver/harmony"
 	"github.com/DIYgod/pinky/internal/driver/ios"
 )
 
 // providerFactories builds the real device providers. The gateway itself
 // never branches on the platform.
-var providerFactories = platformFactories(true, true)
+var providerFactories = platformFactories(true, true, true)
 
 // platformFactories returns the providers for Android and for iOS, which
 // on a Mac has its Simulators too.
-func platformFactories(android, iOS bool) []func(log *slog.Logger) (driver.Provider, error) {
+func platformFactories(android, iOS, harmonyOS bool) []func(log *slog.Logger) (driver.Provider, error) {
 	var f []func(log *slog.Logger) (driver.Provider, error)
 	if android {
 		f = append(f, newAndroidProvider)
@@ -36,6 +37,9 @@ func platformFactories(android, iOS bool) []func(log *slog.Logger) (driver.Provi
 		if runtime.GOOS == "darwin" {
 			f = append(f, newSimProvider)
 		}
+	}
+	if harmonyOS {
+		f = append(f, newHarmonyProvider)
 	}
 	return f
 }
@@ -56,7 +60,7 @@ func newSimProvider(log *slog.Logger) (driver.Provider, error) {
 
 func newAndroidProvider(log *slog.Logger) (driver.Provider, error) {
 	var noADB sync.Once
-	var netFile, idFile string
+	var netFile, idFile, manualFile string
 	if dirs, err := api.DefaultDirs(); err == nil {
 		// The phones Pinky reaches over the network without Wireless
 		// debugging: moved to Wi-Fi, or away from home through Tailscale.
@@ -64,14 +68,19 @@ func newAndroidProvider(log *slog.Logger) (driver.Provider, error) {
 		// The marks Pinky left on its phones, to tell them over the
 		// network from a device that claims their names.
 		idFile = filepath.Join(dirs.Config, "phone-identities.json")
+		// The phones that ignore Pinky's change to their accessibility
+		// settings (vivo's OriginOS 6), where Pinky leaves on the service
+		// of Pinky on the phone that the person turned on.
+		manualFile = filepath.Join(dirs.Config, "companion-manual-phones.json")
 	}
 	// adb's own discovery stops seeing the network after the computer's
 	// network changes; the driver then reconnects the phones paired over
 	// Wi-Fi itself. Not while PINKY_DEVICES limits Pinky to some phones:
 	// the others belong to other tools.
 	reconnect := strings.TrimSpace(os.Getenv("PINKY_DEVICES")) == ""
+	client := &adb.Client{}
 	return android.NewProvider(android.Config{
-		Client: &adb.Client{},
+		Client: client,
 		// Pinky uses the adb server that runs, or starts one, with the
 		// adb of the Android SDK, Homebrew or PATH, else its own
 		// (adb.StartServer): at the first List, and whenever the server
@@ -100,7 +109,14 @@ func newAndroidProvider(log *slog.Logger) (driver.Provider, error) {
 			return nil
 		},
 		ReconnectWiFi: reconnect,
-		NetworkFile:   netFile,
+		// Another program's adb server, on another port, may hold a phone
+		// on a cable, which the server Pinky uses then never lists:
+		// CheckHost says which port (adb_other_server). Pinky leaves that
+		// server running.
+		OtherServers: client.OtherServers,
+		NetworkFile:  netFile,
+		// Known before the phone's first task, after a restart too.
+		CompanionManualFile: manualFile,
 		// A phone reached over the network must carry the mark Pinky left
 		// on it, so that a device on the network cannot pose as it.
 		VerifyWiFi:   true,
@@ -128,16 +144,32 @@ func newIOSProvider(log *slog.Logger) (driver.Provider, error) {
 	p.Only = onlyDevices()
 	// On Linux and Windows, Pinky finds iPhones on Wi-Fi itself: the
 	// system's usbmuxd lists them there not at all, or only while they are
-	// on a cable too.
+	// on a cable too. On macOS it does so only for an iPhone whose own
+	// Personal Hotspot the Mac is on, where Apple's usbmuxd does not reach
+	// it.
 	p.WiFiMux = true
 	if dirs, err := api.DefaultDirs(); err == nil {
 		// Where Pinky looks for Apple's developer disk image before Xcode's.
 		p.DiskImageDir = filepath.Join(dirs.Data, "DeveloperDiskImages")
+		// Where Pinky remembers the helper runners it started, to end one
+		// it left running after a crash.
+		p.RunDir = filepath.Join(dirs.Data, "HelperRuns")
+		// Where the window's Install the helper keeps WebDriverAgent's
+		// source and its log, as pinky helper install does.
+		p.HelperDir = filepath.Join(dirs.Data, "WebDriverAgent")
 	}
 	if c := p.CheckHost(); c.Missing != "" {
 		log.Info("iPhones need software this computer lacks", "missing", c.Missing, "detail", c.Detail)
 	}
 	return p, nil
+}
+
+func newHarmonyProvider(log *slog.Logger) (driver.Provider, error) {
+	return harmony.NewProvider(harmony.Config{
+		Logf: func(format string, args ...any) {
+			log.Debug(fmt.Sprintf(format, args...), "platform", "harmony")
+		},
+	}), nil
 }
 
 // realProviders returns the providers for real phones. A provider that
@@ -280,6 +312,32 @@ func (p *onlyProvider) Open(ctx context.Context, id string) (driver.Device, erro
 	return p.Provider.Open(ctx, id)
 }
 
+func (p *onlyProvider) CanInstallHelper() bool {
+	h, ok := p.Provider.(driver.HelperInstaller)
+	return ok && h.CanInstallHelper()
+}
+
+func (p *onlyProvider) InstallHelper(ctx context.Context, id, team string, progress func(driver.HelperStep)) error {
+	h, ok := p.Provider.(driver.HelperInstaller)
+	if !ok {
+		return driver.ErrUnsupported
+	}
+	if id == "" {
+		phones, err := p.List(ctx)
+		if err != nil {
+			return err
+		}
+		if len(phones) != 1 {
+			return &driver.HelperInstallError{Fix: driver.HelperFixPhone, Err: errors.New("connect one allowed iPhone or select it in Pinky")}
+		}
+		id = phones[0].ID
+	}
+	if !p.allowed(id) {
+		return driver.ErrNotFound
+	}
+	return h.InstallHelper(ctx, id, team, progress)
+}
+
 // onlyPairer is an onlyProvider whose provider pairs phones over Wi-Fi: it
 // keeps pairing available, and a phone the person pairs joins the phones
 // Pinky may use.
@@ -318,7 +376,7 @@ func (p *onlyPairer) ConnectWiFi(ctx context.Context, addr string) (driver.Info,
 	return info, err
 }
 
-// Tailnet, ConnectTailnet, Away and SetAway pass Tailscale on
+// Tailnet, ConnectTailnet, Away, SetAway and SetAwayAt pass Tailscale on
 // (driver.Tailnet); a phone connected through it joins the phones Pinky
 // may use, as a pairing does.
 func (p *onlyPairer) Tailnet(ctx context.Context) (driver.TailnetStatus, error) {
@@ -355,6 +413,14 @@ func (p *onlyPairer) SetAway(ctx context.Context, id string, on bool) (driver.Aw
 		return driver.Away{}, fmt.Errorf("tailscale: %w", driver.ErrUnsupported)
 	}
 	return t.SetAway(ctx, id, on)
+}
+
+func (p *onlyPairer) SetAwayAt(ctx context.Context, id, addr string) (driver.Away, error) {
+	t, ok := p.pairer.(driver.TailnetByHand)
+	if !ok || !p.allowed(id) {
+		return driver.Away{}, fmt.Errorf("tailscale: %w", driver.ErrUnsupported)
+	}
+	return t.SetAwayAt(ctx, id, addr)
 }
 
 // PhoneWiFi and SetPhoneWiFi pass the Wi-Fi switch for Android phones
@@ -420,6 +486,29 @@ func (p *onlyWiFi) Disconnect(ctx context.Context, id string) error {
 func (p *onlyWiFi) RestartDeviceService(ctx context.Context, reason string) error {
 	if r, ok := p.wifi.(driver.DeviceServiceRestarter); ok {
 		return r.RestartDeviceService(ctx, reason)
+	}
+	return fmt.Errorf("restarting the device service: %w", driver.ErrUnsupported)
+}
+
+// QuietRestart, AllowQuietRestart and RestartDeviceServiceQuietly pass on
+// restarts of usbmuxd without a password, when the provider can.
+func (p *onlyWiFi) QuietRestart() (supported, allowed bool) {
+	if q, ok := p.wifi.(driver.QuietDeviceServiceRestarter); ok {
+		return q.QuietRestart()
+	}
+	return false, false
+}
+
+func (p *onlyWiFi) AllowQuietRestart(ctx context.Context, on bool, reason string) error {
+	if q, ok := p.wifi.(driver.QuietDeviceServiceRestarter); ok {
+		return q.AllowQuietRestart(ctx, on, reason)
+	}
+	return fmt.Errorf("restarting the device service without a password: %w", driver.ErrUnsupported)
+}
+
+func (p *onlyWiFi) RestartDeviceServiceQuietly(ctx context.Context) error {
+	if q, ok := p.wifi.(driver.QuietDeviceServiceRestarter); ok {
+		return q.RestartDeviceServiceQuietly(ctx)
 	}
 	return fmt.Errorf("restarting the device service: %w", driver.ErrUnsupported)
 }

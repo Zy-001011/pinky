@@ -37,6 +37,41 @@ func TestMatchAppByID(t *testing.T) {
 	}
 }
 
+// GitHub issue #148: an iPhone in Portuguese names Settings "Ajustes" and
+// Photos "Fotos", and their bundle ids hold no English name. The English
+// names of iPhone system apps still find them; on Android, Settings is
+// still found through its package.
+func TestMatchIPhoneSystemAppsInEnglish(t *testing.T) {
+	apps := []driver.App{
+		{ID: "com.apple.Preferences", Name: "Ajustes", Aliases: []string{"Preferences"}, System: true},
+		{ID: "com.apple.mobileslideshow", Name: "Fotos", System: true},
+		{ID: "com.apple.mobiletimer", Name: "Relógio", System: true},
+		{ID: "com.apple.mobilecal", Name: "Calendário", System: true},
+		{ID: "com.apple.MobileSMS", Name: "Mensagens", System: true},
+		{ID: "com.apple.DocumentsApp", Name: "Arquivos", System: true},
+		{ID: "com.apple.shortcuts", Name: "Atalhos", System: true},
+	}
+	for q, want := range map[string]string{
+		"Settings":  "com.apple.Preferences",
+		"Photos":    "com.apple.mobileslideshow",
+		"Clock":     "com.apple.mobiletimer",
+		"Calendar":  "com.apple.mobilecal",
+		"Messages":  "com.apple.MobileSMS",
+		"Files":     "com.apple.DocumentsApp",
+		"Shortcuts": "com.apple.shortcuts",
+		"Ajustes":   "com.apple.Preferences",
+	} {
+		got, ok := matchApp(apps, q)
+		if !ok || got.ID != want {
+			t.Errorf("matchApp(%q) = %q, %v; want %q", q, got.ID, ok, want)
+		}
+	}
+	android := []driver.App{{ID: "com.android.settings", Name: "Configurações", System: true}}
+	if got, ok := matchApp(android, "Settings"); !ok || got.ID != "com.android.settings" {
+		t.Errorf("matchApp(Settings) on Android = %q, %v", got.ID, ok)
+	}
+}
+
 // A task app list with a name no installed app has (天气 for an English
 // Weather app) is pointed out on connect, and connecting again with the
 // same task takes the corrected list.
@@ -74,6 +109,10 @@ func TestFindAppDoesNotGuess(t *testing.T) {
 		{apps: []driver.App{weread, wechat}, q: "微信", want: "com.tencent.xin"},
 		{apps: []driver.App{weread, wechat}, q: "WeChat", want: "com.tencent.xin"},
 		{apps: []driver.App{weread, wechat}, q: "微信读书", want: "com.tencent.weread"},
+		// As the iPhone driver names it now: the home screen's name, the
+		// bundle's as an alias.
+		{apps: []driver.App{weread, {ID: "com.tencent.xin", Name: "微信", Aliases: []string{"WeChat"}}}, q: "WeChat", want: "com.tencent.xin"},
+		{apps: []driver.App{weread, {ID: "com.tencent.xin", Name: "微信", Aliases: []string{"WeChat"}}}, q: "微信", want: "com.tencent.xin"},
 		// Without the home screen's name: the well-known name.
 		{apps: []driver.App{weread, {ID: "com.tencent.xin", Name: "WeChat"}}, q: "微信", want: "com.tencent.xin"},
 		// Android: the label is 微信 already.
@@ -146,5 +185,30 @@ func TestTaskAppsDoNotGuess(t *testing.T) {
 	res = s2.Act(ctx, Call{}, Action{Tool: "launch", App: "微信"})
 	if res.Error != ErrNotFound || !strings.Contains(res.Message, "Similar: 微信读书 (com.tencent.weread)") {
 		t.Fatalf("launch: %s %s", res.Error, res.Message)
+	}
+}
+
+// phone_apps' query finds an iPhone app by its name as the home screen
+// shows it or by its bundle's own name, its alias (GitHub issue #7).
+func TestAppsQueryMatchesAliases(t *testing.T) {
+	ctx := context.Background()
+	base := demo.NewDevice("iphone", "iPhone 16 Pro", driver.IOS)
+	wechat := driver.App{ID: "com.tencent.xin", Name: "微信", Aliases: []string{"WeChat"}}
+	weread := driver.App{ID: "com.tencent.weread", Name: "微信读书"}
+	g := newDevGateway(t, base, &appsDev{base, []driver.App{weread, wechat}})
+	s := g.OpenSession(agent)
+	t.Cleanup(s.Close)
+	mustStatus(t, s.Connect(ctx, ConnectRequest{Task: "Look"}), StatusSettled)
+	for q, want := range map[string]string{"wechat": "com.tencent.xin", "微信": "com.tencent.weread,com.tencent.xin", "读书": "com.tencent.weread"} {
+		res := s.Apps(ctx, AppsRequest{Query: q})
+		mustStatus(t, res, StatusSettled)
+		var ids []string
+		for _, a := range res.Apps {
+			ids = append(ids, a.ID)
+		}
+		slices.Sort(ids)
+		if strings.Join(ids, ",") != want {
+			t.Errorf("query %q: %v, want %s", q, ids, want)
+		}
 	}
 }
