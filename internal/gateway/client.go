@@ -635,12 +635,15 @@ func (g *Gateway) Stream(ctx context.Context, deviceID string, opt driver.Stream
 }
 
 // Touch implements API. The person's input pauses the agent.
+// 30s covers a recorded mirror drag played back through WebDriverAgent
+// /actions; 10s was enough for a tap but timed out as "无法发送触摸…
+// context deadline exceeded" when WDA was slow or the gesture was long.
 func (g *Gateway) Touch(deviceID string, a driver.TouchAction, p screen.Point) error {
 	d, dev, err := g.personInput(deviceID)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(g.ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(g.ctx, 30*time.Second)
 	defer cancel()
 	if t, ok := dev.(driver.Toucher); ok {
 		return t.Touch(ctx, a, p)

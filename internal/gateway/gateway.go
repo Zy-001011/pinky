@@ -742,6 +742,13 @@ func (g *Gateway) updateDevice(p driver.Provider, info driver.Info) *device {
 	return nil
 }
 
+// openDeviceTimeout bounds opening a phone independently of the discovery
+// pass. Discovery itself uses a 30s context and waits for opens; sharing
+// that budget left Simulator WDA starts (often 20–60s, plus branding) cut
+// off mid-way, so the phone stayed on Connecting and the next pass tried
+// again forever.
+const openDeviceTimeout = 90 * time.Second
+
 func (g *Gateway) open(ctx context.Context, d *device, p driver.Provider) {
 	g.mu.Lock()
 	closing := d.closing
@@ -759,7 +766,11 @@ func (g *Gateway) open(ctx context.Context, d *device, p driver.Provider) {
 	g.mu.Lock()
 	listed := d.info.Connection // what it opens over (connectionOf)
 	g.mu.Unlock()
-	dev, err := p.Open(ctx, d.id)
+	// Do not use the discovery pass's short ctx: Simulator and first WDA
+	// starts need up to openDeviceTimeout, or the phone loops on Connecting.
+	octx, cancel := context.WithTimeout(g.ctx, openDeviceTimeout)
+	defer cancel()
+	dev, err := p.Open(octx, d.id)
 	g.mu.Lock()
 	d.opening = false
 	// Paused while it opened: what opened closes again (pause.go).

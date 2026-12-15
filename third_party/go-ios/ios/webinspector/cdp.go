@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,6 +25,11 @@ type CDPServer struct {
 	// disconnected client cannot leave NextEvent / the phone session stuck
 	// for the next DevTools connection.
 	sessionMu sync.Mutex
+	// sessionGen identifies the active page session. Ending a session CAS-
+	// clears it to 0 (or leaves a newer attach's id) so an abandoned
+	// forwardDeviceEvents goroutine stops calling NextEvent after the
+	// cleanup wait gives up.
+	sessionGen atomic.Uint64
 }
 
 type CDPTarget struct {
@@ -43,6 +49,7 @@ type cdpPageSession struct {
 	app       Application
 	page      Page
 	targetID  string
+	gen       uint64
 
 	writeMu sync.Mutex
 	sendMu  sync.Mutex
@@ -173,10 +180,15 @@ func (s *CDPServer) handlePageWebSocket(w http.ResponseWriter, r *http.Request) 
 
 	ctx, cancel := context.WithCancel(r.Context())
 	sessionID := strings.ToUpper(uuid.New().String())
+	gen := s.sessionGen.Add(1)
 	defer func() {
 		cancel()
 		_ = s.client.CloseInspectorSocket(sessionID, app, page)
 		_ = ws.Close()
+		// Clear this generation so an abandoned forwardDeviceEvents stops
+		// calling NextEvent after the cleanup wait gives up. A newer
+		// attach's Add(1) already moved the counter; CAS then no-ops.
+		s.sessionGen.CompareAndSwap(gen, 0)
 	}()
 
 	if err := s.client.SetupInspectorSocket(sessionID, app, page, false); err != nil {
@@ -196,6 +208,7 @@ func (s *CDPServer) handlePageWebSocket(w http.ResponseWriter, r *http.Request) 
 		page:      page,
 		targetID:  targetID,
 		pending:   make(map[int]chan map[string]any),
+		gen:       gen,
 	}
 	errCh := make(chan error, 2)
 	go func() {
@@ -208,9 +221,11 @@ func (s *CDPServer) handlePageWebSocket(w http.ResponseWriter, r *http.Request) 
 	// left owned by a zombie goroutine when the next client attaches.
 	<-errCh
 	cancel()
+	_ = s.client.CloseInspectorSocket(sessionID, app, page)
+	_ = ws.Close()
 	select {
 	case <-errCh:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 	}
 }
 
@@ -222,6 +237,9 @@ func (s *cdpPageSession) writeJSON(value any) error {
 
 func (s *cdpPageSession) forwardDeviceEvents(ctx context.Context) error {
 	for {
+		if s.gen != 0 && s.server.sessionGen.Load() != s.gen {
+			return context.Canceled
+		}
 		event, err := s.server.client.NextEvent(ctx)
 		if err != nil {
 			return err

@@ -421,7 +421,8 @@ type fakeWDA struct {
 	mu       sync.Mutex
 	sessions int
 	bodies   map[string][]string
-	expire   bool // the next session request fails as WDA does after a restart
+	expire       bool // the next session request fails as WDA does after a restart
+	actionsStall bool // the next /actions hits the caller's deadline once
 
 	// For reads.
 	app         string        // /wda/activeAppInfo's value
@@ -489,7 +490,17 @@ func (f *fakeWDA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST /session":
 		f.sessions++
 		fmt.Fprintf(w, `{"value":{"sessionId":"s%d","capabilities":{}},"sessionId":"s%d"}`, f.sessions, f.sessions)
-	case "POST /appium/settings", "POST /actions", "POST /wda/keys", "POST /wda/performIoHidEvent", "POST /element/E1/clear", "POST /url":
+	case "POST /actions":
+		// ServeHTTP already holds f.mu.
+		if f.actionsStall {
+			f.actionsStall = false
+			f.mu.Unlock()
+			<-r.Context().Done()
+			f.mu.Lock()
+			return
+		}
+		fmt.Fprint(w, `{"value":null}`)
+	case "POST /appium/settings", "POST /wda/keys", "POST /wda/performIoHidEvent", "POST /element/E1/clear", "POST /url":
 		fmt.Fprint(w, `{"value":null}`)
 	case "GET /wda/activeAppInfo":
 		fmt.Fprintf(w, `{"value":%s}`, f.app)
@@ -523,6 +534,10 @@ func (f *fakeWDA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprint(w, `{"value":{"ELEMENT":"E1"}}`)
 	default:
+		if r.Method == http.MethodDelete && strings.HasPrefix(path, "/session/") {
+			fmt.Fprint(w, `{"value":null}`)
+			return
+		}
 		w.WriteHeader(404)
 		fmt.Fprintf(w, `{"value":{"error":"unknown command","message":"%s"}}`, path)
 	}
@@ -589,6 +604,38 @@ func TestWDAClient(t *testing.T) {
 	}
 	if err := c.do(ctx, c.hc, http.MethodGet, "/element/active?none", nil, nil); !errors.As(err, &we) || we.Code != "no such element" {
 		t.Fatalf("no such element: %v", err)
+	}
+}
+
+func TestWDAClientRecoversActionsDeadline(t *testing.T) {
+	f := &fakeWDA{}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	c := newWDAURL(srv.URL, "")
+	ctx := context.Background()
+	if _, err := c.waitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// First gesture creates the session.
+	if err := c.gesture(ctx, []wdaPoint{{1, 2}}, 0, 10*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if f.sessions != 1 {
+		t.Fatalf("sessions %d after first tap", f.sessions)
+	}
+	f.mu.Lock()
+	f.actionsStall = true
+	f.mu.Unlock()
+	// A short deadline, as the gateway uses for mirror touches: WDA never
+	// answers, then do() must drop the session and succeed on a new one.
+	sctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	err := c.gesture(sctx, []wdaPoint{{3, 4}}, 0, 10*time.Millisecond)
+	cancel()
+	if err != nil {
+		t.Fatalf("recover from actions deadline: %v", err)
+	}
+	if f.sessions != 2 {
+		t.Fatalf("sessions %d, want 2 after deadline recovery", f.sessions)
 	}
 }
 

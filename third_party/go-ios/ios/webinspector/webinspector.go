@@ -409,6 +409,16 @@ func (c *Client) Evaluate(ctx context.Context, app Application, page Page, expre
 }
 
 func (c *Client) NextEvent(ctx context.Context) (map[string]any, error) {
+	// Prefer a cancelled session over delivering another event. After a
+	// DevTools client disconnects, cancel() races with a busy events
+	// queue: without this check, forwardDeviceEvents can keep draining
+	// forever, hold the CDP session lock past the cleanup wait, and leave
+	// the next /devtools attach with HTTP 409/502 until Pinky restarts.
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -417,7 +427,12 @@ func (c *Client) NextEvent(ctx context.Context) (map[string]any, error) {
 	case err := <-c.disabled:
 		return nil, err
 	case event := <-c.events:
-		return event, nil
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+			return event, nil
+		}
 	}
 }
 

@@ -241,10 +241,13 @@ func connectionOf(listed string, dev driver.Device) string {
 
 // connectWait is how long calls wait for a phone Pinky is opening: one
 // that dropped and is back, listed and shown as Connecting. An Android
-// phone opens in a second or two, an iPhone over Wi-Fi in a few. Before,
-// such calls got device_offline though the phone was back, which
-// TestOfflineAndReconnect ran into on Windows, where opening is slower.
-const connectWait = 20 * time.Second
+// phone opens in a second or two, an iPhone over Wi-Fi in a few. An iOS
+// Simulator's first WebDriverAgent start can take about a minute, matching
+// openDeviceTimeout; waiting only 20s made agents see device_offline while
+// the UI still said Connecting. Before, such calls got device_offline
+// though the phone was back, which TestOfflineAndReconnect ran into on
+// Windows, where opening is slower.
+const connectWait = 90 * time.Second
 
 // backBy is until when calls wait for a phone that is offline: while it
 // moves between its cable and Wi-Fi, or while Pinky opens it. The caller

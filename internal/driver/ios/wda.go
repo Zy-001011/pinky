@@ -184,6 +184,24 @@ func isSessionError(err error) bool {
 	return errors.As(err, &we) && (we.Code == "invalid session id" || strings.Contains(strings.ToLower(we.Message), "session does not exist"))
 }
 
+// isRecoverableSessionStall reports a timed-out session call: WDA still
+// has the session id, but /actions (or another long call) never answered.
+// The mirror then shows "无法发送触摸… context deadline exceeded". Clearing
+// the session and creating a new one unblocks the next gesture; a plain
+// invalid-session retry does not, because WDA never said the session was gone.
+func isRecoverableSessionStall(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "context deadline exceeded") ||
+		strings.Contains(msg, "client.timeout") ||
+		strings.Contains(msg, "timeout awaiting response")
+}
+
 // call sends one request. A nil body sends no body; out, when not nil,
 // receives the answer's "value".
 func (c *wdaClient) call(ctx context.Context, hc *http.Client, method, path string, body, out any) error {
@@ -397,15 +415,17 @@ func (c *wdaClient) setDepth(ctx context.Context, depth int) error {
 }
 
 // do runs a session request, starting a new session once when WDA lost its
-// own (it restarted).
+// own (it restarted) or when a long call such as /actions hit the caller's
+// deadline while the session id was still considered valid.
 func (c *wdaClient) do(ctx context.Context, hc *http.Client, method, path string, body, out any) error {
+	reqCtx := ctx
 	for attempt := 0; ; attempt++ {
-		sid, err := c.session(ctx)
+		sid, err := c.session(reqCtx)
 		if err != nil {
 			return err
 		}
-		err = c.call(ctx, hc, method, "/session/"+sid+path, body, out)
-		if err == nil || attempt > 0 || !isSessionError(err) {
+		err = c.call(reqCtx, hc, method, "/session/"+sid+path, body, out)
+		if err == nil || attempt > 0 || (!isSessionError(err) && !isRecoverableSessionStall(err)) {
 			return err
 		}
 		c.mu.Lock()
@@ -413,6 +433,20 @@ func (c *wdaClient) do(ctx context.Context, hc *http.Client, method, path string
 			c.sid = ""
 		}
 		c.mu.Unlock()
+		if isRecoverableSessionStall(err) {
+			// Drop the wedged session on the phone so createSession is not
+			// queued behind a stuck /actions.
+			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = c.send(dctx, c.hc, http.MethodDelete, "/session/"+sid, nil, nil)
+			cancel()
+			if ctx.Err() != nil {
+				// Mirror touches use a short gateway deadline; give one
+				// recovery attempt its own budget after that deadline fires.
+				var stop context.CancelFunc
+				reqCtx, stop = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer stop()
+			}
+		}
 	}
 }
 
