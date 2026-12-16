@@ -42,6 +42,9 @@ func (p *flipProvider) List(ctx context.Context) ([]driver.Info, error) {
 	return infos, err
 }
 
+func (p *flipProvider) SetWiFi(bool)        {}
+func (p *flipProvider) UseOverWiFi(string) {}
+
 func newFlipGateway(t *testing.T) (*Gateway, *flipProvider) {
 	t.Helper()
 	dev := demo.NewDevice("iphone", "iPhone", driver.IOS)
@@ -126,4 +129,39 @@ func TestUSBGoneStaysOnWiFi(t *testing.T) {
 		v, _ := viewOf(g, "iphone")
 		return v.Info.Connection == "wifi" && v.Status != DeviceOffline
 	})
+}
+
+// TestUSBDisconnectWaitsForWiFiEvenWithWhy: setOffline with why "the phone
+// disconnected" (the unlisted-past-grace path) must still arm dropWait when
+// Wi-Fi is on, so agents wait for a Network listing instead of failing at once.
+func TestUSBDisconnectWaitsForWiFiEvenWithWhy(t *testing.T) {
+	g, _ := newFlipGateway(t)
+	g.SetWiFi(true)
+	waitFor(t, "the iPhone online", func() bool {
+		v, ok := viewOf(g, "iphone")
+		return ok && v.Status == DeviceIdle && v.Info.Connection == "usb"
+	})
+	g.mu.Lock()
+	d := g.devices["iphone"]
+	if d == nil {
+		g.mu.Unlock()
+		t.Fatal("no iphone device")
+	}
+	g.known[d.id] = true
+	d.over = "usb"
+	g.mu.Unlock()
+
+	g.setOffline(d, "the phone disconnected")
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if d.online || d.dev != nil {
+		t.Fatalf("still online after setOffline: online=%v dev=%v", d.online, d.dev != nil)
+	}
+	if time.Now().After(d.moving) {
+		t.Fatalf("dropWait not armed: moving=%v (want in the future)", d.moving)
+	}
+	if d.offlineWhy != "the phone disconnected" {
+		t.Fatalf("offlineWhy=%q", d.offlineWhy)
+	}
 }

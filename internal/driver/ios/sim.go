@@ -553,7 +553,13 @@ func (p *SimProvider) Open(ctx context.Context, id string) (driver.Device, error
 	p.mu.Lock()
 	products := p.build.products
 	p.mu.Unlock()
-	p.brandBuild(ctx, x, products)
+	// Branding must not eat the open deadline: a slow codesign left WDA
+	// start with too little of the gateway's openDeviceTimeout, and the
+	// Simulator stayed on Connecting. The runner works without Pinky's
+	// name; brand with its own short budget.
+	bctx, bcancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	p.brandBuild(bctx, x, products)
+	bcancel()
 	run, err := startRun(x, products, id, filepath.Join(p.Dir, "runs"))
 	if err != nil {
 		if errors.Is(err, errBuildGone) {

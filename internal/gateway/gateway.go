@@ -871,19 +871,27 @@ func (g *Gateway) setOffline(d *device, why string) {
 		g.mu.Unlock()
 		return
 	}
+	over := d.over
+	if over == "" {
+		over = d.info.Connection
+	}
+	known := g.known[d.id]
+	_, hasWiFiFinder := d.provider.(driver.WiFiFinder)
 	dev := d.dev
 	d.dev = nil
 	d.online = false
 	d.offlineSince = time.Now()
 	if why != "" {
 		d.offlineWhy = why
-	} else if d.over == "usb" && g.wifiOn && g.known[d.id] && time.Now().After(d.moving) {
-		// The session dropped: on a phone the person uses over Wi-Fi too,
-		// most likely its cable was pulled, and it may be back on Wi-Fi in
-		// a moment (wifi.go).
-		if _, ok := d.provider.(driver.WiFiFinder); ok {
-			d.moving = time.Now().Add(dropWait)
-		}
+	}
+	// USB session gone: wait briefly for Wi-Fi when that setting is on, and
+	// ask for a discovery pass soon so a leftover Network listing (or the
+	// USB-loss fallback with the setting off) can take over. A non-empty
+	// why such as "the phone disconnected" used to skip this wait because
+	// why and the Wi-Fi backup shared one branch.
+	lookNetwork := over == "usb" && known && why != pausedWhy && time.Now().After(d.moving) && hasWiFiFinder
+	if lookNetwork && g.wifiOn {
+		d.moving = time.Now().Add(dropWait)
 	}
 	var closed chan struct{}
 	if dev != nil {
@@ -914,6 +922,9 @@ func (g *Gateway) setOffline(d *device, why string) {
 	g.log.Info("device offline", "device", d.id, "why", why)
 	g.emit(Event{Kind: EventDevices, DeviceID: d.id})
 	g.emit(Event{Kind: EventTasks, DeviceID: d.id})
+	if lookNetwork {
+		g.discoverSoon()
+	}
 }
 
 func (g *Gateway) expireOffline() {

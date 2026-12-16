@@ -520,6 +520,8 @@ const (
 	writeTimeout = 10 * time.Second
 	// idleTimeout is how long a page may send nothing after its hello; the
 	// page pings every 20 s (a hidden tab's timers may run once a minute).
+	// Successful picture writes also refresh the deadline (touchReadDeadline):
+	// under load the JS ping can arrive late even though the socket is live.
 	idleTimeout = 90 * time.Second
 	// maxConns is how many WebSockets may be open at once, hello or not.
 	maxConns = 16
@@ -530,6 +532,16 @@ const (
 	// state.
 	statusEvery = time.Second
 )
+
+// touchReadDeadline refreshes the viewer's read idle timer. The read loop
+// sets the same deadline around Receive; pump also calls this after a
+// picture is written so a loaded computer whose JS ping is late does not
+// drop a still-live /mirror/ws every idleTimeout.
+func touchReadDeadline(ws *websocket.Conn) {
+	if ws != nil {
+		ws.SetReadDeadline(time.Now().Add(idleTimeout))
+	}
+}
 
 // status is the phone's gateway.DeviceStatus, "" when it is gone.
 func (s *Server) status(device string) string {
@@ -723,6 +735,7 @@ func (s *Server) pump(ctx context.Context, ws *websocket.Conn, st driver.Stream,
 			if err := websocket.Message.Send(ws, frameMessage(p, chunk)); err != nil {
 				return err
 			}
+			touchReadDeadline(ws)
 		}
 	}
 }
@@ -791,6 +804,7 @@ func (s *Server) pumpPackets(ctx context.Context, ws *websocket.Conn, st driver.
 			if err := websocket.Message.Send(ws, packetMessage(p)); err != nil {
 				return err
 			}
+			touchReadDeadline(ws)
 		}
 	}
 }
