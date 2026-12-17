@@ -91,6 +91,19 @@ func (a *API) MediaPath(ctx context.Context, id string) (string, error) {
 	return path, nil
 }
 
+// Close removes the screenshots MediaPath wrote, with their temporary
+// folder. The tests, which make a fake each, and the demo call it when
+// they are done, or every fake that showed a screenshot would leave a
+// folder behind. The fake answers on afterwards, without those files.
+func (a *API) Close() {
+	a.mu.Lock()
+	dir := a.mediaDir
+	a.mu.Unlock()
+	if dir != "" {
+		os.RemoveAll(dir)
+	}
+}
+
 // halve scales a picture down by two, averaging each 2×2 block.
 func halve(src image.Image) image.Image {
 	b := src.Bounds()
@@ -171,6 +184,35 @@ func (a *API) WipeHistory(ctx context.Context) error {
 	a.mu.Unlock()
 	a.emit(gateway.Event{Kind: gateway.EventTasks})
 	return nil
+}
+
+// DeleteTasks deletes finished tasks, as the gateway's does: nothing, and
+// gateway.ErrTaskRunning, when one of them still runs.
+func (a *API) DeleteTasks(ctx context.Context, ids []string) error {
+	a.mu.Lock()
+	for _, t := range a.tasks {
+		if !t.removed && !isFinished(t.view.State) && slices.Contains(ids, t.view.ID) {
+			a.mu.Unlock()
+			return gateway.ErrTaskRunning
+		}
+	}
+	a.history = slices.DeleteFunc(a.history, func(t gateway.TaskView) bool { return slices.Contains(ids, t.ID) })
+	for _, t := range a.tasks {
+		if slices.Contains(ids, t.view.ID) {
+			t.removed = true
+		}
+	}
+	a.deleted = append(a.deleted, ids...)
+	a.mu.Unlock()
+	a.emit(gateway.Event{Kind: gateway.EventTasks})
+	return nil
+}
+
+// Deleted lists the tasks DeleteTasks deleted, for tests.
+func (a *API) Deleted() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.deleted)
 }
 
 // Exemptions lists the Always allow answers, as the gateway's does.

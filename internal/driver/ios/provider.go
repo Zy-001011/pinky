@@ -33,12 +33,24 @@ type Provider struct {
 	// (an iOS_DDI folder in it), looked in before Xcode's; "" for none.
 	DiskImageDir string
 
-	// WiFiMux lets the provider run a usbmuxd of its own on Linux and
-	// Windows, whose usbmuxd lists phones on Wi-Fi not at all or only while
-	// they are on a cable too, to find phones on Wi-Fi (netmux.go). Only the
-	// app's provider sets it: it points go-ios, for the whole process, at
-	// that usbmuxd, which then carries every connection to an iPhone.
+	// WiFiMux lets the provider run a usbmuxd of its own to find phones on
+	// Wi-Fi (netmux.go): on Linux and Windows, whose usbmuxd lists them there
+	// not at all or only while they are on a cable too, and on macOS for a
+	// phone whose own Personal Hotspot the Mac is on, where Apple's does not
+	// reach it. Only the app's provider sets it: it points go-ios, for the
+	// whole process, at that usbmuxd, which then carries every connection to
+	// an iPhone.
 	WiFiMux bool
+
+	// RunDir is where Pinky remembers the helper runners it started (see
+	// runRecords), so that it ends one it left after a crash; "" for
+	// nowhere.
+	RunDir string
+
+	// HelperDir is Pinky's WebDriverAgent folder, where InstallHelper
+	// keeps the helper's source and log; "" when the provider does not
+	// install the helper (helperwindow.go).
+	HelperDir string
 
 	// Log gets a line for each step Pinky takes to prepare a phone:
 	// mounting the developer disk image, showing the Developer Mode
@@ -60,14 +72,24 @@ type Provider struct {
 	helpers  map[string]helperRead
 	helperFn func(ctx context.Context, e goios.DeviceEntry, r wdaRunner) (time.Time, error)
 
+	// For tests: probes for USB-only WebDriverAgent and its lockdown service.
+	usbWDAStatus        func(context.Context, goios.DeviceEntry) bool
+	lockdownXCTestReady func(context.Context, goios.DeviceEntry) error
+	legacyImageFind     func(string) string
+	legacyImagePrepare  func(context.Context, goios.DeviceEntry, string, string) error
+
 	// For tests: how a phone is inspected, and the clock.
 	inspectFn func(ctx context.Context, e goios.DeviceEntry) driver.Info
 	now       func() time.Time
 
+	// For tests: how a CoreDevice session is dialed.
+	dialFn func(ctx context.Context, info driver.Info) (coreSession, error)
+
 	wifi       wifiState                                               // phones over Wi-Fi (wifi.go)
 	lost       lostState                                               // phones usbmuxd lost on Wi-Fi (lost.go)
-	nmux       muxState                                                // a usbmuxd of its own on Linux (netmux.go)
+	nmux       muxState                                                // a usbmuxd of its own (netmux.go)
 	restartFn  func(ctx context.Context, command, reason string) error // for tests: runAsAdmin
+	quiet      quietRestart                                            // restarting usbmuxd without a password (quietrestart.go)
 	prep       preparer                                                // Developer Mode and the developer disk image (prepare.go)
 	muxErr     error                                                   // usbmuxd's answer to the last List
 	muxChecked bool
@@ -75,6 +97,8 @@ type Provider struct {
 	muxPhones  int                              // phones the last answered List found
 	listFn     func() (goios.DeviceList, error) // for tests: usbmuxd's list
 	openFails  map[string]string                // by UDID: why the last open got no picture (noVideoError.Detail)
+	paused     map[string]bool                  // by UDID: phones the person paused in Pinky (pause.go)
+	install    helperInstalling                 // installing the helper from the window (helperwindow.go)
 }
 
 // recheckOffline is how often List asks a phone that is not online again,
@@ -144,6 +168,9 @@ func (p *Provider) Platform() driver.Platform { return driver.IOS }
 // Detail how to fix what is missing. A gateway calls it every few seconds,
 // so it asks each phone again only when needed (see recheckOffline).
 func (p *Provider) List(ctx context.Context) ([]driver.Info, error) {
+	// The search for phones on their own Personal Hotspot ends once this
+	// Mac has left it (netmux.go).
+	p.leaveHotspot()
 	list, ok, err := p.listUsbmuxd()
 	if !ok {
 		return nil, err // nil without usbmuxd: CheckHost says what to install
@@ -219,23 +246,36 @@ func (p *Provider) foundOnly(e goios.DeviceEntry) bool {
 
 // entries picks one usbmuxd entry per phone, sorted by UDID. A phone on USB
 // and Wi-Fi at once is listed twice; USB wins. Entries over the network
-// count only while Pinky uses phones over Wi-Fi, and not for phones the
-// person removed or ignored (wifi.go).
+// usually count only while Pinky uses phones over Wi-Fi, and not for phones
+// the person removed or ignored (wifi.go). When the setting is off, a
+// phone already in use that just lost its cable can still use a leftover
+// Network listing as a USB-loss fallback, without turning the setting on.
 func (p *Provider) entries(list []goios.DeviceEntry) []goios.DeviceEntry {
+	hasUSB := map[string]bool{}
+	for _, e := range list {
+		if p.Only != nil && !p.Only[e.Properties.SerialNumber] {
+			continue
+		}
+		if e.Properties.ConnectionType != "Network" {
+			hasUSB[e.Properties.SerialNumber] = true
+		}
+	}
+	p.noteCabled(hasUSB)
 	byID := map[string]goios.DeviceEntry{}
 	for _, e := range list {
 		if p.Only != nil && !p.Only[e.Properties.SerialNumber] {
 			continue
 		}
-		if e.Properties.ConnectionType == "Network" && !p.listedOverWiFi(e.Properties.SerialNumber) {
+		id := e.Properties.SerialNumber
+		if e.Properties.ConnectionType == "Network" && !p.includeNetworkEntry(id, hasUSB[id]) {
 			continue
 		}
-		id := e.Properties.SerialNumber
 		if prev, ok := byID[id]; ok && prev.Properties.ConnectionType == "USB" {
-			continue
+			continue // USB wins when it's listed both ways
 		}
 		byID[id] = e
 	}
+	p.clearNetworkFallback(hasUSB)
 	out := make([]goios.DeviceEntry, 0, len(byID))
 	for _, e := range byID {
 		out = append(out, e)
@@ -244,12 +284,23 @@ func (p *Provider) entries(list []goios.DeviceEntry) []goios.DeviceEntry {
 	return out
 }
 
-// info returns what is known about the phone behind e. It inspects the
-// phone again only when its entry changed, every recheckOffline while it is
-// not online, or when its developer services went away (recheckOnline), so
-// a phone that stays attached costs little more than a look at its services
-// a minute.
+// info returns what is known about the phone behind e.
 func (p *Provider) info(ctx context.Context, e goios.DeviceEntry) driver.Info {
+	return p.inspected(ctx, e)
+}
+
+// inspected returns what is known about the phone behind e. It inspects
+// the phone again only when its entry changed, every recheckOffline while
+// it is not online, or when its developer services went away
+// (recheckOnline), so a phone that stays attached costs little more than a
+// look at its services a minute.
+func (p *Provider) inspected(ctx context.Context, e goios.DeviceEntry) driver.Info {
+	if info, ok := p.pausedInfo(e); ok {
+		return info
+	}
+	if info, ok := p.installingInfo(e); ok {
+		return info
+	}
 	id, key := e.Properties.SerialNumber, keyOf(e)
 	p.mu.Lock()
 	k, ok := p.known[id]
@@ -287,7 +338,7 @@ func (p *Provider) info(ctx context.Context, e goios.DeviceEntry) driver.Info {
 }
 
 // forgetExcept drops what List knew about phones that are gone, and stops
-// the helper's runners that waited on them.
+// the helper's runners and the sessions that waited on them.
 func (p *Provider) forgetExcept(entries []goios.DeviceEntry) {
 	listed := make(map[string]bool, len(entries))
 	for _, e := range entries {
@@ -395,8 +446,15 @@ func (p *Provider) openWDA(ctx context.Context, info driver.Info) (driver.Device
 	p.mu.Unlock()
 	if s == nil {
 		var err error
-		if s, err = startWDAFor(ctx, info); err != nil {
+		if s, err = startWDAFor(ctx, info, p.DiskImageDir); err != nil {
 			return nil, err
+		}
+		if s.run != nil {
+			s.run.logger = p.logger()
+			recs := runRecords{p.RunDir}
+			if body := recs.mark(info.ID, s.run.app.Path); body != "" {
+				s.run.ended = func() { recs.unmark(info.ID, body) }
+			}
 		}
 	}
 	d, err := s.open(ctx, info)
@@ -406,6 +464,9 @@ func (p *Provider) openWDA(ctx context.Context, info driver.Info) (driver.Device
 		delete(p.wdaHolds, info.ID)
 		p.mu.Unlock()
 		d.log = p.logger()
+		if s.run == nil {
+			p.adoptLeftover(d, info.ID)
+		}
 		return d, nil
 	case errors.Is(err, errAutomation):
 		p.mu.Lock()
@@ -414,10 +475,43 @@ func (p *Provider) openWDA(ctx context.Context, info driver.Info) (driver.Device
 		}
 		p.wdaWaits[info.ID] = s
 		p.mu.Unlock()
+		// Until the next List says so (wdaState), the error tells.
+		return nil, &driver.SetupError{Setup: driver.SetupPasscode, Detail: automationAsk, Err: err}
 	default:
 		s.stop()
 	}
 	return nil, err
+}
+
+// adoptLeftover has the device end, on Close, the runner it took over
+// when an earlier Pinky started it (see runRecords).
+func (p *Provider) adoptLeftover(d *WDADevice, id string) {
+	recs := runRecords{p.RunDir}
+	if path := recs.started(id); path != "" {
+		d.leftover = path
+		d.leftoverEnded = func() { recs.unmark(id, "") }
+	}
+}
+
+// Close ends the helper's runners that wait for the passcode, and returns
+// once they are gone from the phones (or after wdaEndTimeout): left there,
+// the request keeps the phone from locking by itself. The gateway closes
+// the provider when Pinky quits, after its devices.
+func (p *Provider) Close() error {
+	p.mu.Lock()
+	waits := p.wdaWaits
+	p.wdaWaits = nil
+	p.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, s := range waits {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.stop()
+		}()
+	}
+	wg.Wait()
+	return nil
 }
 
 func (p *Provider) logger() *slog.Logger { return logTo(p.Log) }
@@ -480,9 +574,18 @@ func (p *Provider) inspect(ctx context.Context, e goios.DeviceEntry) driver.Info
 		}
 		return info
 	}
+	if kind.usbWDAOnly() && info.Connection != "usb" {
+		return wdaUSBSetup(info)
+	}
 	dev, err := bounded(ctx, lockdownTimeout, func() (bool, error) { return imagemounter.IsDevModeEnabled(e) })
 	if err == nil && !dev {
 		return p.devModeOff(e, info)
+	}
+	if kind.usbWDAOnly() {
+		if p.way(info.ID) == backendCoreDevice {
+			return coreDeviceTooOldState(info)
+		}
+		return p.inspectUSBWDA(ctx, e, info, kind)
 	}
 	switch p.way(info.ID) {
 	case backendWDA:
@@ -546,6 +649,19 @@ func (p *Provider) servicesStill(ctx context.Context, e goios.DeviceEntry, k kno
 	check, setup := "display", p.setup
 	if k.info.Backend == backendWDA {
 		check, setup = "developer", p.legacySetup
+		kind, _ := pathFor(parseVersion(k.info.OSVersion))
+		if kind.usbWDAOnly() {
+			if _, ready := p.usbWDAAvailable(ctx, e, kind); !ready {
+				return false
+			}
+			p.mu.Lock()
+			if now, still := p.known[k.info.ID]; still && now.key == k.key {
+				now.at = p.clock()
+				p.known[k.info.ID] = now
+			}
+			p.mu.Unlock()
+			return true
+		}
 	}
 	ok, err := setup(ctx, e)
 	id := e.Properties.SerialNumber
@@ -622,10 +738,10 @@ func (p *Provider) runner(e goios.DeviceEntry) (string, error) {
 // Sentences for a chosen connection the phone cannot use, and for the
 // passcode the phone asks for before the helper can control it.
 const (
-	coreDeviceTooOld = "Connecting without the helper needs iOS 27 or later; this iPhone runs iOS %s. Choose Automatic or WebDriverAgent in Settings > Phones."
-	wdaMissing       = "The WebDriverAgent helper is not installed on this iPhone. Install it once from Xcode (docs/notes/ios.md, \"Installing the WebDriverAgent helper\"), or choose another connection in Settings > Phones."
-	automationAsk    = "Enter the passcode on the iPhone: iOS asks for it now and then before the WebDriverAgent helper can control the phone."
-	automationMissed = "The iPhone asked for its passcode to let the WebDriverAgent helper control it. If it still asks, enter the passcode there. Pinky tries again in a few minutes, or at once when you reconnect the iPhone or choose its connection again in Settings > Phones."
+	coreDeviceTooOld = "Connecting without Pinky on the iPhone needs iOS 27 or later; this iPhone runs iOS %s. Choose Automatic or Pinky on the iPhone in Settings > Phones."
+	wdaMissing       = "Pinky is not installed on this iPhone. Install it once on a Mac with Xcode, with Install Pinky on the iPhone in Pinky's window or pinkyctl helper install (docs/notes/ios.md, \"Installing Pinky on the iPhone\"), or choose another connection in Settings > Phones."
+	automationAsk    = "Enter the passcode on the iPhone: iOS asks for it now and then before Pinky on the iPhone can control the phone."
+	automationMissed = "The iPhone asked for its passcode to let Pinky on the iPhone control it. If it still asks, enter the passcode there. Pinky tries again in a few minutes, or at once when you reconnect the iPhone or choose its connection again in Settings > Phones."
 )
 
 // coreDeviceTooOldState fills in a phone the person chose to connect
@@ -725,6 +841,13 @@ func (p *Provider) Connections(ctx context.Context, id string) driver.Connection
 	switch {
 	case kind == pathUnsupported:
 		wda.Reason, wda.Detail = "os_version", why
+	case kind.usbWDAOnly():
+		if e.Properties.ConnectionType != "USB" {
+			auto.Available, auto.Reason, auto.Detail = false, driver.SetupWDAUSB, wdaUSBDetail
+			wda.Reason, wda.Detail = auto.Reason, auto.Detail
+		} else {
+			wda.Available = true
+		}
 	default:
 		if rid, err := p.runner(e); err != nil {
 			offline(&wda, err)
@@ -816,7 +939,8 @@ func (p *Provider) Open(ctx context.Context, id string) (driver.Device, error) {
 	dev, err := p.openBackend(ctx, info)
 	p.noteOpen(id, err)
 	if err != nil {
-		if info.Backend == backendCoreDevice {
+		var se *driver.SetupError
+		if info.Backend == backendCoreDevice && !errors.As(err, &se) {
 			// Most often the developer services went away since List
 			// looked: the next List looks again, and mounts the image.
 			p.forgetPhone(id)
@@ -837,7 +961,7 @@ func (p *Provider) openBackend(ctx context.Context, info driver.Info) (driver.De
 	case backendAccessibility:
 		return OpenAccessibility(ctx, info)
 	}
-	return open(ctx, info, p.logger())
+	return p.openCoreDevice(ctx, info)
 }
 
 // noteOpen remembers an open that failed for want of a picture, for the
@@ -847,7 +971,9 @@ func (p *Provider) noteOpen(id string, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var nv *noVideoError
-	if !errors.As(err, &nv) {
+	if !errors.As(err, &nv) || mediaInUse(err) {
+		// An app holding the camera or microphone is no phone that sends
+		// no picture (mediainuse.go).
 		delete(p.openFails, id)
 		return
 	}

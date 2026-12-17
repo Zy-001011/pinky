@@ -34,13 +34,42 @@ type device struct {
 	// moving is set while the phone moves between its cable and Wi-Fi
 	// (wifi.go): until then calls wait for it to be back.
 	moving time.Time
+	// taskWay is the connection a task moved the phone to without saving
+	// it (taskconn.go), "" while it runs the person's choice; switching is
+	// the way it is moving to now, and switchBack puts it back after the
+	// task.
+	taskWay, switching string
+	// switchGen counts the moves to another connection switchTo began, and
+	// openGen is what it was when the open under way began: only a failed
+	// open that the current move began ends that move's wait (open).
+	switchGen, openGen uint64
+	// helper: an iPhone or iPad has the WebDriverAgent helper installed,
+	// as checkHelper found when it last came online (helperneed.go).
+	helper     bool
+	switchBack *time.Timer
 	// closing is closed once the last session's Close returned, so the
 	// next one does not start while it stops.
-	closing      chan struct{}
-	removed      bool // the person removed it (remove.go); a new device takes its place if it comes back
+	closing chan struct{}
+	removed bool // the person removed it (remove.go); a new device takes its place if it comes back
+	// pauseAway is set while the person paused it (pause.go) once it was
+	// seen away from its cable: plugging it in from then on resumes it.
+	pauseAway bool
+	// capturing is what the client last heard of whether the phone sends
+	// its screen to Pinky (pollCapture).
+	capturing bool
+	vitals    vitalsState // battery and storage, read when asked (vitals.go)
+
 	offlineSince time.Time
 	offlineWhy   string
-	lease        *lease
+	// openErr is why the last Open failed, nil once it opened: a task
+	// that moved the phone tells the agent the real reason (taskconn.go).
+	openErr error
+	lease   *lease
+	// leaseGen counts leases started and ended on the device, and
+	// leaseEnded is when the last one ended: the approvals page refuses an
+	// answer from this phone's browser across any lease (webapproval).
+	leaseGen   uint64
+	leaseEnded time.Time
 	// person is true while the person is in control (took over). It belongs
 	// to the device, not the lease: only HandBack clears it, so an agent
 	// cannot get control back by starting another task.
@@ -51,6 +80,12 @@ type device struct {
 	// agent works on the phone. workSent: dev was told at all.
 	working, workSent bool
 	locked            bool
+	// screenOff is set while an idle phone that someone watches has its
+	// own screen off without a lock screen (wake.go).
+	screenOff bool
+	// busy is who holds the phone while the agent's task waits for it:
+	// Pinky on the phone, or another computer (onphone.go).
+	busy *driver.BusyError
 	// settleDue is when the wait after the last input would have ended
 	// had it run its whole SettleMax: set before the input goes out,
 	// cleared once the screen is seen to settle. The next action waits for
@@ -63,6 +98,10 @@ type device struct {
 	// result, already filtered by the policy.
 	events []screen.Event
 	last   *screen.Screen // the last raw observation
+	// treeless is the app whose screen OCR read while its tree stayed
+	// sparse for all of treeWait (awaitTree): its reads are not waited
+	// for again until another app shows a sparse tree.
+	treeless screen.App
 	// ocr is set once a read with OCR returned OCR lines: the phone's
 	// driver reads text from the pixels (iPhone), so a tap on text that
 	// only OCR sees is checked against it (ocrForVerdict).
@@ -70,6 +109,9 @@ type device struct {
 	// inputs counts input sent to the phone, by the agent or the person. A
 	// history screenshot is dropped when input came while it was taken.
 	inputs uint64
+	// inputAt is when input last went to the phone (inputLocked), or the
+	// read that ended an agent's action was made (appswitch.go).
+	inputAt time.Time
 	// shot is the history screenshot being taken, or waiting for a read to
 	// confirm it; kept is the last one kept, which steps reuse while the
 	// screen matches (see shots.go).
@@ -80,12 +122,33 @@ type device struct {
 	wokeAt time.Time
 	// lockReadAt is when an idle phone's lock state was last read.
 	lockReadAt time.Time
+	// lockSeq counts the lock states recorded (setLocked), whether they
+	// changed locked or not. A fresh read that sees the phone unlocked
+	// clears locked only when nothing else recorded a state meanwhile
+	// (unlockedNow).
+	lockSeq uint64
+	// quietWhy says why the person holds the phone now (quietPerson,
+	// quietHandoff), and quiet lists when they held it lately: phone_traffic
+	// never returns requests made then (traffic.go).
+	quietWhy uint8
+	quiet    []span
 	// personAt is when the person last used the phone's own screen while
 	// an agent worked on a background display (which does not pause it).
 	personAt time.Time
 	touch    *touchState
 	// wake is closed and replaced on every state change, to wake waiting calls.
 	wake chan struct{}
+	// quietRestart is whether the person allowed restarts of the device
+	// service without a password, as last seen while the service had lost
+	// the phone, and serviceRestarted when Pinky last restarted it by
+	// itself for the phone (servicerestart.go).
+	quietRestart     bool
+	serviceRestarted time.Time
+	// serviceListedAt is when its provider last listed it from the device
+	// service's own list (serviceListed): a restart since which it has not
+	// is one that did not bring it back (restartInVainLocked). inVainLogged
+	// is the restart last logged as such.
+	serviceListedAt, inVainLogged time.Time
 	// opened is set once the gateway opened the phone. One it never
 	// opened is forgotten a while after its provider stops listing it
 	// (discover, unopenedGrace).
@@ -184,6 +247,12 @@ type lease struct {
 	endedBy  string // an Outcome
 	// baseline is the last screen the agent received, for diffs.
 	baseline *screen.Screen
+	// mark is what the gateway knew of input when baseline was set, and
+	// calls counts the agent's calls that may change the screen (all but
+	// reads) from their start: together they tell an app that came to the
+	// front by nobody's input Pinky knows of (appswitch.go).
+	mark  inputMark
+	calls uint64
 	// apps is the task's app allow-list, ids and names.
 	apps []string
 	// grants holds the rules the person allowed for the rest of the task,
@@ -238,6 +307,11 @@ type lease struct {
 	// logsRead is set once the agent read an app's logs: the driver may
 	// listen to the phone until the task ends (driver.LogListener).
 	logsRead bool
+	// trafficGranted is set when the person allowed the agent to read the
+	// phone's network traffic for the rest of the task (traffic.go), and
+	// trafficBodiesGranted when they allowed its bodies too.
+	trafficGranted       bool
+	trafficBodiesGranted bool
 	// settingsGranted is set when the person allowed changing the phone's
 	// settings for the rest of the task (switches.go).
 	settingsGranted bool
@@ -246,6 +320,10 @@ type lease struct {
 	changes []change
 	// recorded is set once the task's recording started (video.go).
 	recorded bool
+	// readLists holds where each partial phone_read_list stopped, under
+	// the opaque id its continuation carries (read_list.go). They go with
+	// the lease, so a continuation never outlives its task or phone.
+	readLists map[string]*readCursor
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -269,6 +347,9 @@ type task struct {
 	approvals  int
 	next       int  // the next step index
 	readOnly   bool // the agent asked for read-only (TaskView.ReadOnly)
+	// continued says the task ran before and runs again for Pinky's own
+	// agent (AgentInfo.Continue).
+	continued bool
 }
 
 // maxTaskSteps bounds the steps a running task keeps in memory; history
@@ -293,8 +374,14 @@ const (
 	OutcomeExpired      = "expired"      // idle too long
 	OutcomeDisconnected = "disconnected" // the agent's session closed
 	OutcomeOffline      = "offline"      // the phone did not come back in time
-	OutcomeReplaced     = "replaced"     // the agent started another task on the device
+	OutcomeReplaced     = "replaced"     // the agent started another task on the device; only in history from before phone_connect refused that (shared.go)
+	OutcomePaused       = "paused"       // the person paused Pinky's connection to the phone (pause.go)
 )
+
+// outcomeGatewayStopped is the outcome of a task that ran when the gateway
+// stopped (Close), or when it crashed or was killed, which the next
+// gateway's start records.
+const outcomeGatewayStopped = "gateway stopped"
 
 // stateForOutcome maps how a task ended to its card state. An agent that
 // leaves or idles without phone_release has not failed, so those count as
@@ -303,7 +390,7 @@ func stateForOutcome(o string) TaskState {
 	switch o {
 	case OutcomeDone, OutcomeReplaced, OutcomeDisconnected, OutcomeExpired, "partial":
 		return TaskDone
-	case OutcomeStopped:
+	case OutcomeStopped, OutcomePaused:
 		return TaskStopped
 	}
 	return TaskFailed

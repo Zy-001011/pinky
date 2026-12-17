@@ -2,12 +2,19 @@
 // hands one out only after the person confirms with Touch ID (or the Mac's
 // password), Windows Hello, or the system's equivalent. Pinky never writes a
 // PIN anywhere else, never logs it and never gives it to agents.
+//
+// It also keeps the API keys of the model services Pinky's own agent uses
+// (ModelKeyAccount), and on macOS the private key of the certificate
+// authority Pinky's traffic proxy signs with (TrafficCAKeyAccount). Those
+// are read without asking the person (Get): Pinky sends the API keys to the
+// service the person chose, and the CA key never leaves Pinky.
 package secret
 
 import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -77,6 +84,54 @@ func Supported(s Store) bool {
 // PINAccount is the account a phone's PIN is saved under.
 func PINAccount(deviceID string) string { return "pin:" + deviceID }
 
+// modelKeyPrefix starts the account of every API key of a model service.
+const modelKeyPrefix = "model-key:"
+
+// ModelKeyAccount is the account the API key of a model service
+// ("anthropic", "openai") is saved under.
+func ModelKeyAccount(service string) string { return modelKeyPrefix + service }
+
+// TrafficCAKeyAccount is the account the traffic proxy's CA private key is
+// saved under (docs/notes/traffic-capture.md).
+const TrafficCAKeyAccount = "traffic-ca-key"
+
+// RemotePinkyTokenAccount is the account of the agent token used to reach
+// a Pinky on another computer (Settings › Agents › Pinky on another computer).
+const RemotePinkyTokenAccount = "remote-pinky-token"
+
+// ErrNotModelKey is what Get returns for an account that is not a model
+// service's API key, the traffic CA's key, or the token of a Pinky on
+// another computer: every other secret, a PIN above all, goes through
+// Reveal and the person's confirmation.
+var ErrNotModelKey = errors.New("secret: only model API keys, the traffic CA key and the remote Pinky token can be read without confirmation")
+
+// Getter is a Store that can return a secret without asking the person to
+// confirm. Only Pinky's API keys are read this way; PINs always go through
+// Reveal.
+type Getter interface {
+	Get(ctx context.Context, account string) (string, error)
+}
+
+// Get returns a secret without asking the person, where the store can
+// (where the system keeps Pinky's secrets locked, as Linux's Secret Service
+// does, it may still ask to unlock them). It returns ErrNotFound when
+// nothing is saved, ErrUnsupported for a store that can only Reveal, and
+// ErrNotModelKey for an account other than one ModelKeyAccount made,
+// TrafficCAKeyAccount, or RemotePinkyTokenAccount.
+func mayGet(account string) bool {
+	return strings.HasPrefix(account, modelKeyPrefix) || account == TrafficCAKeyAccount || account == RemotePinkyTokenAccount
+}
+
+func Get(ctx context.Context, s Store, account string) (string, error) {
+	if !mayGet(account) {
+		return "", ErrNotModelKey
+	}
+	if g, ok := s.(Getter); ok {
+		return g.Get(ctx, account)
+	}
+	return "", ErrUnsupported
+}
+
 // Memory is a Store in memory, for tests. Confirm stands in for the
 // system's prompt; nil confirms.
 type Memory struct {
@@ -113,6 +168,17 @@ func (s *Memory) Delete(account string) error {
 	return nil
 }
 
+// Get implements Getter.
+func (s *Memory) Get(ctx context.Context, account string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.m[account]
+	if !ok {
+		return "", ErrNotFound
+	}
+	return v, nil
+}
+
 func (s *Memory) Reveal(ctx context.Context, account, reason string) (string, error) {
 	s.mu.Lock()
 	v, ok := s.m[account]
@@ -138,3 +204,4 @@ func (unsupported) Delete(string) error       { return ErrUnsupported }
 func (unsupported) Reveal(context.Context, string, string) (string, error) {
 	return "", ErrUnsupported
 }
+func (unsupported) Get(context.Context, string) (string, error) { return "", ErrUnsupported }

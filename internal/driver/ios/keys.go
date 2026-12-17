@@ -15,6 +15,10 @@ const (
 	usageHome    = 0x40 // "Menu", the home button
 )
 
+// keyboardPage is the HID page the keyboard's usages come from: the ones
+// below, and every key a person types.
+const keyboardPage = 0x07
+
 // HID keyboard usages (page 7).
 const (
 	keyA         = 0x04
@@ -98,6 +102,9 @@ func (d *Device) Key(ctx context.Context, k driver.Key) error {
 func (d *Device) key(ctx context.Context, k driver.Key) error {
 	switch k {
 	case driver.KeyHome:
+		if d.multi() {
+			return d.homeMulti(ctx)
+		}
 		d.inputMu.Lock()
 		defer d.inputMu.Unlock()
 		h, err := d.waitInput(ctx)
@@ -108,7 +115,7 @@ func (d *Device) key(ctx context.Context, k driver.Key) error {
 	case driver.KeyBack:
 		s := d.freshDisplay(ctx).upright()
 		y := s.Height / 2
-		return d.Swipe(ctx, screen.Point{X: 0, Y: y}, screen.Point{X: s.Width * 7 / 10, Y: y}, 250*time.Millisecond)
+		return d.fling(ctx, screen.Point{X: 0, Y: y}, screen.Point{X: s.Width * 7 / 10, Y: y}, 250*time.Millisecond)
 	case driver.KeyRecents:
 		return fmt.Errorf("recents on iPhone: %w", driver.ErrUnsupported)
 	}
@@ -118,7 +125,24 @@ func (d *Device) key(ctx context.Context, k driver.Key) error {
 	}
 	d.inputMu.Lock()
 	defer d.inputMu.Unlock()
+	defer d.releaseKeyboard()
 	return d.pressKeys(ctx, []keyStroke{{usage: u}})
+}
+
+// releaseKeyboard removes the virtual keyboard once a call's keys are
+// done: while it is attached, iOS hides the on-screen keyboard from the
+// person and from apps that wait for it (GitHub issue #65). The next key
+// registers it again. Callers hold inputMu.
+func (d *Device) releaseKeyboard() {
+	d.mu.Lock()
+	h := d.hid
+	d.mu.Unlock()
+	if h == nil {
+		return
+	}
+	if err := h.dropKeyboard(); err != nil {
+		d.log.Debug("iphone: removing the virtual keyboard", "device", d.info.ID, "err", err)
+	}
 }
 
 type keyStroke struct {

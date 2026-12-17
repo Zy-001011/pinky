@@ -96,9 +96,10 @@ func (g *Gateway) recordStep(l *lease, step int, a Action, c Call, p *prep, res 
 	if res.Error != "" {
 		status = string(res.Error)
 	}
-	st := StepView{Text: describe(a, p), Tool: "phone_" + a.Tool, Args: a.args(c), Status: status, At: start,
+	sa, sc := shown(a, c, p)
+	st := StepView{Text: describe(a, p), Tool: "phone_" + a.Tool, Args: sa.args(sc), Status: status, At: start,
 		Elapsed: time.Since(start), Before: before, After: after}
-	if p != nil {
+	if p != nil && !(p.secret && a.Tool == "tap") { // not which key of a passcode
 		if p.target != nil {
 			st.Target = p.target.Bounds
 		}
@@ -108,6 +109,8 @@ func (g *Gateway) recordStep(l *lease, step int, a Action, c Call, p *prep, res 
 		case a.Tool == "swipe", p.drag != nil:
 			st.Point = p.from
 		}
+	}
+	if p != nil {
 		if len(p.exempted) > 0 && (res.Status == StatusSettled || res.Status == StatusUncertain) {
 			st.Text += "\n" + exemptedLine(p)
 		}
@@ -116,17 +119,20 @@ func (g *Gateway) recordStep(l *lease, step int, a Action, c Call, p *prep, res 
 	defer g.mu.Unlock()
 	if step >= 0 {
 		st.Index = step
-		g.updateStepLocked(l.task, st, c.Intent, screenText)
+		g.updateStepLocked(l.task, st, sc.Intent, screenText)
 		return step
 	}
-	return g.addStepLocked(l.task, st, c.Intent, screenText)
+	return g.addStepLocked(l.task, st, sc.Intent, screenText)
 }
 
 // recordRefusal records an action that policy or the screen refused.
 func (g *Gateway) recordRefusal(l *lease, c Call, a Action, p *prep, res *Result) {
 	if p == nil {
-		p = &prep{}
+		// Refused before the screen was read: any text may be a password.
+		p = &prep{secret: true}
 	}
+	sa, sc := shown(a, c, p)
+	c.Intent = sc.Intent
 	text := describe(a, p)
 	switch {
 	case res.Status == StatusBlocked:
@@ -140,8 +146,8 @@ func (g *Gateway) recordRefusal(l *lease, c Call, a Action, p *prep, res *Result
 	if res.Error != "" {
 		status = string(res.Error)
 	}
-	st := StepView{Text: text, Tool: "phone_" + a.Tool, Args: a.args(c), Status: status, At: time.Now()}
-	if p.target != nil {
+	st := StepView{Text: text, Tool: "phone_" + a.Tool, Args: sa.args(sc), Status: status, At: time.Now()}
+	if p.target != nil && !(p.secret && a.Tool == "tap") {
 		st.Target = p.target.Bounds
 	}
 	g.mu.Lock()
@@ -292,10 +298,19 @@ func (g *Gateway) endLeaseLocked(l *lease, outcome, summary string) {
 	}
 	l.ended, l.endedBy = true, outcome
 	d := l.dev
+	g.quietLocked(d, quietHandoff, false)
+	// What the proxy captured belongs to the task: it goes with it, and
+	// the proxy stops (and the phone's proxy setting goes back) shortly.
+	g.dropTraffic(d.id)
+	g.captureSoon()
 	if d.lease == l {
 		// Person control stays with the device until HandBack.
 		d.lease = nil
+		d.leaseGen++
+		d.leaseEnded = time.Now()
+		go g.syncAppLogCapture(d.id)
 		d.events = nil
+		d.busy = nil
 		if d.inflight != nil {
 			d.inflight()
 		}
@@ -303,6 +318,12 @@ func (g *Gateway) endLeaseLocked(l *lease, outcome, summary string) {
 	}
 	if l.session.leases[d.id] == l {
 		delete(l.session.leases, d.id)
+	}
+	if outcome == OutcomePaused {
+		if l.session.pausedOn == nil {
+			l.session.pausedOn = map[string]bool{}
+		}
+		l.session.pausedOn[d.id] = true
 	}
 	if outcome == OutcomeStopped {
 		l.session.barred[d.id] = true
@@ -320,12 +341,16 @@ func (g *Gateway) endLeaseLocked(l *lease, outcome, summary string) {
 	if n := len(g.ended); n > 50 {
 		g.ended = append([]*task(nil), g.ended[n-50:]...)
 	}
-	if outcome != OutcomeStopped {
-		// After Stop the gateway leaves the phone alone, reads included.
+	if outcome != OutcomeStopped && outcome != OutcomePaused {
+		// After Stop, or a pause, the gateway leaves the phone alone,
+		// reads included.
 		g.confirmAtEndLocked(d)
 	}
-	g.stopVideoLocked(d, outcome != OutcomeStopped)
+	g.stopVideoLocked(d, outcome != OutcomeStopped && outcome != OutcomePaused)
 	g.closeBackgroundLocked(l)
+	if d.lease == nil {
+		g.switchBackLater(d) // a connection the task moved it to (taskconn.go)
+	}
 	if ll, ok := d.dev.(driver.LogListener); ok && l.logsRead {
 		go ll.StopAppLogs()
 	}

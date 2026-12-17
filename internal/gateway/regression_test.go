@@ -92,14 +92,18 @@ func TestTakeoverSurvivesNewTask(t *testing.T) {
 	g.TakeOver("pixel")
 	mustStatus(t, tap(s, acct), StatusTookOver)
 
-	// Another task name, release and connect, or another session: the person
-	// stays in control.
-	mustStatus(t, s.Connect(ctx, ConnectRequest{Task: "Something else"}), StatusPaused)
-	mustStatus(t, tap(s, acct), StatusPaused)
-	s.Release(ctx, ReleaseRequest{})
+	// Another task name (refused: it never ends the running task), release
+	// and connect, or another session: the person stays in control.
+	if res := s.Connect(ctx, ConnectRequest{Task: "Something else"}); res.Error != ErrLeaseHeld {
+		t.Fatalf("another task: %+v", res)
+	}
+	mustStatus(t, s.Act(ctx, Call{Device: "pixel"}, Action{Tool: "tap", Ref: acct}), StatusPaused)
+	s.Release(ctx, ReleaseRequest{Device: "pixel"})
 	if v := g.Devices()[0]; v.Status != DeviceInControl {
 		t.Fatalf("after release: %s", v.Status)
 	}
+	mustStatus(t, s.Connect(ctx, ConnectRequest{Task: "Something else"}), StatusPaused)
+	s.Release(ctx, ReleaseRequest{Device: "pixel"})
 	other := g.OpenSession(AgentInfo{Name: "Codex"})
 	defer other.Close()
 	mustStatus(t, other.Connect(ctx, ConnectRequest{Task: "Sneaky"}), StatusPaused)
@@ -531,4 +535,26 @@ func TestUnplacedRefReadsAgain(t *testing.T) {
 	if hd.Current() != "dinely" {
 		t.Fatalf("tap did not land: %s", hd.Current())
 	}
+}
+
+// An agent whose scope is "only the apps I choose" with no app chosen can
+// use no app, as Settings › Agents says of it ("Can use no app yet"). The
+// empty list once reached the policy as no limit at all, so the agent
+// could open every app.
+func TestAgentScopeWithNoApps(t *testing.T) {
+	ctx := context.Background()
+	g, _ := newTestGateway(t)
+	s, _ := connect(t, g, "Lunch")
+	mustStatus(t, s.Act(ctx, Call{}, Action{Tool: "launch", App: "Dinely"}), StatusSettled)
+	mustStatus(t, s.Act(ctx, Call{}, Action{Tool: "key", Key: "home"}), StatusSettled)
+
+	// As stored and read back: "apps:".
+	g.SetAgentScope(agent.Name, ParseScope(Scope{Mode: ScopeApps}.String()))
+	if res := s.Act(ctx, Call{}, Action{Tool: "launch", App: "Dinely"}); res.Error != ErrScopeDenied {
+		t.Fatalf("launch with no app in the scope: %+v", res)
+	}
+	if res := s.App(ctx, AppRequest{Action: "stop", App: "Dinely"}); res.Error != ErrScopeDenied {
+		t.Fatalf("stop with no app in the scope: %+v", res)
+	}
+	mustStatus(t, s.Act(ctx, Call{}, Action{Tool: "key", Key: "home"}), StatusSettled)
 }

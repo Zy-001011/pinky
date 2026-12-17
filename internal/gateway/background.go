@@ -76,8 +76,16 @@ func (g *Gateway) backgroundLocked(d *device) bool {
 	return false
 }
 
+// ErrOwnScreen is what AgentStream answers, along with driver.ErrNotFound,
+// while a task works on the phone's own screen for the rest of it: it
+// moved there, or never had a background display. No display opens for
+// it, so a window showing the agent's screen stops asking until the next
+// task.
+var ErrOwnScreen = errors.New("the task works on the phone's own screen")
+
 // AgentStream returns the live video of the background display an agent
-// is working on, or driver.ErrNotFound when none is open.
+// is working on, or driver.ErrNotFound when none is open (with
+// ErrOwnScreen when none will open during this task).
 func (g *Gateway) AgentStream(ctx context.Context, deviceID string, opt driver.StreamOptions) (driver.Stream, error) {
 	d, err := g.device(deviceID)
 	if err != nil {
@@ -85,10 +93,15 @@ func (g *Gateway) AgentStream(ctx context.Context, deviceID string, opt driver.S
 	}
 	g.mu.Lock()
 	var bg driver.Device
+	own := false
 	if l := d.lease; l != nil {
 		bg = l.bg
+		own = !l.bgWanted || l.bgOff
 	}
 	g.mu.Unlock()
+	if bg == nil && own {
+		return nil, fmt.Errorf("no agent works on a background display of %s: %w (%w)", d.name(), ErrOwnScreen, driver.ErrNotFound)
+	}
 	if bg == nil {
 		return nil, fmt.Errorf("no agent works on a background display of %s: %w", d.name(), driver.ErrNotFound)
 	}
@@ -113,6 +126,16 @@ func (g *Gateway) readyScreen(ctx context.Context, l *lease) {
 			g.mu.Lock()
 			l.bgOff = true
 			g.mu.Unlock()
+		}
+		// The display did not open, so the task moves to the phone's own
+		// screen. As in leaveForPhone, a person who used that screen in
+		// the last minute (whose touches did not pause the task while it
+		// waited for its display) keeps it until they hand it over.
+		g.mu.Lock()
+		using := l.bg == nil && !l.ended && d.lease == l && !d.person && time.Since(d.personAt) < personRecent
+		g.mu.Unlock()
+		if using {
+			g.takeOver(d, false)
 		}
 	}
 	g.mu.Lock()
@@ -212,6 +235,13 @@ func (g *Gateway) closeBackgroundLocked(l *lease) {
 	}()
 }
 
+// background reports whether the lease works on a background display: one
+// is open, or its next call opens one (the first, or another after the
+// phone dropped). Callers hold g.mu.
+func (l *lease) background() bool {
+	return l.bg != nil || (l.bgWanted && !l.bgOff)
+}
+
 func joinNote(a, b string) string {
 	switch {
 	case a == "":
@@ -263,7 +293,11 @@ func (g *Gateway) leaveForPhone(ctx context.Context, l *lease, why, nothing stri
 	locked := d.locked
 	g.mu.Unlock()
 	if locked {
-		return nil, statusResult(StatusLocked, "%s, and the phone's own screen is locked, so %s. Call phone_handoff so the person can unlock it.", why, nothing)
+		// An unlock window unlocks it, when one may; the caller holds d.act.
+		if r := g.windowUnlock(l, "", true); !r.unlocked() {
+			return nil, statusResult(StatusLocked, "%s", lockedNote(r, fmt.Sprintf(
+				"%s, and the phone's own screen is locked, so %s. Call phone_handoff so the person can unlock it.", why, nothing)))
+		}
 	}
 	return dev, nil
 }

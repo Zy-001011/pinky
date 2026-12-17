@@ -15,10 +15,10 @@ import (
 
 // An iPhone's checkup (driver.Checker): Developer Mode, the developer disk
 // image and whether this computer has one to mount again should it go
-// missing, the
-// WebDriverAgent helper where Pinky drives the phone through it, a
-// screenshot, and the input service. It only reads: no taps, no keys, no
-// settings, nothing mounted.
+// missing, the WebDriverAgent helper where Pinky drives the phone through
+// it, a screenshot, the input service, and on iOS 27 whether screen reads
+// found the accessibility service stuck (axstuck.go). It only reads: no
+// taps, no keys, no settings, nothing mounted.
 
 // imageDirSetter is an opened iPhone that is told where Pinky keeps
 // developer disk images (Provider.Open).
@@ -31,9 +31,10 @@ func (a *AXDevice) setImageDir(dir string)  { a.d.imageDir = dir }
 // Checkup implements driver.Checker on CoreDevice (iOS 27 and later).
 func (d *Device) Checkup(ctx context.Context) (driver.Checkup, error) {
 	return runChecks(ctx, d.info,
-		func(context.Context) driver.Check { return checkDevMode(d.l.base) },
-		func(ctx context.Context) driver.Check { return checkImage(ctx, d.l, d.imageDir, true) },
+		func(context.Context) driver.Check { return checkDevMode(d.cur().base) },
+		func(ctx context.Context) driver.Check { return checkImage(ctx, d.link(), d.imageDir, true) },
 		d.checkScreen,
+		d.checkReading,
 		d.checkInput,
 	)
 }
@@ -56,9 +57,11 @@ func (d *WDADevice) Checkup(ctx context.Context) (driver.Checkup, error) {
 	checks := []func(context.Context) driver.Check{d.checkHelper,
 		func(ctx context.Context) driver.Check { return checkScreenshot(ctx, d.Screenshot) }}
 	if d.entry.Properties.SerialNumber != "" { // not a simulator
-		checks = append(checks,
-			func(context.Context) driver.Check { return checkDevMode(d.entry) },
-			func(ctx context.Context) driver.Check { return checkImage(ctx, d.l, d.imageDir, false) })
+		checks = append(checks, func(context.Context) driver.Check { return checkDevMode(d.entry) })
+		kind, _ := pathFor(parseVersion(d.info.OSVersion))
+		if !kind.usbWDAOnly() {
+			checks = append(checks, func(ctx context.Context) driver.Check { return checkImage(ctx, d.l, d.imageDir, false) })
+		}
 	}
 	return runChecks(ctx, d.info, checks...)
 }
@@ -68,16 +71,16 @@ func (d *WDADevice) Checkup(ctx context.Context) (driver.Checkup, error) {
 func (a *AXDevice) Checkup(ctx context.Context) (driver.Checkup, error) {
 	d := a.d
 	return runChecks(ctx, d.info,
-		func(context.Context) driver.Check { return checkDevMode(d.l.base) },
-		func(ctx context.Context) driver.Check { return checkImage(ctx, d.l, d.imageDir, false) },
+		func(context.Context) driver.Check { return checkDevMode(d.cur().base) },
+		func(ctx context.Context) driver.Check { return checkImage(ctx, d.link(), d.imageDir, false) },
 		func(ctx context.Context) driver.Check { return checkScreenshot(ctx, a.Screenshot) },
 		func(context.Context) driver.Check {
 			return driver.Check{ID: driver.CheckHelper, Status: driver.CheckFail, Fix: driver.FixInstallHelper,
-				Detail: "below iOS 27 an iPhone takes taps and typing only through the WebDriverAgent helper, which is not installed"}
+				Detail: "below iOS 27 an iPhone takes taps and typing only through Pinky on the iPhone, which is not installed"}
 		},
 		func(context.Context) driver.Check {
 			return driver.Check{ID: driver.CheckInput, Status: driver.CheckFail, Fix: driver.FixInstallHelper,
-				Detail: "without the WebDriverAgent helper this iPhone takes no taps, swipes or typing"}
+				Detail: "without Pinky on the iPhone this iPhone takes no taps, swipes or typing"}
 		},
 	)
 }
@@ -217,14 +220,15 @@ func checkScreenshot(ctx context.Context, shot func(context.Context) (image.Imag
 // phone.
 func (d *Device) checkInput(ctx context.Context) driver.Check {
 	c := driver.Check{ID: driver.CheckInput}
-	if !d.l.has(universalHIDService) {
+	l := d.link()
+	if !l.has(universalHIDService) {
 		c.Status, c.Detail = driver.CheckFail, "the iPhone does not offer "+universalHIDService
 		return c
 	}
 	type result struct{ err error }
 	ch := make(chan result, 1)
 	go func() {
-		x, err := dialXPC(d.l.entry, universalHIDService)
+		x, err := dialXPC(l.entry, universalHIDService)
 		if err == nil {
 			x.Close()
 		}
@@ -270,10 +274,10 @@ func (d *WDADevice) checkHelper(ctx context.Context) driver.Check {
 	case !now.Before(exp):
 		// It runs until it stops; iOS will not start it again.
 		c.Status, c.Fix = driver.CheckWarn, driver.FixInstallHelper
-		c.Detail += "; but its provisioning profile ran out on " + helperDate(exp) + ", so iOS will not start it again: install it again from Xcode"
+		c.Detail += "; but its provisioning profile ran out on " + helperDate(exp) + ", so iOS will not start it again: install it again on a Mac with Xcode, from Pinky's window or with pinkyctl helper install"
 	case exp.Sub(now) <= driver.HelperReminder:
 		c.Status, c.Fix = driver.CheckWarn, driver.FixInstallHelper
-		c.Detail += "; its provisioning profile runs out on " + helperDate(exp) + ": install it again from Xcode before then"
+		c.Detail += "; its provisioning profile runs out on " + helperDate(exp) + ": install it again before then on a Mac with Xcode, from Pinky's window or with pinkyctl helper install"
 	default:
 		c.Detail += "; its provisioning profile runs out on " + helperDate(exp)
 	}

@@ -199,8 +199,15 @@ func needsUntil(t *testing.T, g *Gateway, what string, ok func(NeedView) bool) N
 // a dropped phone for 50 ms.
 func stepGateway(t *testing.T, p driver.Provider) *Gateway {
 	t.Helper()
+	return stepGatewayGrace(t, p, 50*time.Millisecond)
+}
+
+// stepGatewayGrace is stepGateway where a lease survives a dropped phone
+// for grace.
+func stepGatewayGrace(t *testing.T, p driver.Provider, grace time.Duration) *Gateway {
+	t.Helper()
 	g, err := New(Options{Providers: []driver.Provider{p}, Policy: testPolicy(t), TrustNewAgents: true,
-		MaxBlock: 5 * time.Second, ReconnectGrace: 50 * time.Millisecond, SettleMax: 200 * time.Millisecond,
+		MaxBlock: 5 * time.Second, ReconnectGrace: grace, SettleMax: 200 * time.Millisecond,
 		PollInterval: 5 * time.Millisecond, DiscoverEvery: 20 * time.Millisecond, NoScreenshots: true})
 	if err != nil {
 		t.Fatal(err)
@@ -323,7 +330,9 @@ func TestUnopenedPhoneForgotten(t *testing.T) {
 	allow := driver.Info{ID: "px", Platform: driver.Android, Name: "Pixel 8a", Connection: "usb", Backend: "scrcpy",
 		State: driver.StateUnauthorized, Detail: "Unlock the phone and allow USB debugging for this computer."}
 	p.list(&allow)
-	g := stepGateway(t, p)
+	// The lease outlives the unplugged phone long enough to be seen kept
+	// for its task: 50 ms was too short on Windows' coarse timers.
+	g := stepGatewayGrace(t, p, 500*time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	events := g.Subscribe(ctx)
@@ -357,7 +366,7 @@ func TestUnopenedPhoneForgotten(t *testing.T) {
 	}
 
 	// Back, with an agent's task waiting on it: it stays while the task
-	// does (50 ms of grace once unplugged), then goes.
+	// does (500 ms of grace once unplugged), then goes.
 	p.list(&allow)
 	viewUntil(t, g, "px", "back", func(v DeviceView) bool { return v.Status == DeviceNeedsSetup })
 	s := g.OpenSession(AgentInfo{Name: "Claude Code"})
@@ -382,10 +391,88 @@ func TestUnopenedPhoneForgotten(t *testing.T) {
 	}
 }
 
+// TestEmulatorForgotten: an Android emulator that was open leaves the list
+// a while after it is no longer listed (emulatorGrace), as its next run is
+// likely another phone; a real phone that was open stays, offline. One
+// that comes back is listed again.
+func TestEmulatorForgotten(t *testing.T) {
+	saved := emulatorGrace
+	emulatorGrace = 100 * time.Millisecond
+	t.Cleanup(func() { emulatorGrace = saved })
+	p := &stepProvider{dev: demo.NewDevice("emulator-5554", "Android SDK built for arm64", driver.Android)}
+	emu := driver.Info{ID: "emulator-5554", Platform: driver.Android, Name: "Android SDK built for arm64",
+		Connection: "usb", Backend: "scrcpy", State: driver.StateOnline, Virtual: true}
+	p.list(&emu)
+	g := stepGateway(t, p)
+	waitOnline(t, g, "emulator-5554")
+	p.list(nil)
+	viewUntil(t, g, "emulator-5554", "offline at first", func(v DeviceView) bool { return v.Status == DeviceOffline })
+	deadline := time.Now().Add(3 * time.Second)
+	for len(g.Devices()) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("an emulator that went away stayed listed: %+v", g.Devices())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	p.list(&emu)
+	waitOnline(t, g, "emulator-5554")
+}
+
+// avdProvider is a stepProvider that starts virtual phones, as Add phone's
+// Start does for an AVD.
+type avdProvider struct{ *stepProvider }
+
+func (avdProvider) VirtualPhones(context.Context) (driver.VirtualPhones, error) {
+	return driver.VirtualPhones{Platform: driver.Android}, nil
+}
+func (avdProvider) StartVirtual(context.Context, string) error { return nil }
+func (avdProvider) StopVirtual(context.Context, string) error  { return nil }
+
+// TestEmulatorKept: a gone emulator that has something to keep stays,
+// offline: one with a setting of its own (read-only), and one whose AVD
+// Pinky started in this run, which runs again as the same phone.
+func TestEmulatorKept(t *testing.T) {
+	saved := emulatorGrace
+	emulatorGrace = 50 * time.Millisecond
+	t.Cleanup(func() { emulatorGrace = saved })
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, g *Gateway)
+	}{
+		{"read-only", func(t *testing.T, g *Gateway) {
+			if err := g.Policy().SetReadOnly("emulator-5554", true); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"started by Pinky", func(t *testing.T, g *Gateway) {
+			if err := g.StartVirtual(context.Background(), driver.Android, "Pixel_9"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := &stepProvider{dev: demo.NewDevice("emulator-5554", "Pixel 9", driver.Android)}
+			emu := driver.Info{ID: "emulator-5554", Platform: driver.Android, Name: "Pixel 9",
+				Connection: "usb", Backend: "scrcpy", State: driver.StateOnline, Virtual: true, VirtualID: "Pixel_9"}
+			p.list(&emu)
+			g := stepGateway(t, avdProvider{p})
+			waitOnline(t, g, "emulator-5554")
+			c.setup(t, g)
+			p.list(nil)
+			viewUntil(t, g, "emulator-5554", "offline", func(v DeviceView) bool { return v.Status == DeviceOffline })
+			time.Sleep(300 * time.Millisecond)
+			if len(g.Devices()) != 1 {
+				t.Errorf("an emulator with something to keep left the list")
+			}
+		})
+	}
+}
+
 // TestAgentWorkingAfterSetup: an agent connected while the phone waited for
 // a step. Once the gateway opens the phone, its driver hears that an agent
-// works on it (driver.WorkWatcher), so Android's Pinky Companion comes on
-// for the task.
+// works on it (driver.WorkWatcher), so Pinky on the phone comes on for the
+// task.
 func TestAgentWorkingAfterSetup(t *testing.T) {
 	w := &workDevice{Device: demo.NewDevice("px", "Pixel 8a", driver.Android)}
 	p := &stepProvider{dev: w.Device, open: w}

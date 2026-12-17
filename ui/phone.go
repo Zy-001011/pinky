@@ -13,6 +13,7 @@ import (
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
+	"github.com/DIYgod/pinky/internal/remotepinky"
 )
 
 // phonesPage shows the selected phone, or all of them, with the Needs you
@@ -20,14 +21,14 @@ import (
 func (a *app) phonesPage(c *mg.Context) {
 	p := pal(c)
 	if len(a.devices) == 0 {
-		pageHeader(c, func() { mg.Text(c, locales.PhonePageTitle()).FontSize(17).FontWeight(650) })
-		mg.Column(c).Grow(1).Center().Gap(10).Children(func() {
+		pageHeader(c, func() { pageTitle(c, locales.PhonePageTitle()) })
+		mg.Column(c).Grow(1).Center().Gap(sp3).Children(func() {
 			if !a.loaded {
 				spinner(c)
 				return
 			}
-			mg.Text(c, locales.PhoneNoPhones()).FontSize(16).FontWeight(600)
-			if b := button(c, locales.PhoneAddPhone(), btnOpt{kind: btnPrimary}); b.Clicked() {
+			stateTitle(c, locales.PhoneNoPhones())
+			if b := button(c, locales.PhoneAddPhone(), btnOpt{kind: btnPrimary, icon: icPlus}); b.Clicked() {
 				a.page = pageAddPhone
 				a.add.reset(a)
 			}
@@ -50,21 +51,28 @@ func (a *app) phonesPage(c *mg.Context) {
 		}
 	} else if d := a.device(a.sel); d != nil {
 		name, line = d.Info.Name, connectionLine(*d)
+		if d.Streaming {
+			line += " · " + locales.PhoneStreaming()
+		}
 		if t := a.taskOf(d.Info.ID); a.backgroundTask(*d, t) {
 			line += " · " + locales.PhoneWorksInBackground(agentOrTheAgent(t))
 		}
 	}
 	pageHeader(c, func() {
 		mg.Row(c).AlignItems(mg.Baseline).Gap(10).Children(func() {
-			mg.Text(c, name).FontSize(17).FontWeight(650)
-			mg.Text(c, line).FontSize(13).TextColor(p.ink2)
+			pageTitle(c, name)
+			mg.Text(c, line).FontSize(fsSmall).TextColor(p.ink2)
 		})
+		if d := a.device(a.sel); d != nil && a.sel != allPhones {
+			mg.Spacer(c)
+			a.phoneAbout(c, *d)
+		}
 	})
 	mg.Row(c).Grow(1).MinHeight(0).AlignItems(mg.Stretch).Children(func() {
 		if a.sel == allPhones {
 			a.allPhonesGrid(c)
 		} else {
-			mg.Column(c).Grow(1).MinWidth(0).Padding(16).Gap(14).AlignItems(mg.Center).Justify(mg.Center).Children(func() {
+			mg.Column(c).Grow(1).MinWidth(0).Padding(stagePad).Gap(stageGap).AlignItems(mg.Center).Justify(mg.Center).Children(func() {
 				if d := a.device(a.sel); d != nil {
 					a.phoneCenter(c, *d)
 				}
@@ -75,11 +83,25 @@ func (a *app) phonesPage(c *mg.Context) {
 }
 
 // phoneCenter is the middle of the Phone screen: the banner, the mirror
-// and the keys below it.
+// and the keys below it, then unlock without asking's strip while it is on.
 func (a *app) phoneCenter(c *mg.Context, d gateway.DeviceView) {
 	p := pal(c)
+	if remotepinky.IsRemote(d.Info.ID) {
+		a.remotePhoneCenter(c, d)
+		return
+	}
 	if a.chk.showing == d.Info.ID {
 		a.checkupPanel(c, d)
+		return
+	}
+	if a.helperRunning(d.Info.ID) {
+		// Pinky lets go of the phone while it installs the helper, which
+		// would show it offline meanwhile (helper.go).
+		a.helperInstallingPage(c, d)
+		return
+	}
+	if d.Paused {
+		a.pausedPage(c, d)
 		return
 	}
 	if d.Status == gateway.DeviceConnecting {
@@ -88,53 +110,53 @@ func (a *app) phoneCenter(c *mg.Context, d gateway.DeviceView) {
 	}
 	if lockedOnWiFi(d) {
 		// Locked on Wi-Fi: Pinky waits until it is unlocked (wifi.go).
-		mg.Column(c).AlignItems(mg.Center).Gap(12).MaxWidth(420).Children(func() {
+		mg.Column(c).AlignItems(mg.Center).Gap(sp2).MaxWidth(420).Children(func() {
 			mg.Box(c).Size(200, 420).Radius(32).Border(2, p.line2).Background(p.bg2).Center().Children(func() {
-				mg.Icon(c, icLock).FontSize(30).TextColor(p.ink3)
+				mg.Icon(c, icLock).FontSize(iconHero).TextColor(p.ink3)
 			})
-			mg.Text(c, locales.PhoneLockedWiFiTitle(d.Info.Name)).FontSize(16).FontWeight(600)
-			mg.Text(c, locales.PhoneLockedWiFiDetail()).FontSize(13.5).TextColor(p.ink2).TextAlign(mg.Center)
+			stateTitle(c, locales.PhoneLockedWiFiTitle(d.Info.Name))
+			stateDetail(c, locales.PhoneLockedWiFiDetail())
 			a.removeLink(c, d)
 		})
 		return
 	}
 	if d.Status == gateway.DeviceOffline || d.Info.State == driver.StateOffline {
-		mg.Column(c).AlignItems(mg.Center).Gap(12).Children(func() {
-			ic := icWifiOff
-			if d.Info.Virtual {
-				ic = icMonitor
-			}
+		mg.Column(c).AlignItems(mg.Center).Gap(sp2).Children(func() {
+			ic := offlineIcon(d)
 			mg.Box(c).Size(200, 420).Radius(32).Border(2, p.line2).Background(p.bg2).Center().Children(func() {
-				mg.Icon(c, ic).FontSize(30).TextColor(p.ink3)
+				mg.Icon(c, ic).FontSize(iconHero).TextColor(p.ink3)
 			})
-			mg.Text(c, locales.PhoneOffline(d.Info.Name)).FontSize(16).FontWeight(600)
-			mg.Row(c).Gap(4).AlignItems(mg.Baseline).Children(func() {
-				detail := d.Info.Detail
-				switch {
-				case networkOfflineText(d) != "":
-					detail = networkOfflineText(d)
-				case detail == "" && d.Info.Virtual:
-					detail = locales.PhoneVirtualNotRunning()
-				case detail == "":
-					detail = locales.PhoneNotConnected()
-				default:
-					detail += "."
-				}
-				mg.Text(c, detail).FontSize(13.5).TextColor(p.ink2)
-				if !a.canStartVirtual(d) && linkButton(c, locales.PhoneReconnect()).Clicked() {
+			stateTitle(c, locales.PhoneOffline(d.Info.Name))
+			detail := d.Info.Detail
+			switch {
+			case d.Info.Setup == driver.SetupNetworkAway && d.Info.Via == driver.ViaTailscale && a.byHandAway(c, d.Info.ID) != "":
+				detail = locales.PhoneByHandAway(d.Info.Name, a.byHandAway(c, d.Info.ID))
+			case networkOfflineText(d) != "":
+				detail = networkOfflineText(d)
+			case detail == "" && d.Info.Virtual:
+				detail = locales.PhoneVirtualNotRunning()
+			case detail == "":
+				detail = locales.PhoneNotConnected()
+			default:
+				detail += "."
+			}
+			stateDetail(c, detail)
+			if a.canStartVirtual(d) {
+				a.startVirtualButton(c, d)
+			}
+			// Reconnect and Checkup side by side, then Remove, quieter.
+			mg.Row(c).Gap(sp2).Margin(sp1, 0, 0, 0).Children(func() {
+				if !a.canStartVirtual(d) && button(c, locales.PhoneReconnect(), btnOpt{kind: btnPrimary}).Label(locales.PhoneReconnect()).Clicked() {
 					a.page = pageAddPhone
 					a.add.reset(a)
 					if d.Info.Virtual && a.launcher() != nil {
 						a.add.step = "virtual"
 					}
 				}
+				if button(c, locales.PhoneCheckup(), btnOpt{}).Label(locales.PhoneCheckup()).Clicked() {
+					a.openCheckup(d)
+				}
 			})
-			if a.canStartVirtual(d) {
-				a.startVirtualButton(c, d)
-			}
-			if linkButton(c, locales.PhoneCheckup()).Clicked() {
-				a.openCheckup(d)
-			}
 			a.removeLink(c, d)
 		})
 		return
@@ -149,6 +171,12 @@ func (a *app) phoneCenter(c *mg.Context, d gateway.DeviceView) {
 		a.lostPage(c, d)
 		return
 	}
+	if onOwnHotspot(d) {
+		// The computer is on the phone's own Personal Hotspot, where the
+		// device service does not reach it (wifi.go).
+		hotspotPage(c, d)
+		return
+	}
 	if changedOnWiFi(d) {
 		// What answers for it over the network lacks its mark (wifi.go).
 		a.changedPage(c, d)
@@ -158,23 +186,48 @@ func (a *app) phoneCenter(c *mg.Context, d gateway.DeviceView) {
 		// Connected, and waiting for a step (gateway.DeviceNeedsSetup),
 		// which the page says as the phone's checkup does.
 		w := a.setupStep(d)
-		mg.Column(c).AlignItems(mg.Center).Gap(10).MaxWidth(420).Children(func() {
-			mg.Icon(c, icAlert).FontSize(28).TextColor(p.amberDot)
-			mg.Text(c, locales.PhoneNeedsSetup(d.Info.Name)).FontSize(16).FontWeight(600)
+		// An app on the iPhone holds the camera or microphone: nothing to
+		// set up or fix in Pinky, which connects once it lets go.
+		mediaInUse := d.Info.Setup == driver.SetupMediaInUse && w.title != ""
+		// No higher than the stage, for the helper's teams to scroll in the
+		// room the rest leaves them: the page does not scroll.
+		mg.Column(c).AlignItems(mg.Center).Gap(sp2).MaxWidth(420).MinHeight(0).Children(func() {
+			mg.Icon(c, icAlert).FontSize(iconHero).TextColor(p.amberDot)
+			if mediaInUse {
+				stateTitle(c, w.title)
+			} else {
+				stateTitle(c, locales.PhoneNeedsSetup(d.Info.Name))
+			}
 			if w.text != "" {
-				mg.Text(c, w.text).FontSize(13.5).TextColor(p.ink2).TextAlign(mg.Center)
+				stateDetail(c, w.text)
 			}
 			if w.detail && d.Info.Detail != "" && d.Info.Detail != w.text {
 				// What the words leave to the driver: which USB driver
 				// to install, why the disk image did not mount.
-				mg.Text(c, d.Info.Detail).FontSize(12.5).TextColor(p.ink3).TextAlign(mg.Center)
+				mg.Text(c, d.Info.Detail).FontSize(fsCaption).LineHeight(1.4).TextColor(p.ink3).TextAlign(mg.Center)
 			}
-			if d.Info.Virtual && d.Info.Setup == driver.SetupPreparing {
+			// On a Mac with Xcode, Pinky installs a missing helper from
+			// here (helper.go), and the checkup is a link below.
+			installs := needsHelper(d) && a.helperInstall(c, d.Info.ID, d.Info.Name,
+				helperOpt{again: !d.Info.HelperExpires.IsZero(), center: true, note: true, fit: true})
+			switch {
+			case installs:
+				if linkButton(c, locales.PhoneCheckup()).Clicked() {
+					a.openCheckup(d)
+				}
+			case d.Info.Virtual && d.Info.Setup == driver.SetupPreparing:
 				spinner(c) // the Simulator helper builds: nothing to fix
-			} else if button(c, locales.PhoneCheckupFix(), btnOpt{kind: btnPrimary}).Clicked() {
-				a.openCheckup(d)
+			case mediaInUse:
+				guideWaiting(c, w.note)
+			default:
+				if button(c, locales.PhoneCheckupFix(), btnOpt{kind: btnPrimary}).Clicked() {
+					a.openCheckup(d)
+				}
 			}
 			switch {
+			case installs:
+			case mediaInUse:
+				// No steps to show: the page says what to do.
 			case d.Info.Virtual:
 				if d.Info.Setup == driver.SetupSimulatorHelper && linkButton(c, locales.CheckSimHelperRetry()).Clicked() {
 					a.startVirtualPhone(d)
@@ -202,14 +255,129 @@ func (a *app) phoneCenter(c *mg.Context, d gateway.DeviceView) {
 		return
 	}
 
+	a.phoneLive(c, d)
+}
+
+// phoneLive is the bezel, the live (or still) picture, and the keys, once
+// the phone is online and not on a setup or paused page.
+func (a *app) phoneLive(c *mg.Context, d gateway.DeviceView) {
+	p := pal(c)
 	t := a.taskOf(d.Info.ID)
+	want, inControl := a.controlFor(d, t)
+
+	// While an agent works on its own display in the background, the
+	// mirror shows that display, unless the person chose the phone's own
+	// screen; the agent's outline belongs on its display only.
+	var m *mirror
+	bgTask := false
+	if a.pageStill(d, t) {
+		m = a.stillFor(d.Info.ID)
+	} else {
+		m, bgTask = a.screenFor(d, t, false)
+	}
+
+	// The banner has its own room above the mirror, which shrinks for it:
+	// over the phone's screen it would hide what the person wants to
+	// click there. It comes and goes between the person's gestures on the
+	// mirror, as a touch starts the takeover that shows it: a mirror
+	// moving under a finger still down would end the touch elsewhere.
+	if !m.down && !m.scrolling {
+		a.control[d.Info.ID] = want
+	}
+	banner := a.control[d.Info.ID]
+
+	// Size the phone to the room the window gives it.
+	w, h := c.Size()
+	availH := h - headerHeight - 2*stagePad - stageGap - dockHeight
+	availW := w - sidebarWidth - rightPanelWidth - 2*stagePad
+	if banner != (controlText{}) {
+		availH -= a.controlBanner(c, d.Info.ID, banner, min(460, availW)) + stageGap
+	} else if remotepinky.IsRemote(d.Info.ID) {
+		availH -= a.remoteBanner(c, d, min(460, availW)) + stageGap
+	} else if rh := a.helperReminder(c, d, min(reminderWidth, availW), availH-phoneFloor-stageGap); rh > 0 {
+		// A reminder that the helper stops working soon takes the
+		// banner's place, and room, of which it leaves the phone its
+		// least height (checkup_iphone.go).
+		availH -= rh + stageGap
+	}
+	// While unlock without asking is on, a strip under the keys says so.
+	strip := a.showsWindow(d)
+	if strip {
+		availH -= windowStripHeight + stageGap
+	}
+	watching := m.agent
+	shown := t
+	if bgTask && !watching {
+		shown = nil
+	}
+	aspect := m.aspect(d)
+	const bezel = 9
+	ph := min(availH, (availW-2*bezel)/aspect+2*bezel)
+	ph = max(ph, phoneFloor)
+	sw := (ph - 2*bezel) * aspect
+	// The bezel takes the screen's shape, turned with the phone (bezel.go).
+	radius, inner := bezelRadius(bezelOf(d), sw, ph-2*bezel, bezel)
+
+	// Keyed, the phone and its keys stay themselves as the banner comes
+	// and goes before them: the mirror keeps the keyboard's focus.
+	fig := mg.Box(c.Key("phone-" + d.Info.ID)).Width(sw + 2*bezel).Height(ph).Shrink(0).Radius(radius).Background(p.phone).Padding(bezel)
+	fig.Shadow(0, 2, 6, 0, p.shadowLo).Shadow(0, 18, 44, 0, p.shadowHi)
+	if inControl {
+		fig.Shadow(0, 0, 0, 2, p.ink2)
+	} else {
+		// The phone's metal edge, which keeps a dark phone apart from a dark page.
+		fig.Shadow(0, 0, 0, 1, p.rim)
+	}
+	fig.Label(locales.PhoneScreenLabel(d.Info.Name)).Children(func() {
+		a.mirrorView(c, m, d, shown, inner, onPage)
+	})
+
+	// The keys: Back, Home and Recents on Android, Home on iPhone, after
+	// the switch between the agent's screen and the phone's own.
+	dock := mg.Row(c.Key("keys-"+d.Info.ID)).Height(dockHeight).Padding(sp1).Gap(2).AlignItems(mg.Center).
+		Radius(rCard).Background(p.card).Border(1, p.line)
+	if !p.dark {
+		dock.Shadow(0, 1, 2, 0, p.shadowLo).Shadow(0, 4, 14, 0, mg.RGBA(18, 18, 28, 0.06))
+	}
+	dock.Children(func() {
+		if bgTask && (watching || a.phoneChosen(d.Info.ID, t)) {
+			which := 0
+			if !watching {
+				which = 1
+			}
+			seg := mg.Segmented(c.Key("screen-"+d.Info.ID), &which, locales.PhoneAgentScreen(agentOrTheAgent(t)), locales.PhonePhoneScreen()).Label(locales.PhoneShowOnMirror())
+			if seg.Changed() {
+				a.bg.phone[d.Info.ID] = ""
+				if which == 1 {
+					a.bg.phone[d.Info.ID] = t.ID
+				}
+			}
+			dockSeparator(c)
+		}
+		off := ""
+		if watching {
+			// Keys act on the phone's own screen, not the agent's.
+			off = locales.PhoneKeysAgentScreen(agentOrTheAgent(t))
+		}
+		a.phoneKeys(c, d, dockKey, off)
+		dockSeparator(c)
+		a.moreControls(c, d, m)
+	})
+	if strip {
+		a.windowStrip(c, d, min(460, availW))
+	}
+}
+
+// controlFor is what the "You're in control" banner says about the phone,
+// nothing while the agents have it, and whether the person holds the phone:
+// they took over, or the agent handed it to them.
+func (a *app) controlFor(d gateway.DeviceView, t *gateway.TaskView) (want controlText, inControl bool) {
 	agent := ""
 	if t != nil && running(t.State) {
 		agent = nonEmpty(t.Agent, locales.AgentGenericStart())
 	}
-	inControl := d.Status == gateway.DeviceInControl
+	inControl = d.Status == gateway.DeviceInControl
 	ho, handoff := a.handoffFor(d.Info.ID)
-	var want controlText
 	switch {
 	case handoff && !a.isLocked(d) && t != nil && t.State == gateway.TaskPaused:
 		// The person took over and the agent waits with phone_handoff.
@@ -226,101 +394,54 @@ func (a *app) phoneCenter(c *mg.Context, d gateway.DeviceView) {
 	case inControl:
 		want = controlText{locales.PhoneBannerInControl(), locales.PhoneBannerHandBackHint()}
 	}
+	return want, inControl
+}
 
-	// While an agent works on its own display in the background, the
-	// mirror shows that display, unless the person chose the phone's own
-	// screen; the agent's outline belongs on its display only.
-	m, bgTask := a.screenFor(d, t, false)
-
-	// The banner has its own room above the mirror, which shrinks for it:
-	// over the phone's screen it would hide what the person wants to
-	// click there. It comes and goes between the person's gestures on the
-	// mirror, as a touch starts the takeover that shows it: a mirror
-	// moving under a finger still down would end the touch elsewhere.
-	if !m.down && !m.scrolling {
-		a.control[d.Info.ID] = want
-	}
-	banner := a.control[d.Info.ID]
-
-	// Size the phone to the room the window gives it.
-	w, h := c.Size()
-	availH := h - 58 - 32 - 14 - 36
-	availW := w - sidebarWidth - rightPanelWidth - 32
-	if banner != (controlText{}) {
-		availH -= a.controlBanner(c, d.Info.ID, banner, min(460, availW)) + 14
-	} else {
-		// A reminder that the helper stops working soon takes the
-		// banner's place, and room (checkup_iphone.go).
-		availH -= a.helperReminder(c, d, min(520, availW))
-	}
-	watching := m.agent
-	shown := t
-	if bgTask && !watching {
-		shown = nil
-	}
-	aspect := m.aspect(d)
-	const bezel = 9
-	ph := min(availH, (availW-2*bezel)/aspect+2*bezel)
-	ph = max(ph, 240)
-	sw := (ph - 2*bezel) * aspect
-	// The bezel takes the screen's shape, turned with the phone (bezel.go).
-	radius, inner := bezelRadius(bezelOf(d), sw, ph-2*bezel, bezel)
-
-	// Keyed, the phone and its keys stay themselves as the banner comes
-	// and goes before them: the mirror keeps the keyboard's focus.
-	fig := mg.Box(c.Key("phone-" + d.Info.ID)).Width(sw + 2*bezel).Height(ph).Shrink(0).Radius(radius).Background(p.phone).Padding(bezel)
-	fig = shadow(c, fig)
-	if inControl {
-		fig.Shadow(0, 0, 0, 2, p.ink2)
-	}
-	fig.Label(locales.PhoneScreenLabel(d.Info.Name)).Children(func() {
-		a.mirrorView(c, m, d, shown, inner, false)
-	})
-
-	// The keys: Back, Home and Recents on Android, Home on iPhone, after
-	// the switch between the agent's screen and the phone's own.
-	mg.Row(c.Key("keys-" + d.Info.ID)).Gap(4).AlignItems(mg.Center).Children(func() {
-		if bgTask && (watching || a.phoneChosen(d.Info.ID, t)) {
-			which := 0
-			if !watching {
-				which = 1
-			}
-			seg := mg.Segmented(c.Key("screen-"+d.Info.ID), &which, locales.PhoneAgentScreen(agentOrTheAgent(t)), locales.PhonePhoneScreen()).Label(locales.PhoneShowOnMirror())
-			if seg.Changed() {
-				a.bg.phone[d.Info.ID] = ""
-				if which == 1 {
-					a.bg.phone[d.Info.ID] = t.ID
-				}
-			}
-			mg.Box(c).Size(1, 20).Background(p.line2).Margin(0, 6)
+// phoneKeys are the phone's keys, size DIPs wide: Back, Home and Recents
+// on Android, Home on an iPhone or iPad. off, when set, turns them off and
+// says why.
+func (a *app) phoneKeys(c *mg.Context, d gateway.DeviceView, size float32, off string) {
+	p := pal(c)
+	key := func(ic *mg.SVG, label string, k driver.Key) {
+		b := mg.ButtonBase(c).Size(size, size-4).Radius(rControl).Center().Label(label).Tooltip(label)
+		col := p.ink2
+		if off != "" {
+			b.Disabled(true).Tooltip(off)
+			col = p.ink3
+		} else if b.Hovered() {
+			b.Background(p.bg3)
+			col = p.ink
 		}
-		key := func(ic *mg.SVG, label string, k driver.Key) {
-			b := mg.ButtonBase(c).Size(40, 36).Radius(9).Center().Label(label).Tooltip(label)
-			col := p.ink2
-			if watching {
-				// Keys act on the phone's own screen, not the agent's.
-				b.Disabled(true).Tooltip(locales.PhoneKeysAgentScreen(agentOrTheAgent(t)))
-				col = p.ink3
-			} else if b.Hovered() {
-				b.Background(p.bg3)
-				col = p.ink
-			}
-			if b.Clicked() && !watching {
-				id := d.Info.ID
-				a.call(id, locales.PhonePressKey(label), func() error { return a.api.Key(id, k) })
-			}
-			b.TextColor(col).Children(func() { mg.Icon(c, ic).FontSize(18) })
+		if b.Clicked() && off == "" {
+			id := d.Info.ID
+			in := a.inputOf(id)
+			a.call(id, locales.PhonePressKey(label), func() error { return sendRemoteOrAPIKey(a.api, in, id, k) })
 		}
-		if d.Info.Platform != driver.IOS {
-			key(icBack, locales.PhoneKeyBack(), driver.KeyBack)
-		}
-		key(icHome, locales.PhoneKeyHome(), driver.KeyHome)
-		if d.Info.Platform != driver.IOS {
-			key(icRecents, locales.PhoneKeyRecents(), driver.KeyRecents)
-		}
-		mg.Box(c).Size(1, 20).Background(p.line2).Margin(0, 6)
-		a.moreControls(c, d, m)
-	})
+		b.TextColor(col).Children(func() { mg.Icon(c, ic).FontSize(iconLarge) })
+	}
+	if d.Info.Platform != driver.IOS {
+		key(icBack, locales.PhoneKeyBack(), driver.KeyBack)
+	}
+	key(icHome, locales.PhoneKeyHome(), driver.KeyHome)
+	if d.Info.Platform != driver.IOS {
+		key(icRecents, locales.PhoneKeyRecents(), driver.KeyRecents)
+	}
+}
+
+// The stage: the room around the phone, the gap between the banner, the
+// phone and its keys, the dock of keys under it, and the least height of
+// the phone with its bezel, which a window too small for it cuts.
+const (
+	stagePad   = sp5
+	stageGap   = sp4
+	dockKey    = 36 // a key's width; its height is 4 less
+	dockHeight = dockKey - 4 + 2*sp1 + 2
+	phoneFloor = 240
+)
+
+// dockSeparator parts the dock's groups of keys.
+func dockSeparator(c *mg.Context) {
+	mg.Box(c).Size(1, 18).Background(pal(c).line2).Margin(0, sp1)
 }
 
 // controlText is what the "You're in control" banner says: its bold start
@@ -337,14 +458,14 @@ const controlLines = 3
 // to leave it room.
 func (a *app) controlBanner(c *mg.Context, id string, text controlText, width float32) float32 {
 	p := pal(c)
-	spans := []mg.Span{{Text: text.bold, Weight: 650, Color: p.ink}, {Text: text.rest, Color: p.ink2}}
+	spans := []mg.Span{{Text: text.bold, Weight: fwSemibold, Color: p.ink}, {Text: text.rest, Color: p.ink2}}
 	label := locales.PhoneHandBack()
 	height := controlBannerHeight(c, spans, label, width)
-	b := mg.Row(c).Width(width).Height(height).Shrink(0).
-		Padding(10, 10, 10, 16).Radius(12).Background(p.panel).Border(1, p.line2).Gap(10).AlignItems(mg.Center).
+	b := mg.Row(c.Key("control-"+id)).Width(width).Height(height).Shrink(0).Transition(bannerIn()).
+		Padding(bannerPadY, bannerPadY, bannerPadY, bannerPadX).Radius(rCard).Background(p.panel).Border(1, p.line2).Gap(10).AlignItems(mg.Center).
 		Role(mg.RoleStatus)
 	shadow(c, b).Children(func() {
-		mg.Icon(c, icHand).FontSize(18).TextColor(p.ink2)
+		mg.Icon(c, icHand).FontSize(bannerIcon).TextColor(p.ink2)
 		mg.RichText(c, spans...).Grow(1).MinWidth(0).MaxLines(controlLines)
 		if button(c, label, btnOpt{kind: btnPrimary}).Clicked() {
 			a.handBack(id)
@@ -358,12 +479,19 @@ func (a *app) controlBanner(c *mg.Context, id string, text controlText, width fl
 // after the padding, the border, the icon, the gaps and Hand back (its
 // label, padding and border), and the banner is no shorter than Hand back.
 func controlBannerHeight(c *mg.Context, spans []mg.Span, label string, width float32) float32 {
-	lw, _ := c.MeasureText(0, mg.Span{Text: label, Size: 14, Weight: 500})
-	tw := width - (16 + 10 + 2) - 18 - 2*10 - (lw + 2*14 + 2)
+	tw := width - (bannerPadX + bannerPadY + 2) - bannerIcon - 2*10 - buttonWidth(c, label, false)
 	_, th := c.MeasureText(max(tw, 1), spans...)
 	_, line := c.MeasureText(0, spans...)
-	return max(min(th, controlLines*line), 34) + 2*10 + 2
+	return max(min(th, controlLines*line), buttonHeight) + 2*bannerPadY + 2
 }
+
+// The control banner's padding: bannerPadY above, below and after Hand
+// back, bannerPadX before the hand; and the hand's size.
+const (
+	bannerPadY = 10
+	bannerPadX = sp4
+	bannerIcon = iconLarge
+)
 
 // moreControls is the ⋯ button under the mirror and its popover.
 func (a *app) moreControls(c *mg.Context, d gateway.DeviceView, m *mirror) {
@@ -371,7 +499,7 @@ func (a *app) moreControls(c *mg.Context, d gateway.DeviceView, m *mirror) {
 	id := d.Info.ID
 	open := a.more[id]
 	a.phoneWiFiOf(c, d) // read before the menu opens, which may offer to move it to Wi-Fi
-	b := mg.ButtonBase(c.Key("more-"+id)).Size(40, 36).Radius(9).Center().Label(locales.PhoneMoreControls()).Tooltip(locales.PhoneMoreControls())
+	b := mg.ButtonBase(c.Key("more-"+id)).Size(dockKey, dockKey-4).Radius(rControl).Center().Label(locales.PhoneMoreControls()).Tooltip(locales.PhoneMoreControls())
 	col := p.ink2
 	if b.Hovered() || open {
 		b.Background(p.bg3)
@@ -380,46 +508,70 @@ func (a *app) moreControls(c *mg.Context, d gateway.DeviceView, m *mirror) {
 	if b.Clicked() {
 		open = !open
 	}
-	b.TextColor(col).Children(func() { mg.Icon(c, icMore).FontSize(18) })
+	b.TextColor(col).Children(func() { mg.Icon(c, icMore).FontSize(iconLarge) })
 	mg.PopoverBase(c, b, &open, func(panel mg.Element) {
-		menuPanel(c, panel).Width(290).Margin(6, 0, 0, 0)
-		if menuItem(c, locales.PhoneTakeScreenshot(), mg.Color{}).Clicked() {
+		menuPanel(c, panel).Width(300).Margin(sp2, 0, 0, 0)
+		if menuItem(c, icCamera, locales.PhoneTakeScreenshot(), mg.Color{}).Clicked() {
 			open = false
 			a.saveScreenshot(m, d.Info.Name)
 		}
-		if menuItem(c, locales.PhoneCheckup(), mg.Color{}).Clicked() {
+		if menuItem(c, icWindow, locales.PhoneOpenWindow(), mg.Color{}).Clicked() {
 			open = false
-			a.openCheckup(d)
+			a.openPhoneWindow(id)
 		}
-		a.phoneWiFiMenu(c, d, func() { open = false })
-		menuItem(c, locales.PhoneRecordScreen(), p.ink3).Disabled(true).Tooltip(locales.PhoneRecordScreenTooltip())
-		menuItem(c, locales.PhoneRotate(), p.ink3).Disabled(true).Tooltip(locales.PhoneRotateTooltip())
+		if !remotepinky.IsRemote(d.Info.ID) {
+			if menuItem(c, icCheckup, locales.PhoneCheckup(), mg.Color{}).Clicked() {
+				open = false
+				a.openCheckup(d)
+			}
+		}
+		if d.Info.State == driver.StateOnline && d.Status != gateway.DeviceOffline {
+			if a.logsSupported(d) {
+				if menuItem(c, icHistory, locales.PhoneRuntimeLogs(), mg.Color{}).Clicked() {
+					open = false
+					a.openLogs(d)
+				}
+			} else if d.Features.Logs || !remotepinky.IsRemote(d.Info.ID) {
+				menuItem(c, icHistory, locales.PhoneRuntimeLogs(), p.ink3).Disabled(true).Tooltip(locales.PhoneRuntimeLogsNone())
+			}
+		}
+		if !remotepinky.IsRemote(d.Info.ID) {
+			a.phoneWiFiMenu(c, d, func() { open = false })
+		}
+		menuItem(c, icVideo, locales.PhoneRecordScreen(), p.ink3).Disabled(true).Tooltip(locales.PhoneRecordScreenTooltip())
+		if !remotepinky.IsRemote(d.Info.ID) {
+			a.rotateMenu(c, d, func() { open = false })
+		}
 		mg.Box(c).Height(1).Background(p.line).Margin(6, 4)
-		mg.Row(c).Gap(10).Padding(6, 10).AlignItems(mg.Center).Children(func() {
+		mg.Row(c).Gap(sp3).Padding(sp2, 10).AlignItems(mg.Center).Children(func() {
 			ink := p.ink
 			desc := locales.PhoneBackgroundDesc()
 			if !d.Features.Background {
 				ink = p.ink3
 				desc = locales.PhoneBackgroundUnsupported()
 			}
-			mg.Column(c).Grow(1).Children(func() {
-				mg.Text(c, locales.PhoneWorkInBackground()).FontSize(14).TextColor(ink)
-				mg.Text(c, desc).FontSize(12.5).TextColor(p.ink2)
-			})
+			menuText(c, icLayer, locales.PhoneWorkInBackground(), desc, ink)
 			on := a.bg.on[id] && d.Features.Background
 			sw := toggle(c.Key("bg-pop-"+id), &on, locales.PhoneWorkInBackground()).Disabled(!d.Features.Background)
 			if sw.Changed() && d.Features.Background {
 				a.setBackground(d, on)
 			}
 		})
-		if a.canRemove() {
+		a.windowMenuRow(c, d)
+		if a.canPause() || a.canRemove() {
 			mg.Box(c).Height(1).Background(p.line).Margin(6, 4)
-			if menuItem(c, locales.RemovePhoneMenu(), p.red).Clicked() {
+		}
+		a.pauseMenuItem(c, d, func() { open = false })
+		if a.canRemove() {
+			if menuItem(c, icDelete, locales.RemovePhoneMenu(), p.red).Clicked() {
 				open = false
 				a.askRemove(d)
 			}
 		}
 	})
+	if !open && a.uw.choosing == id && a.uw.where == "menu" {
+		a.uw.choosing = "" // the menu closed before a length was picked
+	}
 	a.more[id] = open
 }
 
@@ -466,6 +618,7 @@ const (
 	tileMaxWidth   = 232
 	tileGap        = 16
 	gridPad        = 16
+	gridTop        = sp6
 )
 
 // tileColumns returns how many columns the tiles of phones phones take
@@ -478,7 +631,8 @@ func tileColumns(room float32, phones int) (n int, width float32) {
 	return n, max(width, tileMinWidth)
 }
 
-// allPhonesGrid shows a live tile per phone; a click selects it. The
+// allPhonesGrid shows a tile per phone, live or with its last picture
+// (tileStill); a click selects it. The
 // tiles sit in columns centered in the room between the sidebar and the
 // right panel, a last row that is not full starting in the first column,
 // and scroll under the page's header when there are more than the window
@@ -492,7 +646,7 @@ func (a *app) allPhonesGrid(c *mg.Context) {
 	for i := range tracks {
 		tracks[i] = mg.Fixed(width)
 	}
-	mg.Scroll(c).Grow(1).MinWidth(0).Padding(24, gridPad, gridPad, gridPad).Label(locales.PhoneAllPhones()).
+	mg.Scroll(c).Grow(1).MinWidth(0).Padding(gridTop, gridPad, gridPad, gridPad).Label(locales.PhoneAllPhones()).
 		Children(func() { a.phoneTiles(c, tracks, width) })
 }
 
@@ -508,19 +662,21 @@ func (a *app) phoneTiles(c *mg.Context, cols []mg.Track, width float32) {
 			offline := d.Status == gateway.DeviceOffline || d.Info.State == driver.StateOffline
 			// Connected, waiting for a step: not open, so nothing to mirror.
 			setup := !offline && d.Info.State != driver.StateOnline
-			tile := mg.Box(c.Key("tile-"+d.Info.ID)).Radius(14).Border(1, p.line).Background(p.panel)
-			if asks {
-				tile.Border(1, p.amberEdge).Shadow(0, 0, 0, 1, p.amberEdge)
+			tile := card(c, mg.Box(c.Key("tile-"+d.Info.ID)))
+			hovered := tile.Hovered()
+			switch {
+			case asks:
+				// A soft amber halo, not a heavy frame.
+				tile.Border(1, p.amberEdge).Shadow(0, 0, 0, 3, p.amberEdge.Alpha(0.16))
+			case hovered:
+				tile.Border(1, p.line2)
 			}
 			if offline {
-				tile.Background(p.bg2)
+				tile.Background(p.group)
 			}
-			hovered := tile.Hovered()
-			if a.canRemove() {
-				tile.ContextMenu(func(m *mg.Menu) { a.removeMenuItem(m, d) })
-			}
+			tile.ContextMenu(func(m *mg.Menu) { a.phoneMenu(m, d) })
 			tile.Children(func() {
-				sel := mg.ButtonBase(c).Column().AlignItems(mg.Stretch).Justify(mg.Start).FillWidth().Padding(14).Gap(10).Radius(14).Label(locales.PhoneShow(d.Info.Name))
+				sel := mg.ButtonBase(c).Column().AlignItems(mg.Stretch).Justify(mg.Start).FillWidth().Padding(14).Gap(sp3).Radius(rCard).Label(locales.PhoneShow(d.Info.Name))
 				if sel.Clicked() {
 					a.selectPhone(d.Info.ID)
 				}
@@ -538,13 +694,19 @@ func (a *app) phoneTiles(c *mg.Context, cols []mg.Track, width float32) {
 						slot.Children(func() {
 							mini := mg.Box(c).Size(pw, ph).Shrink(0).Radius(radius).Border(2, p.line2).Background(p.bg3).Center()
 							if offline {
-								mini.Children(func() { mg.Icon(c, icWifiOff).FontSize(26).TextColor(p.ink3) })
+								mini.Children(func() { mg.Icon(c, offlineIcon(d)).FontSize(iconBig).TextColor(p.ink3) })
 							} else {
-								mini.Children(func() { mg.Icon(c, icAlert).FontSize(26).TextColor(p.amberDot) })
+								mini.Children(func() { mg.Icon(c, icAlert).FontSize(iconBig).TextColor(p.amberDot) })
 							}
 						})
 					default:
-						m, bgTask := a.screenFor(d, t, true)
+						var m *mirror
+						bgTask := false
+						if a.tileStill(d, t) {
+							m = a.stillFor(d.Info.ID)
+						} else {
+							m, bgTask = a.screenFor(d, t, true)
+						}
 						pw, ph, sw, sh := fitBezel(m.aspect(d), slotW, tileSlotHeight, 5)
 						radius, inner := bezelRadius(kind, sw, sh, 5)
 						slot.Children(func() {
@@ -553,19 +715,20 @@ func (a *app) phoneTiles(c *mg.Context, cols []mg.Track, width float32) {
 								if bgTask && !m.agent {
 									shown = nil
 								}
-								a.mirrorView(c, m, d, shown, inner, true)
+								a.mirrorView(c, m, d, shown, inner, onTile)
 							})
 						})
 					}
 					mg.Column(c).Gap(2).Children(func() {
-						mg.Row(c).Gap(7).AlignItems(mg.Center).Children(func() {
+						mg.Row(c).Gap(sp2).AlignItems(mg.Center).Children(func() {
 							statusDot(c, d)
-							name := mg.Text(c, d.Info.Name).FontWeight(650)
+							name := mg.Text(c, d.Info.Name).FontWeight(fwSemibold).SingleLine()
 							if offline {
 								name.TextColor(p.ink2)
 							}
+							a.tileBattery(c, d)
 						})
-						mg.Text(c, statusLine(d)).FontSize(13).TextColor(p.ink2).SingleLine()
+						mg.Text(c, statusLine(d)).FontSize(fsCaption).TextColor(p.ink2).Padding(0, 0, 0, 16).SingleLine()
 					})
 				})
 				run := t != nil && running(t.State)
@@ -596,6 +759,61 @@ func (a *app) phoneTiles(c *mg.Context, cols []mg.Track, width float32) {
 	})
 }
 
+// tileStill reports whether a phone's tile in All phones shows the
+// phone's last picture instead of its live screen: an iPhone that no task
+// runs on and the person does not hold. While a view of an iPhone's
+// display stream is open, iOS shows screen sharing and never locks the
+// phone by itself, so All phones, Pinky's home page, would keep an idle
+// iPhone awake for as long as it shows. An Android phone's tile stays
+// live: its stream (scrcpy, which does not turn the screen on) costs the
+// phone nothing, and the phone sleeps and locks as usual.
+func (a *app) tileStill(d gateway.DeviceView, t *gateway.TaskView) bool {
+	if d.Info.Platform != driver.IOS || d.Status == gateway.DeviceInControl {
+		return false
+	}
+	if pw := a.phoneWins[d.Info.ID]; pw != nil && pw.mirror != nil {
+		return false // the phone's own window shows it live: its stream is open anyway
+	}
+	if t != nil && running(t.State) {
+		return false
+	}
+	_, handoff := a.handoffFor(d.Info.ID)
+	return !handoff
+}
+
+// pageLookFor is how long a locked iPhone's page stays live after the
+// pointer leaves or the last input, so manual unlocking works without
+// flapping the stream on brief pointer passes.
+const pageLookFor = 10 * time.Second
+
+// pageStill reports whether the phone's page should show a still picture
+// instead of a live stream: a locked iPhone matching tileStill, with no
+// computer unlock pending and no recent pointer/input activity. This lets
+// a woken lock screen turn off instead of staying lit indefinitely.
+func (a *app) pageStill(d gateway.DeviceView, t *gateway.TaskView) bool {
+	if d.Status != gateway.DeviceLocked || a.unlocks[d.Info.ID] || !a.tileStill(d, t) {
+		return false
+	}
+	m := a.mirrors[d.Info.ID]
+	if m == nil {
+		return true
+	}
+	if m.pointerOn {
+		return false
+	}
+	wait := pageLookFor - time.Since(m.lookedAt)
+	if wait <= 0 {
+		return true
+	}
+	if !m.lookDue {
+		m.lookDue = true
+		time.AfterFunc(wait, func() {
+			a.post(func() { m.lookDue = false })
+		})
+	}
+	return false
+}
+
 // tileMore is the ⋯ button on a phone's tile in All phones, which shows
 // while the pointer is on the tile; its menu removes the phone.
 func (a *app) tileMore(c *mg.Context, d gateway.DeviceView, hovered bool) {
@@ -617,10 +835,10 @@ func (a *app) tileMore(c *mg.Context, d gateway.DeviceView, hovered bool) {
 	if b.Hovered() || open {
 		col = p.ink
 	}
-	b.TextColor(col).Children(func() { mg.Icon(c, icMore).FontSize(16) })
+	b.TextColor(col).Children(func() { mg.Icon(c, icMore).FontSize(iconBody) })
 	mg.PopoverBase(c, b, &open, func(panel mg.Element) {
 		menuPanel(c, panel).Width(220).Margin(6, 0, 0, 0)
-		if menuItem(c, locales.RemovePhoneMenu(), p.red).Clicked() {
+		if menuItem(c, icDelete, locales.RemovePhoneMenu(), p.red).Clicked() {
 			open = false
 			a.askRemove(d)
 		}
@@ -633,4 +851,28 @@ func b2f(b bool) float32 {
 		return 1
 	}
 	return 0
+}
+
+// stateTitle and stateDetail are the words of a phone page that shows a
+// state instead of the phone, such as offline or waiting for a step: a
+// title, and a centered line or two under it.
+func stateTitle(c *mg.Context, text string) mg.Element {
+	return mg.Text(c, text).FontSize(fsTitle3).FontWeight(fwSemibold).TextAlign(mg.Center).Margin(sp1, 0, 0, 0)
+}
+
+func stateDetail(c *mg.Context, text string) mg.Element {
+	return mg.Text(c, text).FontSize(fsBody).LineHeight(1.5).TextColor(pal(c).ink2).TextAlign(mg.Center).MaxWidth(380)
+}
+
+// offlineIcon is what stands for an offline phone: its screen for a
+// virtual one, a cable for one last seen over USB, and no Wi-Fi for one
+// last seen over the network.
+func offlineIcon(d gateway.DeviceView) *mg.SVG {
+	switch {
+	case d.Info.Virtual:
+		return icMonitor
+	case d.Info.Connection == "usb":
+		return icCable
+	}
+	return icWifiOff
 }

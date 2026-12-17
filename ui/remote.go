@@ -33,6 +33,10 @@ type RemoteTailnet struct {
 	// URL is where `tailscale serve` gives the tailnet Pinky's endpoint,
 	// such as "https://macbook.tail1234.ts.net/mcp"; "" when it does not.
 	URL string
+	// ServePort is the HTTPS port for the web mirror's `tailscale serve`
+	// command, one Tailscale does not serve on yet, while URL is ""; ""
+	// when it is not known or none is free.
+	ServePort string
 }
 
 // remoteState is Settings › Agents › Remote agents'.
@@ -118,6 +122,75 @@ func checkRemoteAddr(addr string) (msg string, others bool) {
 	return "", !ip.IsLoopback()
 }
 
+// ListenRemoteAddr is the address Pinky listens on when the person allows
+// other computers to connect: a loopback RemoteAddr is opened on every
+// address of this computer, at the same port. A non-loopback address is
+// left as the person typed it.
+func ListenRemoteAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return "0.0.0.0:" + port
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() {
+		if ip.To4() != nil {
+			return "0.0.0.0:" + port
+		}
+		return "[::]:" + port
+	}
+	return addr
+}
+
+// lanIPv4 is a non-loopback IPv4 address of this computer, for the URL
+// other computers copy; tests point it at a fixed address.
+var lanIPv4 = firstLANIPv4
+
+func firstLANIPv4() string {
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok || ipnet.IP == nil || ipnet.IP.IsLoopback() || ipnet.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		if v4 := ipnet.IP.To4(); v4 != nil {
+			return v4.String()
+		}
+	}
+	return ""
+}
+
+// ReachableRemoteURL is the URL other computers (or another Pinky) should
+// copy: when Pinky listens on every address, the first LAN IPv4, else the
+// address as typed.
+func ReachableRemoteURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return RemoteURL(addr)
+	}
+	ip := net.ParseIP(host)
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" || (ip != nil && ip.IsUnspecified()) {
+		if lan := lanIPv4(); lan != "" {
+			return "http://" + net.JoinHostPort(lan, port) + RemotePath
+		}
+	}
+	return RemoteURL(addr)
+}
+
+// remoteListenAddr is where the HTTP endpoint binds for these settings.
+func remoteListenAddr(st Settings) string {
+	addr := strings.TrimSpace(st.RemoteAddr)
+	if addr == "" {
+		addr = DefaultRemoteAddr
+	}
+	if st.RemoteAllowOthers {
+		return ListenRemoteAddr(addr)
+	}
+	return addr
+}
+
 // remoteAgents is the Remote agents part of Settings › Agents.
 func (a *app) remoteAgents(c *mg.Context) {
 	p := pal(c)
@@ -126,18 +199,16 @@ func (a *app) remoteAgents(c *mg.Context) {
 	if st.RemoteAddr == "" {
 		st.RemoteAddr = DefaultRemoteAddr
 	}
-	mg.Column(c).Gap(8).Label(locales.RemoteTitle()).Children(func() {
-		mg.Column(c).Children(func() {
-			mg.Text(c, locales.RemoteTitle()).FontSize(15).FontWeight(650)
-			mg.Text(c, locales.RemoteIntro()).
-				FontSize(13.5).TextColor(p.ink2).Margin(2, 0, 0, 0)
-		})
-		mg.Column(c).Children(func() {
+	mg.Column(c).Gap(10).Label(locales.RemoteTitle()).Children(func() {
+		settingsHeading(c, locales.RemoteTitle(), locales.RemoteIntro())
+		group(c).Children(func() {
 			a.toggleRow(c, "remote", locales.RemoteToggle(), "", !st.RemoteAgents, &st.RemoteAgents)
 			if !st.RemoteAgents {
 				return
 			}
-			_, others := checkRemoteAddr(st.RemoteAddr)
+			a.toggleRow(c, "remote-others", locales.RemoteAllowOthers(), locales.RemoteAllowOthersDesc(), false, &st.RemoteAllowOthers)
+			listen := remoteListenAddr(*st)
+			_, others := checkRemoteAddr(listen)
 			settingRow(c, locales.RemoteAddress(), locales.RemoteAddressDesc(), false, func() {
 				if !r.editing {
 					mg.Row(c).Gap(10).AlignItems(mg.Center).Children(func() {
@@ -166,19 +237,19 @@ func (a *app) remoteAgents(c *mg.Context) {
 				})
 			})
 			if r.err != "" {
-				mg.Text(c, r.err).FontSize(13).TextColor(p.red).Role(mg.RoleStatus).Margin(0, 0, 6, 0)
+				mg.Text(c, r.err).FontSize(fsSmall).TextColor(p.red).Role(mg.RoleStatus).Margin(0, sp4, sp2, sp4)
 			}
 			if others {
-				mg.Row(c).Gap(8).AlignItems(mg.Start).Padding(10, 12).Radius(10).Background(p.amberTint).Border(1, p.amberLine).Margin(0, 0, 6, 0).
+				mg.Row(c).Gap(sp2).AlignItems(mg.Start).Padding(10, sp3).Radius(rControl).Background(p.amberTint).Border(1, p.amberLine).Margin(0, sp4, sp2, sp4).
 					Children(func() {
-						mg.Icon(c, icAlert).FontSize(16).TextColor(p.amber)
+						mg.Icon(c, icAlert).FontSize(iconBody).TextColor(p.amber)
 						mg.Text(c, locales.RemoteOthersWarning()).
-							FontSize(13).Grow(1).MinWidth(0)
+							FontSize(fsSmall).LineHeight(1.4).Grow(1).MinWidth(0)
 					})
 			}
-			url := RemoteURL(st.RemoteAddr)
+			url := ReachableRemoteURL(listen)
 			a.copyRow(c, locales.RemoteURLTitle(), url, url, locales.RemoteCopyURL(), locales.RemoteCopiedURL(), false)
-			tn := a.remoteTailnet(c, st.RemoteAddr)
+			tn := a.remoteTailnet(c, listen)
 			a.remoteTailnetURL(c, tn)
 			tok := a.opt.AgentToken
 			if tok == "" {
@@ -213,20 +284,13 @@ func (a *app) remoteAgents(c *mg.Context) {
 			if tok != "" && !r.showToken {
 				shownCmd = strings.Replace(cmd, tok, "…", 1)
 			}
-			mg.Column(c).Gap(6).Padding(10, 0).Children(func() {
-				mg.Row(c).Gap(12).AlignItems(mg.Center).Children(func() {
-					mg.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						mg.Text(c, "Claude Code").FontWeight(600)
-						mg.Text(c, locales.RemoteRunHint()).FontSize(13.5).TextColor(p.ink2)
-					})
-					if button(c, "", btnOpt{small: true, icon: icCopy, label: locales.RemoteCopyCommand()}).Clicked() {
-						a.copy(c, cmd, locales.RemoteCopiedCommand())
-					}
-				})
-				mg.Text(c, shownCmd).Font("monospace").FontSize(12).Padding(10, 12).Radius(8).Background(p.bg2).Border(1, p.line).
-					Selectable().Label(locales.RemoteCommandLabel())
+			serve := tn.Name != "" && tn.URL == "" && serveCommand(listen) != ""
+			commandRow(c, "Claude Code", locales.RemoteRunHint(), shownCmd, locales.RemoteCommandLabel(), !serve, func() {
+				if button(c, "", btnOpt{small: true, icon: icCopy, label: locales.RemoteCopyCommand()}).Clicked() {
+					a.copy(c, cmd, locales.RemoteCopiedCommand())
+				}
 			})
-			a.remoteTailnetServe(c, tn, st.RemoteAddr)
+			a.remoteTailnetServe(c, tn, listen)
 		})
 	})
 }
@@ -260,7 +324,7 @@ func (a *app) remoteTailnetServe(c *mg.Context, tn RemoteTailnet, addr string) {
 	}
 	if cmd := serveCommand(addr); cmd != "" {
 		a.commandBlock(c, locales.RemoteTailnetTitle(), locales.RemoteTailnetHint("https://"+tn.Name+RemotePath), cmd,
-			locales.RemoteTailnetCommandLabel(), locales.RemoteCopyCommand())
+			locales.RemoteTailnetCommandLabel(), locales.RemoteCopyCommand(), true)
 	}
 }
 

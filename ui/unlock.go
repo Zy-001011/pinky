@@ -36,9 +36,15 @@ type pinState struct {
 	unlocking map[string]bool // phones being unlocked
 	later     map[string]bool // phones whose lock card the person put off
 	// wrong holds phones whose saved PIN the phone refused. Pinky does not
-	// try it again until the phone is seen unlocked or the PIN changes:
-	// phones lock out, or erase themselves, after repeated wrong PINs.
+	// try it again by itself until the phone is seen unlocked or the PIN
+	// changes: phones lock out, or erase themselves, after repeated wrong
+	// PINs. The person can still try it once more with Try again.
 	wrong map[string]bool
+	// autoTried is a phone Pinky already tried to unlock by itself during
+	// this lock. It is cleared once the phone is seen unlocked, so the
+	// next lock can try once. A wrong PIN is not tried again until the
+	// person asks (wrong).
+	autoTried map[string]bool
 }
 
 // notAvailableHere is what the client says where the system has no
@@ -46,11 +52,16 @@ type pinState struct {
 // the app's language.
 const notAvailableHere = "Unlocking from this computer is not available on this system."
 
+// systemStore is the keychain when Options.Secrets is unset, as the
+// running app leaves it. Tests point it at a Memory store so they do
+// not write to this computer's keychain.
+var systemStore = secret.System
+
 func (a *app) secrets() secret.Store {
 	if a.opt.Secrets != nil {
 		return a.opt.Secrets
 	}
-	return secret.System()
+	return systemStore()
 }
 
 // keychainSupported reports whether a store can keep PINs, without asking
@@ -91,17 +102,28 @@ func (a *app) loadPINs() {
 			for id, ok := range has {
 				st.saved[id] = ok
 			}
+			a.considerAutoUnlock()
 		})
 	}()
 }
 
-// canUnlockHere reports whether the phone can be unlocked from this
-// computer: its driver can, a PIN is saved and the setting is on.
-func (a *app) canUnlockHere(id string) bool {
+// unlockReady reports whether this computer could unlock the phone: its
+// driver can, a PIN is saved and the setting is on.
+func (a *app) unlockReady(id string) bool {
 	d := a.device(id)
 	st := &a.pin
-	return d != nil && d.Features.Unlock && a.settings.UnlockFromComputer && st.ready && st.supported && st.saved[id] && !st.wrong[id]
+	return d != nil && d.Features.Unlock && a.settings.UnlockFromComputer && st.ready && st.supported && st.saved[id]
 }
+
+// canUnlockHere reports whether to offer Unlock: this computer could
+// unlock the phone and the phone has not refused its saved PIN.
+func (a *app) canUnlockHere(id string) bool { return a.unlockReady(id) && !a.pin.wrong[id] }
+
+// canRetryUnlock reports whether to offer Try again: the phone refused its
+// saved PIN, which Pinky enters again only when the person asks. A PIN
+// that was entered right can still be refused, say when the phone asked
+// for a fingerprint first.
+func (a *app) canRetryUnlock(id string) bool { return a.pin.wrong[id] && a.unlockReady(id) }
 
 // unlock enters the phone's saved PIN, after Touch ID, and says in plain
 // words what went wrong.
@@ -118,7 +140,10 @@ func (a *app) unlock(id string) {
 		err := a.api.Unlock(id)
 		a.post(func() {
 			delete(a.pin.unlocking, id)
-			if errors.Is(err, driver.ErrLocked) {
+			switch {
+			case err == nil:
+				delete(a.pin.wrong, id)
+			case errors.Is(err, driver.ErrLocked):
 				a.pin.wrong[id] = true
 			}
 			if msg := unlockError(err, name); msg != "" {
@@ -163,7 +188,26 @@ func (a *app) unlockButton(c *mg.Context, id string) mg.Element {
 	if busy {
 		label = locales.UnlockBusy()
 	}
-	b := button(c, label, btnOpt{kind: btnPrimary, icon: icTouchID}).Disabled(busy)
+	b := button(c, label, btnOpt{kind: btnPrimary, icon: unlockIcon()}).Disabled(busy)
+	if b.Clicked() {
+		a.unlock(id)
+	}
+	return b
+}
+
+// retryButton is Try again, which enters the saved PIN once more after the
+// phone refused it, after Touch ID like Unlock.
+func (a *app) retryButton(c *mg.Context, id string) mg.Element {
+	name := id
+	if d := a.device(id); d != nil {
+		name = d.Info.Name
+	}
+	label := locales.UnlockTryAgain()
+	busy := a.pin.unlocking[id]
+	if busy {
+		label = locales.UnlockBusy()
+	}
+	b := button(c, label, btnOpt{icon: unlockIcon()}).Label(locales.UnlockTryAgainLabel(name)).Disabled(busy)
 	if b.Clicked() {
 		a.unlock(id)
 	}
@@ -172,17 +216,20 @@ func (a *app) unlockButton(c *mg.Context, id string) mg.Element {
 
 // unlockControls are the unlock card's: the Unlock button when the phone
 // can be unlocked from here, the PIN form when only its PIN is missing,
-// else why it cannot.
+// else why it cannot, with Try again when the phone refused its PIN.
 func (a *app) unlockControls(c *mg.Context, n gateway.NeedView) {
 	p := pal(c)
 	if a.canUnlockHere(n.DeviceID) {
 		a.unlockButton(c, n.DeviceID).Margin(12, 0, 0, 0).FillWidth()
 		_, keep := unlockWords()
-		mg.Text(c, locales.UnlockOrOnPhone()).FontSize(13.5).TextColor(p.ink2).TextAlign(mg.Center).Margin(8, 0, 0, 0)
-		mg.Text(c, keep).FontSize(12).TextColor(p.ink3).TextAlign(mg.Center).Margin(6, 0, 0, 0)
+		mg.Text(c, locales.UnlockOrOnPhone()).FontSize(fsSmall).TextColor(p.ink2).TextAlign(mg.Center).Margin(8, 0, 0, 0)
+		mg.Text(c, keep).FontSize(fsCaption).TextColor(p.ink3).TextAlign(mg.Center).Margin(6, 0, 0, 0)
 		return
 	}
-	mg.Text(c, a.unlockElsewhere(n.DeviceID, "")).FontSize(13).TextColor(p.ink2).Margin(10, 0, 0, 0)
+	mg.Text(c, a.unlockElsewhere(n.DeviceID, "")).FontSize(fsSmall).TextColor(p.ink2).Margin(10, 0, 0, 0)
+	if a.canRetryUnlock(n.DeviceID) {
+		a.retryButton(c, n.DeviceID).Margin(10, 0, 0, 0).FillWidth()
+	}
 	if d := a.device(n.DeviceID); d != nil && a.pinMissing(*d) {
 		mg.Column(c).Margin(10, 0, 0, 0).Gap(8).Children(func() { a.pinForm(c, *d, "card") })
 	}
@@ -230,7 +277,7 @@ func (a *app) pinForm(c *mg.Context, d gateway.DeviceView, where string) {
 		return
 	}
 	if !st.supported {
-		mg.Text(c, locales.UnlockNotAvailable()).FontSize(13).TextColor(p.ink2)
+		mg.Text(c, locales.UnlockNotAvailable()).FontSize(fsSmall).TextColor(p.ink2)
 		return
 	}
 	open := st.editing == id && st.where == where
@@ -253,14 +300,14 @@ func (a *app) pinForm(c *mg.Context, d gateway.DeviceView, where string) {
 			}
 		})
 		if st.err != "" {
-			mg.Text(c, st.err).FontSize(13).TextColor(p.red).Role(mg.RoleStatus)
+			mg.Text(c, st.err).FontSize(fsSmall).TextColor(p.red).Role(mg.RoleStatus)
 		}
-		mg.Text(c, keep).FontSize(12.5).TextColor(p.ink3)
+		mg.Text(c, keep).FontSize(fsCaption).TextColor(p.ink3)
 	case st.saved[id]:
 		mg.Row(c).Gap(12).AlignItems(mg.Center).Wrap().Children(func() {
 			mg.Row(c).Gap(6).AlignItems(mg.Center).Children(func() {
-				mg.Icon(c, icLock).FontSize(14).TextColor(p.ink2)
-				mg.Text(c, locales.PinSaved()).FontSize(13.5).TextColor(p.ink2)
+				mg.Icon(c, icLock).FontSize(iconSmall).TextColor(p.ink2)
+				mg.Text(c, locales.PinSaved()).FontSize(fsSmall).TextColor(p.ink2)
 			})
 			if linkButton(c, locales.PinChange()).Label(locales.PinChangeLabel(name)).Clicked() {
 				st.editing, st.where, st.value, st.err = id, where, "", ""
@@ -276,7 +323,9 @@ func (a *app) pinForm(c *mg.Context, d gateway.DeviceView, where string) {
 	}
 }
 
-// savePIN puts the typed PIN in the keychain and forgets it.
+// savePIN puts the typed PIN in the keychain and forgets it. The phone's
+// unlock window ends first, as it would go on entering the PIN it took
+// (unlockwindow.go).
 func (a *app) savePIN(id, name string) {
 	st := &a.pin
 	pin := st.value
@@ -287,7 +336,11 @@ func (a *app) savePIN(id, name string) {
 	st.value, st.err, st.busy = "", "", true
 	st.gen++
 	store := a.secrets()
+	end, ended := a.windowEnder(id)
 	go func() {
+		if end != nil {
+			end()
+		}
 		err := store.Save(secret.PINAccount(id), pin)
 		a.post(func() {
 			st.busy = false
@@ -301,15 +354,27 @@ func (a *app) savePIN(id, name string) {
 				delete(st.wrong, id)
 				a.toasts = append(a.toasts, locales.PinSavedToast(name))
 			}
+			if ended {
+				a.toasts = append(a.toasts, locales.UnlockWindowEndedToast(name))
+			}
 		})
 	}()
 }
 
+// removePIN deletes the phone's PIN from the keychain, after ending its
+// unlock window, as savePIN does.
 func (a *app) removePIN(id, name string) {
 	store := a.secrets()
+	end, ended := a.windowEnder(id)
 	go func() {
+		if end != nil {
+			end()
+		}
 		err := store.Delete(secret.PINAccount(id))
 		a.post(func() {
+			if ended {
+				a.toasts = append(a.toasts, locales.UnlockWindowEndedToast(name))
+			}
 			if err != nil && !errors.Is(err, secret.ErrNotFound) {
 				a.toasts = append(a.toasts, locales.PinErrRemove(err.Error()))
 				return
@@ -343,27 +408,86 @@ func (a *app) lockCard(c *mg.Context, d gateway.DeviceView) {
 	mg.Column(c.Key("lock-"+id)).Padding(14).Radius(12).Background(p.bg2).Border(1, p.line).Gap(8).
 		Label(locales.UnlockLocked(d.Info.Name)).Children(func() {
 		mg.Row(c).Gap(8).AlignItems(mg.Center).Children(func() {
-			mg.Icon(c, icLock).FontSize(16).TextColor(p.ink2)
-			mg.Text(c, locales.UnlockLocked(d.Info.Name)).FontSize(15).FontWeight(650).Grow(1).MinWidth(0)
+			mg.Icon(c, icLock).FontSize(iconBody).TextColor(p.ink2)
+			mg.Text(c, locales.UnlockLocked(d.Info.Name)).FontSize(fsHeadline).FontWeight(fwSemibold).Grow(1).MinWidth(0)
 		})
 		if wrong {
-			mg.Text(c, a.unlockElsewhere(id, "")).FontSize(13.5).TextColor(p.ink2).LineHeight(1.4)
+			mg.Text(c, a.unlockElsewhere(id, "")).FontSize(fsSmall).TextColor(p.ink2).LineHeight(1.4)
+			if a.canRetryUnlock(id) {
+				a.retryButton(c, id).Margin(4, 0, 0, 0).FillWidth()
+			}
 			return
 		}
 		if canUnlock {
-			mg.Text(c, locales.UnlockFromHere()).FontSize(13.5).TextColor(p.ink2).LineHeight(1.4)
+			mg.Text(c, locales.UnlockFromHere()).FontSize(fsSmall).TextColor(p.ink2).LineHeight(1.4)
 			a.unlockButton(c, id).Margin(4, 0, 0, 0).FillWidth()
-			mg.Text(c, keep).FontSize(12).TextColor(p.ink3)
+			mg.Text(c, keep).FontSize(fsCaption).TextColor(p.ink3)
 			return
 		}
 		mg.Text(c, unlockPitch()).
-			FontSize(13.5).TextColor(p.ink2).LineHeight(1.4)
+			FontSize(fsSmall).TextColor(p.ink2).LineHeight(1.4)
 		mg.Column(c).Gap(8).Margin(4, 0, 0, 0).Children(func() { a.pinForm(c, d, "lock") })
 		if a.pin.editing != id {
 			if quietButton(c, locales.UnlockNotNow()).Label(locales.UnlockNotNowLabel(d.Info.Name)).Clicked() {
 				a.pin.later[id] = true
 			}
 		}
+	})
+}
+
+// reachLocker is the gateway's ReachLock: wake the phone and bring up
+// its passcode prompt without typing the passcode.
+type reachLocker interface {
+	ReachLock(deviceID string) error
+}
+
+// considerAutoUnlock used to unlock a locked phone by itself when the
+// person turned that on. A phone whose screen turns off is often locked,
+// and that path opened the system's credential dialog (Windows
+// Credential Manager / Windows Hello) and unlocked the phone again.
+// Pinky no longer unlocks or prompts just because the screen went off
+// or the phone locked, even if a PIN is saved and the automatic
+// switches are on. The person unlocks it when they need it, with the
+// Unlock button, or with official Unlock without asking for an agent's
+// work. The switches stay off unless the person turns them on; they no
+// longer start that automatic path.
+func (a *app) considerAutoUnlock() {
+	if a.pin.autoTried == nil {
+		return
+	}
+	for _, d := range a.devices {
+		id := d.Info.ID
+		if d.Status != gateway.DeviceLocked && !a.unlocks[id] && !d.ScreenOff {
+			delete(a.pin.autoTried, id)
+		}
+	}
+}
+
+// reachLock brings up the lock screen without typing a passcode.
+func (a *app) reachLock(id string) {
+	rl, ok := a.api.(reachLocker)
+	if !ok || a.pin.unlocking[id] {
+		return
+	}
+	a.pin.unlocking[id] = true
+	name := id
+	if d := a.device(id); d != nil {
+		name = d.Info.Name
+	}
+	a.call(id, locales.UnlockCallWhat(), func() error {
+		err := rl.ReachLock(id)
+		a.post(func() {
+			delete(a.pin.unlocking, id)
+			if err == nil {
+				delete(a.pin.wrong, id)
+			}
+			if err != nil && !errors.Is(err, driver.ErrPINNotEntered) {
+				if msg := unlockError(err, name); msg != "" {
+					a.toasts = append(a.toasts, msg)
+				}
+			}
+		})
+		return nil
 	})
 }
 

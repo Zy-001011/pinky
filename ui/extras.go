@@ -23,6 +23,11 @@ import (
 // on the API value and leaves out what they back when they are missing,
 // so gateway.API stays as it is. The signatures are internal/gateway's.
 type (
+	// screenWaker turns on the screen of a phone whose screen is off
+	// without a lock screen (DeviceView.ScreenOff). It never unlocks.
+	screenWaker interface {
+		Wake(deviceID string) error
+	}
 	mediaPather interface {
 		MediaPath(ctx context.Context, id string) (string, error)
 	}
@@ -37,6 +42,11 @@ type (
 	}
 	historyWiper interface {
 		WipeHistory(ctx context.Context) error
+	}
+	// taskDeleter deletes finished tasks, for Delete in a task's ⋯ menu in
+	// Activity. It refuses a running one (gateway.ErrTaskRunning).
+	taskDeleter interface {
+		DeleteTasks(ctx context.Context, ids []string) error
 	}
 	// exemptionKeeper lists the person's Always allow answers for Settings ›
 	// Safety, and takes them back.
@@ -73,9 +83,24 @@ type (
 		CompanionState(ctx context.Context, deviceID string) (driver.CompanionState, error)
 		InstallCompanion(ctx context.Context, deviceID string) error
 	}
+	// helperInstaller installs the iPhone helper from the window, on a Mac
+	// with Xcode (helper.go).
+	helperInstaller interface {
+		CanInstallHelper() bool
+		InstallHelper(ctx context.Context, deviceID, team string, progress func(driver.HelperStep)) error
+	}
 	backgroundSetter interface {
 		SetBackground(deviceID string, on bool) error
 		Background(deviceID string) bool
+	}
+	// unlockWindower opens and ends a phone's unlock window (#231): for 1,
+	// 4 or 8 hours, agents' steps that find the phone locked have Pinky
+	// unlock it without asking (unlockwindow.go). Opening it asks the
+	// person to confirm, as an unlock does; DeviceView.UnlockUntil says
+	// when it ends.
+	unlockWindower interface {
+		OpenUnlockWindow(deviceID string, length time.Duration) error
+		EndUnlockWindow(deviceID string) error
 	}
 	// connectionChooser is how Pinky connects to a phone, for Settings ›
 	// Phones: iPhones can go through CoreDevice or the WebDriverAgent helper.
@@ -92,8 +117,17 @@ type (
 	recordingSetter interface {
 		SetRecording(on bool)
 	}
+	recordingSizeSetter interface {
+		SetSmallerRecordings(on bool)
+	}
 	retentionSetter interface {
 		SetRetention(days int)
+	}
+	// recordingsDirChecker says why a folder cannot be Settings › Privacy ›
+	// Recordings folder (gateway.ErrRecordingsDirInside), before the client
+	// keeps it.
+	recordingsDirChecker interface {
+		CheckRecordingsDir(dir string) error
 	}
 	historyExporter interface {
 		ExportHistory(ctx context.Context, taskIDs []string, dir string) (string, error)
@@ -111,7 +145,14 @@ type mediaEntry struct {
 	w, h    int
 	err     error
 	loading bool
+	usedAt  time.Time // when a build last asked for it
 }
+
+// mediaKeep is how long a step screenshot no build asks for stays loaded.
+// A task looked at again soon shows its screenshots at once; the ones left
+// behind let their pixels go, megabytes each, rather than pile up over a
+// day of tasks.
+const mediaKeep = 30 * time.Second
 
 // media returns a step screenshot by its media id, loading it in the
 // background the first time: nil while it loads, or when the gateway has
@@ -125,6 +166,7 @@ func (a *app) media(id string) *mediaEntry {
 		return nil
 	}
 	if e, ok := a.mediaCache[id]; ok {
+		e.usedAt = time.Now()
 		if e.bitmap == nil {
 			return nil
 		}
@@ -133,8 +175,9 @@ func (a *app) media(id string) *mediaEntry {
 	if len(a.mediaCache) > 400 {
 		a.mediaCache = map[string]*mediaEntry{} // keep memory bounded; they load again
 	}
-	e := &mediaEntry{loading: true}
+	e := &mediaEntry{loading: true, usedAt: time.Now()}
 	a.mediaCache[id] = e
+	a.sweepMediaLater()
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 		defer cancel()
@@ -158,6 +201,31 @@ func (a *app) media(id string) *mediaEntry {
 		})
 	}()
 	return nil
+}
+
+// sweepMediaLater has sweepMedia run once mediaKeep has passed, unless
+// one is due already. It runs whether or not a window builds meanwhile: a
+// closed window builds nothing.
+func (a *app) sweepMediaLater() {
+	if a.mediaSweep {
+		return
+	}
+	a.mediaSweep = true
+	time.AfterFunc(mediaKeep, func() { a.post(a.sweepMedia) })
+}
+
+// sweepMedia lets go of the step screenshots no build asked for during
+// mediaKeep, and comes again while some stay loaded.
+func (a *app) sweepMedia() {
+	a.mediaSweep = false
+	for id, e := range a.mediaCache {
+		if time.Since(e.usedAt) >= mediaKeep {
+			delete(a.mediaCache, id)
+		}
+	}
+	if len(a.mediaCache) > 0 {
+		a.sweepMediaLater()
+	}
 }
 
 // stepShot returns the screenshot that shows a step best, the one after
@@ -202,29 +270,38 @@ func (a *app) shotScale(deviceID string, e *mediaEntry) float32 {
 func (a *app) shotView(c *mg.Context, t gateway.TaskView, s gateway.StepView, h float32) mg.Element {
 	p := pal(c)
 	e, loading := a.stepShot(s)
+	// A thumbnail's corners are a phone's at its size.
+	rad := float32(10)
+	if h < 120 {
+		rad = 5
+	}
 	if e == nil {
+		if loading {
+			c.After(150 * time.Millisecond)
+		}
 		w := h * 9 / 19.5
-		box := mg.Box(c).Size(w, h).Shrink(0).Radius(10).Border(1, p.line2).Background(p.bg3).Center()
+		// A thumbnail is too narrow for words, which Chinese would stack a
+		// character a line: it shows the sketch an agent's step has where
+		// there is no picture.
+		if w < 60 {
+			return stepThumb(c, appColor(nonEmpty(appOf(t), t.Title)), h)
+		}
+		box := mg.Box(c).Size(w, h).Shrink(0).Radius(rad).Border(1, p.line2).Background(p.bg2).Center()
 		box.Children(func() {
 			msg := locales.ShotNone()
 			if loading {
 				msg = locales.ShotLoading()
-				c.After(150 * time.Millisecond)
 			}
-			// A thumbnail is too narrow for words, which Chinese would
-			// stack a character a line.
-			if w >= 60 {
-				mg.Text(c, msg).FontSize(12).TextColor(p.ink3).TextAlign(mg.Center)
-			}
+			mg.Text(c, msg).FontSize(fsCaption).TextColor(p.ink3).TextAlign(mg.Center)
 		})
 		return box
 	}
 	w := h * float32(e.w) / float32(e.h)
 	k := a.shotScale(t.DeviceID, e)
-	box := mg.Box(c).Size(w, h).Shrink(0).Radius(10).Border(1, p.line2).Clip().Background(hex("#000000")).
+	box := mg.Box(c).Size(w, h).Shrink(0).Radius(rad).Border(1, p.line2).Clip().Background(hex("#000000")).
 		Label(locales.ShotLabel(t.DeviceName))
 	box.Draw(func(pt *mg.Painter, r mg.Rect) {
-		pt.Clip(r, 10, func() {
+		pt.Clip(r, rad, func() {
 			pt.Image(e.bitmap, r, mg.Contain)
 			// Thumbnails are too small for the outline to say anything.
 			if k > 0 && !s.Target.Empty() && h >= 120 {
@@ -315,6 +392,8 @@ func stepDisplay(t gateway.TaskView, i int) (text, sub string, kind stepKind) {
 		sub = locales.StepPhoneOffline()
 	case "device_needs_setup":
 		sub = locales.StepPhoneNeedsSetup()
+	case "device_busy":
+		sub = locales.StepPhoneBusy()
 	case "lease_held", "scope_denied", "not_found", "unsupported", "invalid_argument", "internal":
 		sub = locales.StepFailedCode(failureName(s.Status))
 	}
@@ -348,21 +427,6 @@ func upperFirst(s string) string {
 	}
 	r, n := utf8.DecodeRuneInString(s)
 	return string(unicode.ToUpper(r)) + s[n:]
-}
-
-// imperative turns a step's past tense into what was asked: "Tapped “Pay”"
-// becomes "tap “Pay”".
-func imperative(s string) string {
-	for _, v := range [][2]string{
-		{"Long-pressed ", "long-press "}, {"Tapped ", "tap "}, {"Typed ", "type "}, {"Swiped ", "swipe "},
-		{"Pressed ", "press "}, {"Opened ", "open "}, {"Zoomed ", "zoom "}, {"Turned ", "turn "},
-		{"Dragged ", "drag "},
-	} {
-		if rest, ok := strings.CutPrefix(s, v[0]); ok {
-			return v[1] + rest
-		}
-	}
-	return lowerFirst(s)
 }
 
 // Scopes as the person reads them.
@@ -405,27 +469,6 @@ func scopeOf(label string) gateway.ScopeMode {
 		}
 	}
 	return gateway.ScopeEverything
-}
-
-// scopeLine describes a scope in Settings › Agents.
-func scopeLine(s gateway.Scope) string {
-	switch s.Mode {
-	case gateway.ScopeApps:
-		if len(s.Apps) == 0 {
-			return locales.ScopeLineNoApp()
-		}
-		return locales.ScopeLineApps(joinAnd(s.Apps))
-	case gateway.ScopeReadOnly:
-		return locales.ScopeLineReadOnly()
-	case gateway.ScopeWatchOnly:
-		return locales.ScopeLineWatchOnly()
-	}
-	return locales.ScopeLineEverything()
-}
-
-// newAgentNeed reports an agent's first-connection approval.
-func newAgentNeed(n gateway.NeedView) bool {
-	return n.Kind == gateway.NeedApproval && n.Rule == "New agent"
 }
 
 // isLocked reports whether a phone shows its lock screen: the gateway says

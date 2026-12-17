@@ -241,10 +241,13 @@ func connectionOf(listed string, dev driver.Device) string {
 
 // connectWait is how long calls wait for a phone Pinky is opening: one
 // that dropped and is back, listed and shown as Connecting. An Android
-// phone opens in a second or two, an iPhone over Wi-Fi in a few. Before,
-// such calls got device_offline though the phone was back, which
-// TestOfflineAndReconnect ran into on Windows, where opening is slower.
-const connectWait = 20 * time.Second
+// phone opens in a second or two, an iPhone over Wi-Fi in a few. An iOS
+// Simulator's first WebDriverAgent start can take about a minute, matching
+// openDeviceTimeout; waiting only 20s made agents see device_offline while
+// the UI still said Connecting. Before, such calls got device_offline
+// though the phone was back, which TestOfflineAndReconnect ran into on
+// Windows, where opening is slower.
+const connectWait = 90 * time.Second
 
 // backBy is until when calls wait for a phone that is offline: while it
 // moves between its cable and Wi-Fi, or while Pinky opens it. The caller
@@ -290,10 +293,46 @@ func (g *Gateway) waitMovingLocked(ctx context.Context, d *device) bool {
 	return ctx.Err() == nil
 }
 
+// waitBack waits, for a call that only waits for the person (a handoff),
+// while its phone is offline: a phone on Wi-Fi may drop for a moment as it
+// is unlocked, and come back. It waits until the phone is online, its lease
+// ends, the lease's reconnect grace (Options.ReconnectGrace) is over, or
+// ctx ends, and reports whether the phone is online.
+func (g *Gateway) waitBack(ctx context.Context, l *lease) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	d := l.dev
+	for !d.online && !l.ended {
+		until := d.offlineSince.Add(g.opt.ReconnectGrace)
+		if b := backBy(d); b.After(until) {
+			until = b
+		}
+		if !time.Now().Before(until) {
+			return false
+		}
+		ch := d.wake
+		g.mu.Unlock()
+		t := time.NewTimer(time.Until(until))
+		select {
+		case <-ch:
+		case <-t.C:
+		case <-ctx.Done():
+		case <-l.ctx.Done():
+		}
+		t.Stop()
+		g.mu.Lock()
+		if ctx.Err() != nil || l.ctx.Err() != nil {
+			return false
+		}
+	}
+	return d.online && !l.ended
+}
+
 // RestartDeviceService restarts the computer's service a phone goes through,
 // when its provider can (driver.DeviceServiceRestarter: usbmuxd, which can
 // lose an iPhone on Wi-Fi), as the person asked on the phone's page. The
-// system asks for an administrator's password, showing reason; every phone of
+// system asks for an administrator's password, showing reason, unless the
+// person allowed restarts without one (SetQuietRestart); every phone of
 // the platform disconnects for a moment, and tasks on them wait as for any
 // short disconnection. It returns driver.ErrCanceled when the person
 // declines.
@@ -317,6 +356,9 @@ func (g *Gateway) RestartDeviceService(ctx context.Context, deviceID, reason str
 		g.log.Warn("restart the device service", "err", err)
 		return err
 	}
+	g.mu.Lock()
+	g.noteRestartLocked(p.Platform(), time.Now()) // none by itself right after (servicerestart.go)
+	g.mu.Unlock()
 	g.discoverSoon()
 	return nil
 }

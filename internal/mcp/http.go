@@ -11,10 +11,17 @@ import (
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/DIYgod/pinky/internal/webmirror"
 )
 
 // HTTPPath is where the Streamable HTTP endpoint is served.
 const HTTPPath = "/mcp"
+
+// MirrorWSPath is the live screen WebSocket on the same server as /mcp,
+// behind the agent token. It is the official web-mirror viewer, not a
+// second protocol, and is off unless SetMirror has been called.
+const MirrorWSPath = "/mirror" + webmirror.WebSocketPath
 
 // httpSessionTimeout ends HTTP sessions that sent nothing for this long,
 // and with them their leases; stdio sessions end when the agent exits.
@@ -38,6 +45,7 @@ type HTTP struct {
 	handler http.Handler
 	token   string
 	sl      *sessionless // clients that send no session id (sessionless.go)
+	mirror  *webmirror.Server
 
 	// OwnNames, when set, returns this computer's own DNS names that a
 	// tunnel on this computer may forward requests under: its tailnet
@@ -61,6 +69,16 @@ func (s *Server) HTTP(token string) *HTTP {
 	return &HTTP{s: s, srv: srv, handler: mux, token: token, sl: newSessionless()}
 }
 
+// SetMirror attaches the official web mirror so GET /mirror/ws can stream
+// a phone after the agent token has been checked. The mirror may stay off
+// on 127.0.0.1:7466; this path does not turn that listener on.
+func (h *HTTP) SetMirror(m *webmirror.Server) {
+	h.mirror = m
+	if m != nil {
+		m.SetAgentToken(h.token)
+	}
+}
+
 // ServeHTTP checks the bearer token, then serves MCP. Upload and download
 // links need none.
 func (h *HTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -70,7 +88,31 @@ func (h *HTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.authorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="pinky"`)
-		http.Error(w, "Pinky needs the agent token: send Authorization: Bearer <token>.", http.StatusUnauthorized)
+		http.Error(w, "Pinky needs the agent token: send Authorization: Bearer <token>. If this is another computer on the network, open Pinky there, open Settings › Agents, and pair again; a 401 means this token is missing or no longer accepted.", http.StatusUnauthorized)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == PhonesPath || p == PhonesPath+"/" {
+		h.servePhones(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == CapturePath || p == CapturePath+"/" {
+		h.serveLogCapture(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == FilePath || p == FilePath+"/" {
+		h.serveLogFile(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == LogsPath || p == LogsPath+"/" {
+		h.serveLogs(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == AppsPath || p == AppsPath+"/" {
+		h.serveApps(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); h.mirror != nil && (p == MirrorWSPath || p == MirrorWSPath+"/") {
+		h.mirror.ServeWS(w, r)
 		return
 	}
 	if r.Method == http.MethodGet && r.Header.Get(sessionIDHeader) == "" {

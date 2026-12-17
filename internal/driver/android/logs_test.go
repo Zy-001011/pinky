@@ -85,6 +85,24 @@ func TestReadLogcat(t *testing.T) {
 	}
 }
 
+func TestRuntimeLogcatKeepsEveryUID(t *testing.T) {
+	const dump = "--------- beginning of main\n" +
+		"1794218329.176 10213 8726 8728 I pinky.crashtest: app line\n" +
+		"1794218329.200 root 1 1 I init: system line password=s3cret-value\n" +
+		"1794218329.300 1000 2 2 W ActivityManager: other app\n"
+	res, unknown, err := readLogcat(strings.NewReader(dump), -1, driver.LogQuery{Max: 10})
+	if err != nil || unknown || len(res.Lines) != 3 {
+		t.Fatalf("lines %d unknown %v err %v", len(res.Lines), unknown, err)
+	}
+	if res.Lines[0].Tag != "pinky.crashtest" || res.Lines[1].Tag != "init" || res.Lines[1].Text != "system line password=s3cret-value" {
+		t.Fatalf("lines %+v", res.Lines)
+	}
+	only, _, _ := readLogcat(strings.NewReader(dump), 10213, driver.LogQuery{})
+	if len(only.Lines) != 1 || only.Lines[0].Tag != "pinky.crashtest" {
+		t.Fatalf("an app read kept %+v", only.Lines)
+	}
+}
+
 func TestLogcatCommand(t *testing.T) {
 	q := driver.LogQuery{Since: time.UnixMilli(1794218293045), Level: driver.LevelWarn}
 	if got := logcatCommand(10213, "main,system,crash", q, true); got !=
@@ -164,6 +182,15 @@ func TestDebuggable(t *testing.T) {
 	}
 	if debuggable(out, "dev.pinky") {
 		t.Fatal("another package's flags")
+	}
+	// Android 10 and older write pkgFlags=.
+	old := strings.Replace(out, "    flags=[ DEBUGGABLE", "    pkgFlags=[ DEBUGGABLE", 1)
+	if old == out || !debuggable(old, "dev.pinky.crashtest") {
+		t.Fatal("debug build with pkgFlags not debuggable")
+	}
+	// DEBUGGABLE among the private flags does not count.
+	if debuggable(strings.Replace(release, "privateFlags=[ ", "privateFlags=[ DEBUGGABLE ", 1), "dev.pinky.crashtest") {
+		t.Fatal("private flags read as the package's flags")
 	}
 }
 

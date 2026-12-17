@@ -112,6 +112,22 @@ func (a *API) LoseOnWiFi(deviceID string) {
 	a.emit(gateway.Event{Kind: gateway.EventDevices, DeviceID: deviceID})
 }
 
+// LoseOnOwnHotspot shows a phone as one macOS's device service does not
+// reach because the Mac is on the phone's own Personal Hotspot
+// (driver.SetupOwnHotspot). A restart does not bring it back.
+func (a *API) LoseOnOwnHotspot(deviceID string) {
+	a.mu.Lock()
+	if d := a.device(deviceID); d != nil {
+		d.info.Connection = "wifi"
+		setStep(&d.info, driver.Info{State: driver.StateNeedsSetup, Setup: driver.SetupOwnHotspot,
+			Detail: "This Mac is on the iPhone's own Personal Hotspot, where macOS's device service (usbmuxd) does not reach the iPhone over the network, " +
+				"and the iPhone does not answer Pinky over the hotspot either. " +
+				"A cable brings it back, or the Mac and the iPhone on the same other Wi-Fi network. Restarting the service does not help."})
+	}
+	a.mu.Unlock()
+	a.emit(gateway.Event{Kind: gateway.EventDevices, DeviceID: deviceID})
+}
+
 // RestartDeviceService implements the client's restart: the phones the
 // service lost come back online, or it fails with what SetRestartError set.
 func (a *API) RestartDeviceService(ctx context.Context, deviceID, reason string) error {
@@ -183,4 +199,33 @@ func (a *API) Trusted() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return slices.Clone(a.trusted)
+}
+
+// QuietRestart implements the client's switch for restarts of the device
+// service without a password: supported, and allowed as SetQuietRestart
+// left it.
+func (a *API) QuietRestart() (supported, allowed bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return true, a.quiet
+}
+
+// SetQuietRestart allows restarts without a password, or fails with what
+// SetRestartError set.
+func (a *API) SetQuietRestart(ctx context.Context, on bool, reason string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.quietWhy = append(a.quietWhy, reason)
+	if a.restartErr != nil {
+		return a.restartErr
+	}
+	a.quiet = on
+	return nil
+}
+
+// QuietReasons returns the reasons SetQuietRestart was called with.
+func (a *API) QuietReasons() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.quietWhy)
 }
