@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -232,7 +233,7 @@ func TestWebDebugProxyRewritesJSONPublicPort(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveWebDebugProxy(ctx, publicPort, innerPort) }()
+	go func() { errCh <- serveWebDebugProxy(ctx, publicPort, innerPort, nil) }()
 	// wait until public port accepts
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -323,8 +324,6 @@ func TestWebDebugProxyRewritesJSONPublicPort(t *testing.T) {
 	}
 }
 
-
-
 // wsDialerForTest avoids http.ProxyFromEnvironment. Box/CI egress proxy
 // vars can make gorilla DefaultDialer open a second connect, so the Dial
 // the test sees is a 409 from the exclusive session lock rather than the
@@ -399,7 +398,7 @@ func TestWebDebugProxyReleasesUpstreamOnClientClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveWebDebugProxy(ctx, publicPort, innerPort) }()
+	go func() { errCh <- serveWebDebugProxy(ctx, publicPort, innerPort, nil) }()
 	waitTCP(t, "127.0.0.1", publicPort)
 
 	dialClient := func() *websocket.Conn {
@@ -456,7 +455,7 @@ func TestWebDebugProxyReleasesUpstreamOnClientClose(t *testing.T) {
 	}
 }
 
-func TestWebDebugProxyUpstreamBusyReturnsError(t *testing.T) {
+func TestWebDebugProxyUpstreamBusyForceSteals(t *testing.T) {
 	innerLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -464,7 +463,8 @@ func TestWebDebugProxyUpstreamBusyReturnsError(t *testing.T) {
 	defer innerLn.Close()
 	innerPort := innerLn.Addr().(*net.TCPAddr).Port
 
-	hold := make(chan struct{})
+	var mu sync.Mutex
+	sessions := 0
 	innerMux := http.NewServeMux()
 	innerMux.HandleFunc("/devtools/page/", func(w http.ResponseWriter, r *http.Request) {
 		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -473,7 +473,16 @@ func TestWebDebugProxyUpstreamBusyReturnsError(t *testing.T) {
 			return
 		}
 		defer ws.Close()
-		<-hold
+		mu.Lock()
+		sessions++
+		n := sessions
+		mu.Unlock()
+		_ = ws.WriteJSON(map[string]any{"session": n})
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
 	})
 	innerSrv := &http.Server{Handler: innerMux}
 	go innerSrv.Serve(innerLn)
@@ -488,7 +497,7 @@ func TestWebDebugProxyUpstreamBusyReturnsError(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveWebDebugProxy(ctx, publicPort, innerPort)
+	go serveWebDebugProxy(ctx, publicPort, innerPort, nil)
 	waitTCP(t, "127.0.0.1", publicPort)
 
 	u := "ws://127.0.0.1:" + strconv.Itoa(publicPort) + "/devtools/page/2"
@@ -497,16 +506,25 @@ func TestWebDebugProxyUpstreamBusyReturnsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c1.Close()
-	defer close(hold)
-
-	// Second dial while first held: proxy or upstream must refuse without a
-	// silent half-open session.
-	_, resp, err := wsDialerForTest().Dial(u, nil)
-	if err == nil {
-		t.Fatal("second dial should fail while session busy")
+	var msg1 map[string]any
+	if err := c1.ReadJSON(&msg1); err != nil {
+		t.Fatal(err)
 	}
-	if resp == nil || (resp.StatusCode != http.StatusConflict && resp.StatusCode != http.StatusBadGateway) {
-		t.Fatalf("want 409/502 explicit error, got err=%v resp=%v", err, resp)
+
+	// Second dial while first is still open: outer bridge force-closes the
+	// stuck first session so LAN clients are not stuck on HTTP 502
+	// "session busy" until Pinky restarts.
+	c2, resp, err := wsDialerForTest().Dial(u, nil)
+	if err != nil {
+		t.Fatalf("second dial should recover by force-stealing, got err=%v resp=%v", err, resp)
+	}
+	defer c2.Close()
+	var msg2 map[string]any
+	if err := c2.ReadJSON(&msg2); err != nil {
+		t.Fatal(err)
+	}
+	if msg2["session"] == nil {
+		t.Fatalf("second session = %#v", msg2)
 	}
 
 	cancel()
@@ -523,7 +541,7 @@ func TestWebDebugProxyUpstreamDialFailureReturnsError(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveWebDebugProxy(ctx, publicPort, 1) // 127.0.0.1:1 should refuse
+	go serveWebDebugProxy(ctx, publicPort, 1, nil) // 127.0.0.1:1 should refuse
 	waitTCP(t, "127.0.0.1", publicPort)
 
 	u := "ws://127.0.0.1:" + strconv.Itoa(publicPort) + "/devtools/page/2"
@@ -598,8 +616,8 @@ func TestWebDebugProxyCDPEvaluateRoundTrip(t *testing.T) {
 					"id": id,
 					"result": map[string]any{
 						"result": map[string]any{
-							"type":  "number",
-							"value": 2,
+							"type":        "number",
+							"value":       2,
 							"description": expr,
 						},
 					},
@@ -622,7 +640,7 @@ func TestWebDebugProxyCDPEvaluateRoundTrip(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveWebDebugProxy(ctx, publicPort, innerPort)
+	go serveWebDebugProxy(ctx, publicPort, innerPort, nil)
 	waitTCP(t, "127.0.0.1", publicPort)
 
 	evaluate := func(label string) {
@@ -688,7 +706,6 @@ func TestWebDebugProxyCDPEvaluateRoundTrip(t *testing.T) {
 	cancel()
 }
 
-
 func waitTCP(t *testing.T, host string, port int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -702,5 +719,153 @@ func waitTCP(t *testing.T, host string, port int) {
 			t.Fatal("listen timeout:", err)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestWebDebugRestartEndpoint(t *testing.T) {
+	publicLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicPort := publicLn.Addr().(*net.TCPAddr).Port
+	publicLn.Close()
+
+	innerLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer innerLn.Close()
+	innerPort := innerLn.Addr().(*net.TCPAddr).Port
+	innerSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("[]"))
+	})}
+	go innerSrv.Serve(innerLn)
+	defer innerSrv.Close()
+
+	restarted := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveWebDebugProxy(ctx, publicPort, innerPort, func() {
+		select {
+		case restarted <- struct{}{}:
+		default:
+		}
+		cancel()
+	})
+	waitTCP(t, "127.0.0.1", publicPort)
+
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(publicPort)+webDebugRestartPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["ok"] != true {
+		t.Fatalf("body = %#v", body)
+	}
+
+	select {
+	case <-restarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("onRestart was not called")
+	}
+}
+
+func TestWebDebugRestartRejectsGet(t *testing.T) {
+	publicLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicPort := publicLn.Addr().(*net.TCPAddr).Port
+	publicLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveWebDebugProxy(ctx, publicPort, 1, func() {})
+	waitTCP(t, "127.0.0.1", publicPort)
+
+	resp, err := http.Get("http://127.0.0.1:" + strconv.Itoa(publicPort) + webDebugRestartPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", resp.StatusCode)
+	}
+}
+
+func TestWebDebugBridgeAcquireForceClosesStuck(t *testing.T) {
+	var sessionMu sync.Mutex
+	bridge := &webDebugBridge{sessionMu: &sessionMu}
+	sessionMu.Lock()
+
+	clientLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientLn.Close()
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upLn.Close()
+
+	clientConn, err := net.Dial("tcp", clientLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientConn.Close()
+	upConn, err := net.Dial("tcp", upLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upConn.Close()
+	bridge.setConns(upConn, clientConn)
+
+	unlocked := make(chan struct{})
+	go func() {
+		// Simulate the stuck holder: wait until forceClose kills a conn, then unlock.
+		buf := make([]byte, 1)
+		_, _ = upConn.Read(buf)
+		sessionMu.Unlock()
+		close(unlocked)
+	}()
+
+	if !bridge.acquire(2 * time.Second) {
+		t.Fatal("bridge.acquire should force-close and take the lock")
+	}
+	bridge.sessionMu.Unlock()
+	select {
+	case <-unlocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stuck holder did not unlock")
+	}
+}
+
+func TestWebDebugPreferredPortEnv(t *testing.T) {
+	t.Setenv(webDebugPortEnv, "19334")
+	if p := webDebugPreferredPort(); p != 19334 {
+		t.Fatalf("preferred = %d", p)
+	}
+	t.Setenv(webDebugPortEnv, "")
+	if p := webDebugPreferredPort(); p != webDebugDefaultPort {
+		t.Fatalf("preferred = %d", p)
+	}
+}
+
+func TestErrWebDebugRestartDistinct(t *testing.T) {
+	if errors.Is(errWebDebugRestart, context.Canceled) {
+		t.Fatal("restart sentinel must not look like context.Canceled")
 	}
 }

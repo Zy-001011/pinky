@@ -466,6 +466,15 @@ func (l *runnerLog) asking(now time.Time) bool {
 	return l.waiter != "" && now.Sub(l.since) >= automationGrace
 }
 
+// clearAsking forgets a leftover automation wait. Once WebDriverAgent
+// answers, the passcode was entered (or was not needed); a missed
+// completion line must not keep open canceling forever.
+func (l *runnerLog) clearAsking() {
+	l.mu.Lock()
+	l.waiter = ""
+	l.mu.Unlock()
+}
+
 // waiterOf finds the waiter a log line names, "<XCTWaiter: 0x...>".
 func waiterOf(line string) string {
 	i := strings.Index(line, "<XCTWaiter: ")

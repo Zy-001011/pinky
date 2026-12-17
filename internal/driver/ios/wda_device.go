@@ -288,7 +288,10 @@ func (s *wdaStart) running() bool {
 // open waits for WebDriverAgent to answer and opens the phone through it;
 // the device then owns the run and the tunnel. It stops waiting when the
 // run ends, and returns errAutomation as soon as the phone asks for its
-// passcode, leaving the start to the caller, to stop or keep.
+// passcode, leaving the start to the caller, to stop or keep. Once WDA
+// answers, a leftover asking flag (a missed completion log line after the
+// passcode was entered) must not cancel the open: that used to loop
+// Connecting forever until Pinky restarted.
 func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, error) {
 	if s.run == nil {
 		d, err := openWDA(ctx, info, s.c, s.base, nil)
@@ -297,6 +300,9 @@ func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, erro
 		}
 		d.startWebDebug()
 		return d, nil
+	}
+	if s.ready(ctx) {
+		s.clearAsking()
 	}
 	wctx, cancel := context.WithTimeout(ctx, wdaStartTimeout)
 	defer cancel()
@@ -311,10 +317,20 @@ func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, erro
 			case <-wctx.Done():
 				return
 			case <-t.C:
-				if s.run.asking() {
-					cancel()
-					return
+				if !s.run.asking() {
+					continue
 				}
+				// Still marked as asking: only abandon while WDA does not
+				// answer yet. If it answers, the passcode was entered.
+				rctx, rcancel := context.WithTimeout(wctx, 500*time.Millisecond)
+				ready := s.ready(rctx)
+				rcancel()
+				if ready {
+					s.clearAsking()
+					continue
+				}
+				cancel()
+				return
 			}
 		}
 	}()
@@ -323,13 +339,33 @@ func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, erro
 		if alive, rerr := s.run.alive(); !alive && rerr != nil {
 			err = fmt.Errorf("start WebDriverAgent: %w", rerr)
 		} else if alive && s.run.asking() {
-			err = errAutomation
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			ready := s.ready(rctx)
+			rcancel()
+			if !ready {
+				err = errAutomation
+			} else {
+				// Passcode entered; a cancel from a stale asking flag must
+				// not stop the runner or report NeedsSetup again.
+				s.clearAsking()
+				d, err = openWDA(ctx, info, s.c, s.base, s.run)
+			}
 		}
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
 	}
 	d.l = s.l
 	d.startWebDebug()
 	return d, nil
+}
+
+// clearAsking forgets a leftover automation-passcode wait on this start.
+func (s *wdaStart) clearAsking() {
+	if s == nil || s.run == nil || s.run.log == nil {
+		return
+	}
+	s.run.log.clearAsking()
 }
 
 // stop ends what the start began.

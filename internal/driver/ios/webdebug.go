@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +14,13 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	goios "github.com/danielpaulus/go-ios/ios"
@@ -49,7 +54,14 @@ const (
 	webDebugInnerHost   = "127.0.0.1"
 	webDebugPortEnv     = "PINKY_IOS_CDP_PORT"
 	webDebugRetry       = 5 * time.Second
+	webDebugRestartPath = "/json/restart"
 )
+
+// errWebDebugRestart means the public debug port was asked to recycle its
+// listeners and webinspector client (POST /json/restart or an equivalent
+// in-process request). The outer start loop should bring the port back up
+// immediately instead of treating the cancel as a permanent stop.
+var errWebDebugRestart = errors.New("iphone web debug port restart requested")
 
 var (
 	webDebugPortsMu sync.Mutex
@@ -61,6 +73,9 @@ type webDebug struct {
 	cancel context.CancelFunc
 	mu     sync.Mutex
 	addr   string // "http://0.0.0.0:9222" once listening
+
+	serveCancel context.CancelFunc // cancels the current serveWebDebug only
+	restarting  atomic.Bool
 }
 
 func (w *webDebug) setAddr(a string) {
@@ -95,6 +110,38 @@ func (w *webDebug) stop() {
 	}
 }
 
+func (w *webDebug) setServeCancel(c context.CancelFunc) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.serveCancel = c
+	w.mu.Unlock()
+}
+
+// requestRestart cancels the current listeners/client so startWebDebugPort
+// recreates them. Safe to call from the public :9222 handler on another
+// machine's HTTP request.
+func (w *webDebug) requestRestart() {
+	if w == nil {
+		return
+	}
+	w.restarting.Store(true)
+	w.mu.Lock()
+	c := w.serveCancel
+	w.mu.Unlock()
+	if c != nil {
+		c()
+	}
+}
+
+func (w *webDebug) consumeRestart() bool {
+	if w == nil {
+		return false
+	}
+	return w.restarting.Swap(false)
+}
+
 // startWebDebugPort begins serving the iPhone web debug port in the
 // background on all interfaces. entry must reach com.apple.webinspector
 // (USB or RSD). A simulator (DeviceID 0 and no RSD) is skipped. done is
@@ -119,8 +166,13 @@ func startWebDebugPort(entry goios.DeviceEntry, id string, done <-chan struct{},
 				return
 			default:
 			}
-			addr, err := serveWebDebug(ctx, entry, id, done, log)
+			addr, err := serveWebDebug(ctx, w, entry, id, done, log)
 			w.setAddr(addr)
+			if errors.Is(err, errWebDebugRestart) {
+				log.Info("iphone: web debug port restarting", "device", id)
+				w.setAddr("")
+				continue
+			}
 			if err == nil || errors.Is(err, context.Canceled) {
 				return
 			}
@@ -138,7 +190,11 @@ func startWebDebugPort(entry goios.DeviceEntry, id string, done <-chan struct{},
 	return w
 }
 
-func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done <-chan struct{}, log *slog.Logger) (string, error) {
+func serveWebDebug(ctx context.Context, w *webDebug, entry goios.DeviceEntry, id string, done <-chan struct{}, log *slog.Logger) (string, error) {
+	// On Pinky (re)start, take the preferred port back from a leftover Pinky
+	// listener so clients keep using :9222 instead of a silent fallback port.
+	ensureWebDebugPortAvailable(webDebugPreferredPort(), log)
+
 	port, err := reserveWebDebugPort(id)
 	if err != nil {
 		return "", err
@@ -158,7 +214,11 @@ func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done
 	}
 
 	serveCtx, cancelServe := context.WithCancel(ctx)
-	defer cancelServe()
+	w.setServeCancel(cancelServe)
+	defer func() {
+		w.setServeCancel(nil)
+		cancelServe()
+	}()
 	go func() {
 		select {
 		case <-done:
@@ -180,15 +240,21 @@ func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done
 		"device", id,
 		"bind", addr,
 		"url", lan,
+		"restart", "POST "+webDebugRestartPath+" on this port from this Mac or another machine on the LAN",
 		"name", "iPhone 网页调试口",
 		"hint", "no third-party adapter; /json advertises ws on this public port (not the loopback CDP port); open webSocketDebuggerUrl then Runtime.evaluate; enable Settings > Safari > Advanced > Web Inspector on the phone, then reconnect if empty")
+
+	onRestart := func() {
+		server.ForceReleaseSessions()
+		w.requestRestart()
+	}
 
 	errCh := make(chan error, 2)
 	go func() {
 		errCh <- server.Serve(serveCtx)
 	}()
 	go func() {
-		errCh <- serveWebDebugProxy(serveCtx, port, innerPort)
+		errCh <- serveWebDebugProxy(serveCtx, port, innerPort, onRestart)
 	}()
 
 	var serveErr error
@@ -198,11 +264,15 @@ func serveWebDebug(ctx context.Context, entry goios.DeviceEntry, id string, done
 		serveErr = serveCtx.Err()
 	}
 	cancelServe()
+	server.ForceReleaseSessions()
 	cli.Close()
 	// Drain the other goroutine's result without blocking forever.
 	select {
 	case <-errCh:
 	case <-time.After(2 * time.Second):
+	}
+	if w.consumeRestart() {
+		return addr, errWebDebugRestart
 	}
 	if errors.Is(serveErr, context.Canceled) || errors.Is(serveErr, http.ErrServerClosed) {
 		return addr, nil
@@ -219,18 +289,24 @@ const clientHostHeader = "X-Pinky-WebDebug-Client-Host"
 // dial the inner CDP first (so dial/upgrade failures become HTTP errors
 // before the client sees 101), copy until either side closes, then close
 // the upstream so go-ios can release the phone inspector session.
-func serveWebDebugProxy(ctx context.Context, publicPort, innerPort int) error {
+func serveWebDebugProxy(ctx context.Context, publicPort, innerPort int, onRestart func()) error {
 	upstream := &webDebugUpstream{host: net.JoinHostPort(webDebugInnerHost, strconv.Itoa(innerPort))}
 	var sessionMu sync.Mutex
+	var bridge webDebugBridge
+	bridge.sessionMu = &sessionMu
 
 	jsonProxy := newWebDebugJSONProxy(upstream, publicPort)
 	mux := http.NewServeMux()
+	// Exact /json/restart before the /json/ subtree so it is not reverse-proxied.
+	mux.HandleFunc(webDebugRestartPath, func(rw http.ResponseWriter, r *http.Request) {
+		handleWebDebugRestart(rw, r, onRestart, &bridge)
+	})
 	mux.HandleFunc("/json", jsonProxy.ServeHTTP)
 	mux.HandleFunc("/json/", jsonProxy.ServeHTTP)
 	mux.HandleFunc("/json/list", jsonProxy.ServeHTTP)
 	mux.HandleFunc("/json/version", jsonProxy.ServeHTTP)
 	mux.HandleFunc("/devtools/", func(w http.ResponseWriter, r *http.Request) {
-		handleWebDebugDevtools(w, r, upstream, &sessionMu)
+		handleWebDebugDevtools(w, r, upstream, &bridge)
 	})
 	mux.HandleFunc("/", jsonProxy.ServeHTTP)
 
@@ -321,16 +397,127 @@ func isWebSocketRequest(r *http.Request) bool {
 		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
 }
 
-func handleWebDebugDevtools(w http.ResponseWriter, r *http.Request, upstream *webDebugUpstream, sessionMu *sync.Mutex) {
+// webDebugBridge tracks the exclusive outer DevTools bridge so a stuck
+// copy (or a leftover upstream dial) can be force-closed when the next
+// client attaches or when POST /json/restart runs.
+type webDebugBridge struct {
+	sessionMu *sync.Mutex
+	mu        sync.Mutex
+	upConn    net.Conn
+	client    net.Conn
+}
+
+func (b *webDebugBridge) setConns(up, client net.Conn) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.upConn = up
+	b.client = client
+	b.mu.Unlock()
+}
+
+func (b *webDebugBridge) clearConns(up, client net.Conn) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.upConn == up {
+		b.upConn = nil
+	}
+	if b.client == client {
+		b.client = nil
+	}
+	b.mu.Unlock()
+}
+
+func (b *webDebugBridge) forceClose() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	up, client := b.upConn, b.client
+	b.mu.Unlock()
+	if up != nil {
+		_ = up.Close()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+}
+
+func (b *webDebugBridge) acquire(timeout time.Duration) bool {
+	if b == nil || b.sessionMu == nil {
+		return false
+	}
+	if b.sessionMu.TryLock() {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		b.forceClose()
+		if b.sessionMu.TryLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func handleWebDebugRestart(w http.ResponseWriter, r *http.Request, onRestart func(), bridge *webDebugBridge) {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut:
+	default:
+		w.Header().Set("Allow", "POST, PUT")
+		http.Error(w, "POST "+webDebugRestartPath+" to restart the iPhone web debug port", http.StatusMethodNotAllowed)
+		return
+	}
+	if onRestart == nil {
+		writeWebDebugJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":    false,
+			"error": "web debug restart is not available",
+		})
+		return
+	}
+	// Close any stuck bridge first so the inner CDP can release, then ask
+	// serveWebDebug to tear down listeners + the webinspector client and
+	// bring them back. Respond before cancel so the LAN caller gets JSON.
+	if bridge != nil {
+		bridge.forceClose()
+	}
+	writeWebDebugJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": "web debug port restarting",
+		"path":    webDebugRestartPath,
+	})
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	go onRestart()
+}
+
+func writeWebDebugJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func handleWebDebugDevtools(w http.ResponseWriter, r *http.Request, upstream *webDebugUpstream, bridge *webDebugBridge) {
 	if !isWebSocketRequest(r) {
 		http.Error(w, "WebSocket upgrade required for /devtools/", http.StatusBadRequest)
 		return
 	}
-	if !sessionMu.TryLock() {
+	if bridge == nil || bridge.sessionMu == nil {
+		http.Error(w, "iPhone web debug bridge not ready", http.StatusBadGateway)
+		return
+	}
+	if !bridge.acquire(3 * time.Second) {
 		http.Error(w, "iPhone web debug session busy; disconnect the other DevTools client first", http.StatusConflict)
 		return
 	}
-	defer sessionMu.Unlock()
+	defer bridge.sessionMu.Unlock()
 
 	innerHost := upstream.HostPort()
 	if innerHost == "" {
@@ -355,6 +542,9 @@ func handleWebDebugDevtools(w http.ResponseWriter, r *http.Request, upstream *we
 		return
 	}
 	defer clientConn.Close()
+
+	bridge.setConns(upConn, clientConn)
+	defer bridge.clearConns(upConn, clientConn)
 
 	// Match net/http ReverseProxy.handleUpgradeResponse: write the 101
 	// headers only. Leaving a real Body set makes Response.Write peek/stream
@@ -504,6 +694,129 @@ func stripPort(hostPort string) string {
 	return h
 }
 
+func webDebugPreferredPort() int {
+	preferred := webDebugDefaultPort
+	if s := strings.TrimSpace(os.Getenv(webDebugPortEnv)); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n >= 1 && n <= 65535 {
+			preferred = n
+		}
+	}
+	return preferred
+}
+
+// ensureWebDebugPortAvailable tries to free preferred when a leftover Pinky
+// process still listens there, so a restart keeps advertising :9222.
+func ensureWebDebugPortAvailable(port int, log *slog.Logger) {
+	addr := net.JoinHostPort(webDebugBindHost, strconv.Itoa(port))
+	ln, err := net.Listen("tcp", addr)
+	if err == nil {
+		_ = ln.Close()
+		return
+	}
+	if log != nil {
+		log.Warn("iphone: web debug port busy; trying to free leftover Pinky listener", "port", port, "err", err)
+	}
+	if !forceFreeWebDebugPort(port, log) {
+		return
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			_ = ln.Close()
+			if log != nil {
+				log.Info("iphone: web debug port freed", "port", port)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// forceFreeWebDebugPort kills only LISTEN processes on port whose command
+// looks like Pinky. Unrelated listeners are left alone.
+func forceFreeWebDebugPort(port int, log *slog.Logger) bool {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return false
+	}
+	pids := webDebugListenPIDs(port)
+	if len(pids) == 0 {
+		return false
+	}
+	self := os.Getpid()
+	freed := false
+	for _, pid := range pids {
+		if pid <= 0 || pid == self {
+			continue
+		}
+		if !webDebugPIDLooksLikePinky(pid) {
+			if log != nil {
+				log.Warn("iphone: web debug port held by non-Pinky process; not killing", "port", port, "pid", pid)
+			}
+			continue
+		}
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			continue
+		}
+		if err := proc.Kill(); err != nil {
+			if log != nil {
+				log.Warn("iphone: failed to kill leftover web debug listener", "port", port, "pid", pid, "err", err)
+			}
+			continue
+		}
+		freed = true
+		if log != nil {
+			log.Info("iphone: killed leftover Pinky web debug listener", "port", port, "pid", pid)
+		}
+	}
+	return freed
+}
+
+func webDebugListenPIDs(port int) []int {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "lsof", "-nP", "-t", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		n, err := strconv.Atoi(line)
+		if err == nil && n > 0 {
+			pids = append(pids, n)
+		}
+	}
+	return pids
+}
+
+func webDebugPIDLooksLikePinky(pid int) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=,args=")
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	s := strings.ToLower(string(out))
+	if strings.Contains(s, "pinky") {
+		return true
+	}
+	// Match a binary named like the running executable when tests rename it.
+	if self, err := os.Executable(); err == nil {
+		base := strings.ToLower(filepath.Base(self))
+		if base != "" && base != "main" && strings.Contains(s, base) {
+			return true
+		}
+	}
+	return false
+}
+
 func reserveLoopbackPort() (int, error) {
 	ln, err := net.Listen("tcp", net.JoinHostPort(webDebugInnerHost, "0"))
 	if err != nil {
@@ -515,14 +828,13 @@ func reserveLoopbackPort() (int, error) {
 }
 
 func reserveWebDebugPort(id string) (int, error) {
-	preferred := webDebugDefaultPort
 	if s := strings.TrimSpace(os.Getenv(webDebugPortEnv)); s != "" {
 		n, err := strconv.Atoi(s)
 		if err != nil || n < 1 || n > 65535 {
 			return 0, fmt.Errorf("%s=%q: want a TCP port", webDebugPortEnv, s)
 		}
-		preferred = n
 	}
+	preferred := webDebugPreferredPort()
 	webDebugPortsMu.Lock()
 	defer webDebugPortsMu.Unlock()
 	for p := preferred; p < preferred+20; p++ {

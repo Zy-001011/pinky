@@ -30,6 +30,15 @@ type CDPServer struct {
 	// forwardDeviceEvents goroutine stops calling NextEvent after the
 	// cleanup wait gives up.
 	sessionGen atomic.Uint64
+
+	// activeCancel / activeWS let a new attach (or ForceReleaseSessions)
+	// cancel a stuck page session that still holds sessionMu — e.g. after
+	// the DevTools client dropped during waitForTargetID while r.Context()
+	// stayed live. Without this, /json still lists pages but
+	// /devtools/page/* returns HTTP 409 "session busy" until Pinky restarts.
+	activeMu     sync.Mutex
+	activeCancel context.CancelFunc
+	activeWS     *websocket.Conn
 }
 
 type CDPTarget struct {
@@ -104,6 +113,9 @@ func (s *CDPServer) Serve(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
+		// Hijacked DevTools sockets are invisible to Shutdown; drop them so
+		// sessionMu / phone inspector state cannot outlive this Serve.
+		s.ForceReleaseSessions()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := s.server.Shutdown(shutdownCtx); err != nil {
@@ -111,6 +123,7 @@ func (s *CDPServer) Serve(ctx context.Context) error {
 		}
 		return ctx.Err()
 	case err := <-errCh:
+		s.ForceReleaseSessions()
 		if err == http.ErrServerClosed {
 			return nil
 		}
@@ -165,8 +178,9 @@ func (s *CDPServer) handlePageWebSocket(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Refuse a second attach before Upgrade so clients see a clear HTTP error
-	// instead of a silent CDP timeout on a half-dead session.
-	if !s.sessionMu.TryLock() {
+	// instead of a silent CDP timeout on a half-dead session. If the previous
+	// session is stuck holding the lock, force-end it first (cancel + close WS).
+	if !s.acquireSessionMu(3 * time.Second) {
 		http.Error(w, "iPhone web inspector session busy; disconnect the other DevTools client first", http.StatusConflict)
 		return
 	}
@@ -178,10 +192,23 @@ func (s *CDPServer) handlePageWebSocket(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	ctx, cancel := context.WithCancel(r.Context())
+	// Do not rely on r.Context() alone after Upgrade: it often stays live when
+	// the client disconnects, which left waitForTargetID / NextEvent blocked
+	// and sessionMu held. LAN clients then saw /json OK but WebSocket 502
+	// "session busy" until Pinky restarted.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-r.Context().Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	sessionID := strings.ToUpper(uuid.New().String())
 	gen := s.sessionGen.Add(1)
+	s.setActiveSession(cancel, ws)
 	defer func() {
+		s.clearActiveSession(ws)
 		cancel()
 		_ = s.client.CloseInspectorSocket(sessionID, app, page)
 		_ = ws.Close()
@@ -195,7 +222,9 @@ func (s *CDPServer) handlePageWebSocket(w http.ResponseWriter, r *http.Request) 
 		_ = ws.WriteJSON(cdpError(0, err))
 		return
 	}
-	targetID := waitForTargetID(ctx, s.client, ws)
+	targetCtx, targetCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer targetCancel()
+	targetID := waitForTargetID(targetCtx, s.client, ws)
 	if targetID == "" {
 		return
 	}
@@ -306,6 +335,64 @@ func (s *cdpPageSession) forwardBrowserCommands(ctx context.Context) error {
 				return writeErr
 			}
 		}
+	}
+}
+
+// ForceReleaseSessions cancels and closes the active page WebSocket, if any,
+// so Shutdown / a debug-port restart can drop a stuck inspector session.
+// Hijacked WebSockets are not tracked by http.Server.Shutdown.
+func (s *CDPServer) ForceReleaseSessions() {
+	if s == nil {
+		return
+	}
+	s.forceEndActiveSession()
+}
+
+func (s *CDPServer) forceEndActiveSession() {
+	s.sessionGen.Add(1)
+	s.activeMu.Lock()
+	cancel := s.activeCancel
+	ws := s.activeWS
+	s.activeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if ws != nil {
+		_ = ws.Close()
+	}
+}
+
+func (s *CDPServer) setActiveSession(cancel context.CancelFunc, ws *websocket.Conn) {
+	s.activeMu.Lock()
+	s.activeCancel = cancel
+	s.activeWS = ws
+	s.activeMu.Unlock()
+}
+
+func (s *CDPServer) clearActiveSession(ws *websocket.Conn) {
+	s.activeMu.Lock()
+	if s.activeWS == ws {
+		s.activeWS = nil
+		s.activeCancel = nil
+	}
+	s.activeMu.Unlock()
+}
+
+// acquireSessionMu takes sessionMu, force-ending a stuck holder first.
+func (s *CDPServer) acquireSessionMu(timeout time.Duration) bool {
+	if s.sessionMu.TryLock() {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		s.forceEndActiveSession()
+		if s.sessionMu.TryLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
