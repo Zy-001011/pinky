@@ -17,8 +17,8 @@ import (
 )
 
 // The gateway's methods beyond gateway.API, which the client looks for:
-// step screenshots, agents and their scopes, read-only mode and deleting
-// history. The signatures are internal/gateway's.
+// step screenshots, agents and their scopes (and removing them), read-only
+// mode and deleting history. The signatures are internal/gateway's.
 
 // agent is one agent the fake knows.
 type agent struct {
@@ -91,6 +91,19 @@ func (a *API) MediaPath(ctx context.Context, id string) (string, error) {
 	return path, nil
 }
 
+// Close removes the screenshots MediaPath wrote, with their temporary
+// folder. The tests, which make a fake each, and the demo call it when
+// they are done, or every fake that showed a screenshot would leave a
+// folder behind. The fake answers on afterwards, without those files.
+func (a *API) Close() {
+	a.mu.Lock()
+	dir := a.mediaDir
+	a.mu.Unlock()
+	if dir != "" {
+		os.RemoveAll(dir)
+	}
+}
+
 // halve scales a picture down by two, averaging each 2×2 block.
 func halve(src image.Image) image.Image {
 	b := src.Bounds()
@@ -135,6 +148,30 @@ func (a *API) SetAgentScope(name string, scope gateway.Scope) {
 	a.mu.Unlock()
 }
 
+// RemoveAgent forgets an agent, as the gateway's does: its running task
+// stops as with Stop, and it leaves the list. An agent the fake does not
+// list is gateway.ErrUnknownAgent.
+func (a *API) RemoveAgent(ctx context.Context, name string) error {
+	a.mu.Lock()
+	if _, ok := a.agents[name]; !ok {
+		a.mu.Unlock()
+		return gateway.ErrUnknownAgent
+	}
+	delete(a.agents, name)
+	var stopped []string
+	for _, d := range a.devices {
+		if t := d.task; t != nil && !isFinished(t.view.State) && t.view.Agent == name {
+			a.stopLocked(d)
+			stopped = append(stopped, d.info.ID)
+		}
+	}
+	a.mu.Unlock()
+	for _, id := range stopped {
+		a.emitAll(id)
+	}
+	return nil
+}
+
 func cloneScope(s gateway.Scope) gateway.Scope {
 	s.Apps = append([]string(nil), s.Apps...)
 	return s
@@ -171,6 +208,35 @@ func (a *API) WipeHistory(ctx context.Context) error {
 	a.mu.Unlock()
 	a.emit(gateway.Event{Kind: gateway.EventTasks})
 	return nil
+}
+
+// DeleteTasks deletes finished tasks, as the gateway's does: nothing, and
+// gateway.ErrTaskRunning, when one of them still runs.
+func (a *API) DeleteTasks(ctx context.Context, ids []string) error {
+	a.mu.Lock()
+	for _, t := range a.tasks {
+		if !t.removed && !isFinished(t.view.State) && slices.Contains(ids, t.view.ID) {
+			a.mu.Unlock()
+			return gateway.ErrTaskRunning
+		}
+	}
+	a.history = slices.DeleteFunc(a.history, func(t gateway.TaskView) bool { return slices.Contains(ids, t.ID) })
+	for _, t := range a.tasks {
+		if slices.Contains(ids, t.view.ID) {
+			t.removed = true
+		}
+	}
+	a.deleted = append(a.deleted, ids...)
+	a.mu.Unlock()
+	a.emit(gateway.Event{Kind: gateway.EventTasks})
+	return nil
+}
+
+// Deleted lists the tasks DeleteTasks deleted, for tests.
+func (a *API) Deleted() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.deleted)
 }
 
 // Exemptions lists the Always allow answers, as the gateway's does.
@@ -214,6 +280,57 @@ func (a *API) keepAlwaysLocked(x gateway.Exemption) {
 		}
 	}
 	a.always = append(a.always, x)
+}
+
+func (a *API) SetConsent(c gateway.Consent) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch c.Level {
+	case gateway.ConsentAlways:
+		a.keepAlwaysLocked(gateway.Exemption{Rule: c.Rule, AppID: c.AppID, AppName: c.AppName})
+		delete(a.taskGrants, c.Rule+"\x00"+c.AppID+"\x00"+strings.ToLower(c.AppName))
+	case gateway.ConsentTask:
+		if a.taskGrants == nil {
+			a.taskGrants = map[string]gateway.Consent{}
+		}
+		key := c.Rule + "\x00" + c.AppID + "\x00" + strings.ToLower(c.AppName)
+		a.taskGrants[key] = c
+		// Drop matching always allow when switching to task.
+		kept := a.always[:0:0]
+		for _, y := range a.always {
+			if y.Rule == c.Rule && y.AppID == c.AppID && y.AppName == c.AppName {
+				continue
+			}
+			kept = append(kept, y)
+		}
+		a.always = kept
+	case gateway.ConsentAsk:
+		delete(a.taskGrants, c.Rule+"\x00"+c.AppID+"\x00"+strings.ToLower(c.AppName))
+		kept := a.always[:0:0]
+		for _, y := range a.always {
+			if y.Rule == c.Rule && y.AppID == c.AppID && y.AppName == c.AppName {
+				continue
+			}
+			kept = append(kept, y)
+		}
+		a.always = kept
+	case gateway.ConsentDeny:
+		// Fake only records always/task; deny rules go through SetRules in the real gateway.
+		return nil
+	default:
+		return fmt.Errorf("unknown consent %q", c.Level)
+	}
+	return nil
+}
+
+func (a *API) TaskGrants() []gateway.Consent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]gateway.Consent, 0, len(a.taskGrants))
+	for _, c := range a.taskGrants {
+		out = append(out, c)
+	}
+	return out
 }
 
 // fakeBuiltIn are the rules the default preset (payments only) and the

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DIYgod/pinky/internal/approval"
 	"github.com/DIYgod/pinky/internal/driver"
@@ -34,6 +36,9 @@ const changeLanguage = "language"
 // putBackTimeout bounds putting back what a task changed.
 const putBackTimeout = 30 * time.Second
 
+// setSwitchTimeout bounds the wait for a phone to set one switch.
+const setSwitchTimeout = 30 * time.Second
+
 // DeviceRequest is phone_device. With nothing to set or reset it reads the
 // switches.
 type DeviceRequest struct {
@@ -41,6 +46,7 @@ type DeviceRequest struct {
 	Rotation   string    // a driver.Rotation value, "" leaves it
 	Appearance string    // light or dark, "" leaves it
 	Location   *Location // nil leaves it
+	Fold       string    // a driver.Fold value, "" leaves it: a foldable phone only
 	// Reset puts back what this task changed: switch names, "language"
 	// for the apps it opened in another language, or "all".
 	Reset []string
@@ -53,7 +59,7 @@ type Location struct {
 
 // SwitchView is a switch in a phone_device result.
 type SwitchView struct {
-	Name  string // rotation, appearance or location
+	Name  string // rotation, appearance, location or fold
 	Value string // its value now; "" for location when none is simulated
 	// Was is the value before this call changed it, when it did.
 	Was     string
@@ -65,9 +71,10 @@ type SwitchView struct {
 // change is a setting a task changed, which Pinky puts back when the task
 // ends.
 type change struct {
-	name     string // a driver switch name, or changeLanguage
-	was, set string // the switch's value before the task changed it, and the one Pinky set last
-	appID    string // changeLanguage: the app, and its name for history
+	name     string   // a driver switch name, or changeLanguage
+	was, set string   // the switch's value before the task changed it, and the one Pinky set last
+	maybe    []string // other values the switch may have from Pinky, after changes whose answer was lost
+	appID    string   // changeLanguage: the app, and its name for history
 	app      string
 	undo     func(context.Context) error
 }
@@ -90,7 +97,7 @@ func (s *Session) Device(ctx context.Context, req DeviceRequest) *Result {
 	}
 	defer s.done(l)
 	g := s.g
-	ctx, cancel := mergeCtx(ctx, l.ctx)
+	ctx, cancel := g.callCtx(ctx, l)
 	defer cancel()
 	changing := len(want) > 0 || len(resets) > 0
 	if res := g.gate(l, req.ApprovalID, changing); res != nil {
@@ -101,14 +108,58 @@ func (s *Session) Device(ctx context.Context, req DeviceRequest) *Result {
 	if dev == nil {
 		return g.finish(l, errResult(ErrDeviceOffline, "%s is offline.", d.name()))
 	}
-	sw, _ := dev.(driver.Switcher)
-	if !changing {
-		if sw == nil {
-			return g.finish(l, errResult(ErrUnsupported, "%s", noSwitches(d.name())))
+	sw := switcherOf(dev)
+	note := ""
+	if needsHelper(dev, want) {
+		// An iPhone or iPad over CoreDevice: the helper has the switches
+		// (helperneed.go), once the change may happen at all.
+		if res := g.switchRefusal(l, want, req.args(), time.Now()); res != nil {
+			return g.finish(l, res)
 		}
-		return g.finish(l, g.readSwitches(ctx, l, sw))
+		res, n, now := g.helperFor(ctx, l, switchNeed(want))
+		if res != nil {
+			return g.finish(l, res)
+		}
+		note = n
+		sw = switcherOf(now)
 	}
-	return g.finish(l, g.setSwitches(ctx, l, req, sw, want, resets))
+	if !changing {
+		about := g.about(ctx, d)
+		if sw == nil {
+			if about == nil {
+				return g.finish(l, errResult(ErrUnsupported, "%s", noSwitches(d.name())))
+			}
+			return g.finish(l, &Result{Status: StatusSettled, About: about, Message: noSwitches(d.name())})
+		}
+		res := g.readSwitches(ctx, l, sw)
+		if !res.IsError() {
+			res.About = about
+		}
+		return g.finish(l, res)
+	}
+	return g.finish(l, withNote(g.setSwitches(ctx, l, req, sw, want, resets), note))
+}
+
+// switchRefusal refuses changing switches to a read-only or watch-only
+// agent, a read-only task and a phone in read-only mode, recording the
+// last two as a step; nil when the change may go on. Device calls it before
+// anything moves the phone to the helper for the change (helperneed.go).
+func (g *Gateway) switchRefusal(l *lease, want []switchSet, args string, start time.Time) *Result {
+	d := l.dev
+	switch g.scopeOf(l.session).Mode {
+	case ScopeReadOnly, ScopeWatchOnly:
+		return errResult(ErrScopeDenied, "This agent may not change the phone's settings: the person gave it %s access. Nothing was done.",
+			strings.ReplaceAll(string(g.scopeOf(l.session).Mode), "_", "-"))
+	}
+	g.mu.Lock()
+	readOnly := l.readOnly
+	g.mu.Unlock()
+	if readOnly || g.policy.ReadOnly(d.id) {
+		res := &Result{Status: StatusBlocked, Rule: policy.RuleReadOnly, Message: "Read-only mode is on, so the phone's settings stay as they are. Nothing was done."}
+		g.recordSwitch(l, args, fmt.Sprintf("Blocked by “%s”: %s", policy.RuleReadOnly, lower(switchSteps(want))), res, start)
+		return res
+	}
+	return nil
 }
 
 // check validates the request and returns the switches to set, in
@@ -129,11 +180,19 @@ func (req DeviceRequest) check() (want []switchSet, resets []string, res *Result
 		}
 		want = append(want, switchSet{name: driver.SwitchAppearance, value: v})
 	}
+	if v := req.Fold; v != "" {
+		if v != driver.FoldClosed && v != driver.FoldHalf && v != driver.FoldOpen {
+			return nil, nil, bad("fold must be closed, half or open.")
+		}
+	}
 	if loc := req.Location; loc != nil {
 		if math.IsNaN(loc.Latitude) || math.IsNaN(loc.Longitude) || loc.Latitude < -90 || loc.Latitude > 90 || loc.Longitude < -180 || loc.Longitude > 180 {
 			return nil, nil, bad("latitude must be between -90 and 90, and longitude between -180 and 180.")
 		}
 		want = append(want, switchSet{name: driver.SwitchLocation, value: driver.FormatLocation(loc.Latitude, loc.Longitude)})
+	}
+	if v := req.Fold; v != "" {
+		want = append(want, switchSet{name: driver.SwitchFold, value: v})
 	}
 	seen := map[string]bool{}
 	for _, r := range req.Reset {
@@ -141,10 +200,10 @@ func (req DeviceRequest) check() (want []switchSet, resets []string, res *Result
 		names := []string{r}
 		switch r {
 		case "all":
-			names = append(append([]string(nil), driver.Switches...), changeLanguage)
-		case driver.SwitchRotation, driver.SwitchAppearance, driver.SwitchLocation, changeLanguage:
+			names = append(append([]string(nil), driver.Switches...), driver.SwitchFold, changeLanguage)
+		case driver.SwitchRotation, driver.SwitchAppearance, driver.SwitchLocation, driver.SwitchFold, changeLanguage:
 		default:
-			return nil, nil, bad("reset takes rotation, appearance, location, language or all, not %q.", r)
+			return nil, nil, bad("reset takes rotation, appearance, location, fold, language or all, not %q.", r)
 		}
 		for _, n := range names {
 			for _, w := range want {
@@ -162,13 +221,14 @@ func (req DeviceRequest) check() (want []switchSet, resets []string, res *Result
 }
 
 func noSwitches(name string) string {
-	return name + " has no switches Pinky can set: phone_device works on Android phones and emulators, iOS Simulators, and iPhones with the WebDriverAgent helper."
+	return name + " has no switches Pinky can set: phone_device works on Android phones and emulators, iOS Simulators, and iPhones and iPads through Pinky on the iPhone. " +
+		"On an iPhone or iPad left on Automatic in Settings › Phones, a change moves the task to Pinky on the iPhone by itself when it is installed."
 }
 
 // readSwitches reads every switch.
 func (g *Gateway) readSwitches(ctx context.Context, l *lease, sw driver.Switcher) *Result {
 	var views []SwitchView
-	for _, name := range driver.Switches {
+	for _, name := range switchNames(sw) {
 		v, err := sw.Switch(ctx, name)
 		switch {
 		case errors.Is(err, driver.ErrUnsupported):
@@ -191,17 +251,7 @@ func (g *Gateway) setSwitches(ctx context.Context, l *lease, req DeviceRequest, 
 		if sw == nil {
 			return errResult(ErrUnsupported, "%s", noSwitches(d.name()))
 		}
-		switch g.scopeOf(l.session).Mode {
-		case ScopeReadOnly, ScopeWatchOnly:
-			return errResult(ErrScopeDenied, "This agent may not change the phone's settings: the person gave it %s access. Nothing was done.",
-				strings.ReplaceAll(string(g.scopeOf(l.session).Mode), "_", "-"))
-		}
-		g.mu.Lock()
-		readOnly := l.readOnly
-		g.mu.Unlock()
-		if readOnly || g.policy.ReadOnly(d.id) {
-			res := &Result{Status: StatusBlocked, Rule: policy.RuleReadOnly, Message: "Read-only mode is on, so the phone's settings stay as they are. Nothing was done."}
-			g.recordSwitch(l, args, fmt.Sprintf("Blocked by “%s”: %s", policy.RuleReadOnly, lower(switchSteps(want))), res, start)
+		if res := g.switchRefusal(l, want, args, start); res != nil {
 			return res
 		}
 	}
@@ -228,7 +278,7 @@ func (g *Gateway) setSwitches(ctx context.Context, l *lease, req DeviceRequest, 
 	}
 	d.act.Lock()
 	defer d.act.Unlock()
-	if res := g.gate(l, req.ApprovalID, true); res != nil {
+	if res := g.gateHeld(l, req.ApprovalID, true); res != nil {
 		return res
 	}
 	if len(sets) > 0 && g.rotates(sets) {
@@ -239,7 +289,13 @@ func (g *Gateway) setSwitches(ctx context.Context, l *lease, req DeviceRequest, 
 	var done []string
 	changedScreen := false
 	for _, w := range sets {
-		if err := sw.SetSwitch(ctx, w.name, w.value); err != nil {
+		err := ctx.Err() // cancelled before this one went out
+		if err == nil {
+			if err = setSwitch(ctx, sw, w); err != nil {
+				g.noteMaybeChanged(ctx, l, sw, w, err)
+			}
+		}
+		if err != nil {
 			res := g.switchError(l, err)
 			if len(done) > 0 {
 				res.Message = fmt.Sprintf("%s Already done: %s.", res.Message, lower(joinSteps(done)))
@@ -288,12 +344,21 @@ func (g *Gateway) setSwitches(ctx context.Context, l *lease, req DeviceRequest, 
 		return res
 	}
 	// Turning and switching light or dark lay the screen out again.
-	g.settleAction(ctx, d, g.opt.SettleMax)
+	g.settleAction(ctx, d, g.opt.SettleMax, time.Time{})
 	cur, err := g.observe(ctx, d, false)
 	if err != nil {
 		return res
 	}
 	return g.attachScreen(l, res, cur)
+}
+
+// setSwitch sets one switch. Once the change is on its way to the phone it
+// waits for the answer, also when the task or the call ends meanwhile: the
+// phone changes all the same, and the change log must know.
+func setSwitch(ctx context.Context, sw driver.Switcher, w switchSet) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), setSwitchTimeout)
+	defer cancel()
+	return sw.SetSwitch(ctx, w.name, w.value)
 }
 
 // rotates reports whether the call turns the screen.
@@ -512,11 +577,31 @@ func (g *Gateway) noteSwitchLocked(l *lease, name, was, set string) {
 		if sameValue(name, c.was, set) {
 			l.changes = append(l.changes[:i:i], l.changes[i+1:]...)
 		} else {
-			l.changes[i].set = set
+			l.changes[i].set, l.changes[i].maybe = set, nil
 		}
 		return
 	}
 	l.changes = append(l.changes, change{name: name, was: was, set: set})
+}
+
+// noteUnsureLocked adds a change that may or may not have reached the
+// phone: the value it had from the task before stays in the log beside the
+// one asked for. Callers hold g.mu.
+func (g *Gateway) noteUnsureLocked(l *lease, w switchSet) {
+	for i, c := range l.changes {
+		if c.name == w.name {
+			l.changes[i].maybe = append(c.maybe[:len(c.maybe):len(c.maybe)], w.value, c.was)
+			return
+		}
+	}
+	l.changes = append(l.changes, change{name: w.name, was: w.was, set: w.value, maybe: []string{w.was}})
+}
+
+// ours reports whether now is a value the switch may have from Pinky,
+// rather than one the person set.
+func (c change) ours(now string) bool {
+	return sameValue(c.name, now, c.set) ||
+		slices.ContainsFunc(c.maybe, func(v string) bool { return sameValue(c.name, now, v) })
 }
 
 // noteLanguageLocked adds an app the task opened in another language to
@@ -544,26 +629,26 @@ func (g *Gateway) noteLanguageLocked(l *lease, app driver.App, undo func(context
 
 // putBackLocked puts back what the lease's task changed, newest first,
 // once the lease ended: after the agent's last call, under the device's
-// action lock, so the next task starts from the phone as it was. Callers
-// hold g.mu.
+// action lock, so the next task starts from the phone as it was. It reads
+// the change log only then, since that call may have been changing a
+// switch when the lease ended. Callers hold g.mu.
 func (g *Gateway) putBackLocked(l *lease) {
-	changes := l.changes
-	l.changes = nil
-	if len(changes) == 0 {
-		return
-	}
 	d, t := l.dev, l.task
 	g.shots.add()
 	go func() {
 		defer g.shots.done()
 		d.act.Lock()
 		defer d.act.Unlock()
+		g.mu.Lock()
+		dev, changes := d.dev, l.changes
+		l.changes = nil
+		g.mu.Unlock()
+		if len(changes) == 0 {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), putBackTimeout)
 		defer cancel()
-		g.mu.Lock()
-		dev := d.dev
-		g.mu.Unlock()
-		sw, _ := dev.(driver.Switcher)
+		sw := switcherOf(dev)
 		for i := len(changes) - 1; i >= 0; i-- {
 			c := changes[i]
 			start := time.Now()
@@ -612,7 +697,7 @@ func (g *Gateway) putBackOne(ctx context.Context, sw driver.Switcher, c change) 
 	if err != nil {
 		return notBackText(c), err
 	}
-	if !sameValue(c.name, now, c.set) {
+	if !c.ours(now) {
 		return fmt.Sprintf("Left %s as the person set it", switchNoun(c.name)), driver.ErrSwitchChanged
 	}
 	if err := sw.SetSwitch(ctx, c.name, c.was); err != nil {
@@ -663,11 +748,20 @@ func joinSteps(steps []string) string {
 	return strings.Join(out, "; ")
 }
 
+// lower lowercases the first character of s, and only the first: "Set the
+// appearance to dark" becomes "set the appearance to dark" in a sentence
+// that lists several steps. It reads the character, not the byte: one such
+// as 你 or Ä is longer than a byte, and cutting it leaves text no one can
+// read.
 func lower(s string) string {
 	if s == "" {
 		return s
 	}
-	return strings.ToLower(s[:1]) + s[1:]
+	r, size := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError && size == 1 {
+		return s // not UTF-8: there is no character to change
+	}
+	return strings.ToLower(string(r)) + s[size:]
 }
 
 func switchNoun(name string) string {
@@ -678,6 +772,8 @@ func switchNoun(name string) string {
 		return "the appearance"
 	case driver.SwitchLocation:
 		return "the location"
+	case driver.SwitchFold:
+		return "the fold"
 	}
 	return name
 }
@@ -694,6 +790,8 @@ func valueWords(name, v string) string {
 		return "auto-rotate"
 	case name == driver.SwitchAppearance && v == driver.AppearanceAuto:
 		return "automatic"
+	case name == driver.SwitchFold && v == driver.FoldHalf:
+		return "half open"
 	}
 	return strings.ReplaceAll(v, "_", " ")
 }
@@ -722,6 +820,9 @@ func (req DeviceRequest) args() string {
 	}
 	if req.Location != nil {
 		m["location"] = map[string]float64{"latitude": req.Location.Latitude, "longitude": req.Location.Longitude}
+	}
+	if req.Fold != "" {
+		m["fold"] = req.Fold
 	}
 	if len(req.Reset) > 0 {
 		m["reset"] = req.Reset
@@ -844,4 +945,96 @@ func localeWords(a Action) string {
 		return " with region " + loc.Region
 	}
 	return " in " + loc.Tag()
+}
+
+// DeviceSwitch reads one of a phone's switches for the person, such as
+// the screen's rotation the ⋯ menu under the mirror marks.
+func (g *Gateway) DeviceSwitch(ctx context.Context, deviceID, name string) (string, error) {
+	_, sw, err := g.personSwitcher(deviceID, name)
+	if err != nil || sw == nil {
+		return "", err // sw nil: over CoreDevice, which cannot read it
+	}
+	return sw.Switch(ctx, name)
+}
+
+// SetDeviceSwitch sets one of a phone's switches for the person: Rotate in
+// the ⋯ menu under the mirror. It is the person's own input, like a touch
+// on the mirror: it pauses an agent task on the phone's own screen, since
+// its screen turns under the agent, but not one on a background display,
+// which does not turn; while the person is in control (Take over, or an
+// agent's handoff), it only turns the screen. Nobody is asked, and nothing
+// is put back when a task ends: a task that changed the switch earlier
+// leaves it as the person set it. An iPhone or iPad over CoreDevice with
+// the helper installed moves to it first (personHelper), which takes a few
+// seconds.
+func (g *Gateway) SetDeviceSwitch(ctx context.Context, deviceID, name, value string) error {
+	if err := validSwitch(name, value); err != nil {
+		return err
+	}
+	d, now, err := g.personSwitcher(deviceID, name)
+	if err != nil {
+		return err
+	}
+	_, dev, err := g.personInput(deviceID)
+	if err != nil {
+		return err
+	}
+	if now == nil {
+		if dev, err = g.personHelper(ctx, d); err != nil {
+			return err
+		}
+	}
+	sw, ok := dev.(driver.Switcher)
+	if !ok {
+		return fmt.Errorf("%s: %w", name, driver.ErrUnsupported)
+	}
+	return sw.SetSwitch(ctx, name, value)
+}
+
+// personSwitcher returns a phone's switches, before anything pauses. It
+// returns no switches and no error for an iPhone or iPad that has the
+// switch name once it moves to the helper (helperReadyLocked).
+func (g *Gateway) personSwitcher(deviceID, name string) (*device, driver.Switcher, error) {
+	d, err := g.device(deviceID)
+	if err != nil {
+		return nil, nil, err
+	}
+	g.mu.Lock()
+	dev, ready := d.dev, g.helperReadyLocked(d)
+	g.mu.Unlock()
+	if dev == nil {
+		return nil, nil, driver.ErrOffline
+	}
+	sw, ok := dev.(driver.Switcher)
+	switch {
+	case ok && hasSwitch(dev, name):
+		return d, sw, nil
+	case ready:
+		return d, nil, nil
+	case ok:
+		return d, sw, nil // it says why it lacks the switch
+	}
+	return nil, nil, fmt.Errorf("%s: %w", noSwitches(d.name()), driver.ErrUnsupported)
+}
+
+// validSwitch checks a value the person sets: the values phone_device
+// takes, and Android's automatic light and dark.
+func validSwitch(name, value string) error {
+	ok := false
+	switch name {
+	case driver.SwitchRotation:
+		switch value {
+		case driver.RotationPortrait, driver.RotationLandscape, driver.RotationUpsideDown, driver.RotationReverseLandscape, driver.RotationAuto:
+			ok = true
+		}
+	case driver.SwitchAppearance:
+		ok = value == driver.AppearanceLight || value == driver.AppearanceDark
+	case driver.SwitchLocation:
+		_, _, err := driver.ParseLocation(value)
+		ok = value == "" || err == nil
+	}
+	if !ok {
+		return fmt.Errorf("%s %q: %w", name, value, driver.ErrUnsupported)
+	}
+	return nil
 }

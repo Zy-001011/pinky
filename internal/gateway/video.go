@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +37,12 @@ import (
 // late its last read comes. When packets have waited for videoConfirm and
 // no action is running, the recorder reads the screen itself, so it never
 // holds much; when the task ends, it reads once more, except after Stop,
-// which leaves the phone alone.
+// which leaves the phone alone. A read of its own that fails holds off the
+// next for videoConfirmRetry, or as long as the driver says it will not
+// ask the phone (driver.RetryAfterError): packets come up to 60 times a
+// second, and an iPhone whose accessibility service did not answer failed
+// each read at once for 15 s, which the recorder repeated with every
+// packet (GitHub issue #381).
 //
 // These decisions compare times: when packets arrived, when reads started,
 // when the task started and ended, when what was held was dropped. They
@@ -53,6 +60,9 @@ const (
 	videoRetry    = 2 * time.Second  // between attempts to open the stream, at first
 	videoRetryMax = 30 * time.Second // and at most, while it keeps failing
 	videoStopRead = 15 * time.Second // the last read, when a task ends
+	// videoConfirmRetry: after a read of the recorder's own failed, the
+	// least time before it reads again.
+	videoConfirmRetry = 2 * time.Second
 )
 
 // vpacket is a packet on its way to the file. A key frame carries the
@@ -101,6 +111,10 @@ type taskVideo struct {
 	codec    driver.Codec
 	base     time.Time // arrival minus PTS of the fastest picture so far
 	lastPTS  time.Duration
+
+	// confirmAt: the recorder's own read failed, and it reads again only
+	// for packets that arrive from then on (videoConfirmRetry).
+	confirmAt time.Time
 
 	// What the write loop has written so far, for Recording.
 	file    string
@@ -295,7 +309,7 @@ func (v *taskVideo) packet(tp timedPacket, codec driver.Codec) {
 		v.dropLocked() // no read came in time: this part is lost
 		return
 	}
-	if !v.reading && tp.at.Sub(v.held[0].arrived) >= videoConfirm {
+	if !v.reading && tp.at.Sub(v.held[0].arrived) >= videoConfirm && !tp.at.Before(v.confirmAt) {
 		v.reading = true
 		go v.confirm()
 	}
@@ -425,11 +439,16 @@ func (v *taskVideo) pause() {
 }
 
 // confirm reads the screen for the packets held, unless an action runs,
-// which reads it soon anyway.
+// which reads it soon anyway. When the read fails, the next waits
+// (confirmAt).
 func (v *taskVideo) confirm() {
+	var err error
 	defer func() {
 		v.mu.Lock()
 		v.reading = false
+		if err != nil {
+			v.confirmAt = stamp().Add(confirmRetry(err))
+		}
 		v.mu.Unlock()
 	}()
 	d := v.d
@@ -439,7 +458,17 @@ func (v *taskVideo) confirm() {
 	defer d.act.Unlock()
 	ctx, cancel := context.WithTimeout(v.ctx, observeTimeout)
 	defer cancel()
-	v.g.observe(ctx, d, false)
+	_, err = v.g.observe(ctx, d, false)
+}
+
+// confirmRetry is how long the recorder waits to read again after its read
+// failed with err: videoConfirmRetry, or longer when the driver says it
+// will not ask the phone sooner.
+func confirmRetry(err error) time.Duration {
+	if r, ok := errors.AsType[driver.RetryAfterError](err); ok {
+		return max(videoConfirmRetry, r.RetryAfter())
+	}
+	return videoConfirmRetry
 }
 
 // writeLoop writes what reads confirmed.
@@ -482,8 +511,22 @@ func (v *taskVideo) write(vp vpacket, codec driver.Codec) {
 	g := v.g
 	if v.w == nil {
 		path, err := g.store.RecordingPath(v.t.id, v.t.started)
+		hist, herr := g.store.HistoryRecordingPath(v.t.id, v.t.started)
+		chosen := err == nil && herr == nil && hist != path
 		if err == nil {
 			v.w, err = recording.Create(path, codec)
+		}
+		// Create makes the folder, and the file comes only with the first
+		// key frame: a chosen folder Pinky may not write in (no permission,
+		// a read-only disk) shows now, and the history folder takes the
+		// recording instead.
+		if chosen && err == nil {
+			err = canCreateIn(filepath.Dir(path))
+		}
+		var perr *fs.PathError
+		if chosen && errors.As(err, &perr) {
+			g.log.Warn("screen recording: the recordings folder cannot be written; recording in Pinky's folder", "task", v.t.id, "err", err)
+			v.w, err = recording.Create(hist, codec)
 		}
 		if err != nil {
 			v.failed = true
@@ -561,6 +604,7 @@ func (v *taskVideo) stop(read bool) {
 	origin, end := v.origin, v.endAt
 	v.mu.Unlock()
 	if err := v.w.Close(end.Sub(origin)); err != nil {
+		v.failed = true
 		g.log.Warn("screen recording", "task", v.t.id, "err", err)
 	}
 	if v.w.Started() {
@@ -568,6 +612,9 @@ func (v *taskVideo) stop(read bool) {
 		v.length = v.w.Length()
 		v.mu.Unlock()
 		v.save()
+		if !v.failed {
+			g.shrinkLater(v.t.id, v.w.Path())
+		}
 	}
 }
 
@@ -670,6 +717,31 @@ func (g *Gateway) SetRecording(on bool) {
 	}
 }
 
+// SetRecordingsDir sets the folder that recordings of tasks starting from
+// now go to, an absolute path; "" is the history folder's own. Recordings
+// made before stay where they are. While the folder is not there (a disk
+// that is not plugged in), recordings go to the history folder.
+func (g *Gateway) SetRecordingsDir(dir string) error {
+	if g.store == nil {
+		return nil
+	}
+	return g.store.SetRecordingsDir(dir)
+}
+
+// ErrRecordingsDirInside means a folder chosen for recordings is Pinky's
+// own recordings folder or in it, also through a symbolic link.
+var ErrRecordingsDirInside = history.ErrRecordingsDirInside
+
+// CheckRecordingsDir reports why SetRecordingsDir would refuse dir, such as
+// ErrRecordingsDirInside, and nil when it would take it, so Settings can
+// refuse a folder before keeping it.
+func (g *Gateway) CheckRecordingsDir(dir string) error {
+	if g.store == nil {
+		return nil
+	}
+	return g.store.CheckRecordingsDir(dir)
+}
+
 // Recording returns a task's screen recording, or driver.ErrNotFound when
 // it has none (recording was off, the phone never showed a recordable
 // screen, or the retention limit removed it). A running task's recording
@@ -744,4 +816,15 @@ func marksFor(view RecordingView, steps []StepView) []RecordingMark {
 		out = append(out, RecordingMark{At: at, Step: st.Index, Text: text})
 	}
 	return out
+}
+
+// canCreateIn reports whether a file can be created in dir.
+func canCreateIn(dir string) error {
+	f, err := os.CreateTemp(dir, ".pinky-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	f.Close()
+	return os.Remove(name)
 }

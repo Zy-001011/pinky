@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -9,8 +10,9 @@ import (
 )
 
 // Finding an app by the name an agent gives. Only a sure match is taken: the
-// id, the app's name or one of its aliases (an iPhone's home screen name,
-// driver.App.Aliases), or a well-known name below. A name that is only part
+// id, the app's name or one of its aliases (an iPhone app's bundle name when
+// its home screen shows another, driver.App.Aliases), or a well-known name
+// below. A name that is only part
 // of an app's name is not: "微信" is part of "微信读书" (WeRead), while WeChat's
 // bundle is named WeChat on an iPhone in any language (GitHub issue #7). Such
 // apps are offered to the agent to choose from instead.
@@ -44,6 +46,84 @@ var knownApps = map[string][]string{
 	"微博":     {"com.sina.weibo"},
 	"weibo":  {"com.sina.weibo"},
 	"网易云音乐":  {"com.netease.cloudmusic"},
+
+	// The English names of iPhone system apps whose bundle ids do not hold
+	// them, so idMatches cannot find them on a phone in another language
+	// ("Settings" is "Ajustes" in Portuguese, GitHub issue #148).
+	"settings":         {"com.apple.Preferences"},
+	"photos":           {"com.apple.mobileslideshow"},
+	"messages":         {"com.apple.MobileSMS"},
+	"phone":            {"com.apple.mobilephone"},
+	"contacts":         {"com.apple.MobileAddressBook"},
+	"calendar":         {"com.apple.mobilecal"},
+	"clock":            {"com.apple.mobiletimer"},
+	"files":            {"com.apple.DocumentsApp"},
+	"wallet":           {"com.apple.Passbook"},
+	"tv":               {"com.apple.tv"},
+	"apple tv":         {"com.apple.tv"},
+	"watch":            {"com.apple.Bridge"},
+	"itunes store":     {"com.apple.MobileStore"},
+	"apple store":      {"com.apple.store.Jolly"},
+	"image playground": {"com.apple.GenerativePlaygroundApp"},
+}
+
+// appsNow returns the apps on a phone as its driver has them at once
+// (driver.AppsNower): an iPhone's list as it was read last, where Apps would
+// first read it again once it is 30 s old, seconds over Wi-Fi (GitHub issue
+// #276). now says the list came from AppsNow; other phones' come from Apps.
+func appsNow(ctx context.Context, dev driver.Device) (apps []driver.App, now bool, err error) {
+	if dev == nil {
+		return nil, false, driver.ErrOffline
+	}
+	if an, ok := dev.(driver.AppsNower); ok {
+		apps, err = an.AppsNow(ctx)
+		return apps, true, err
+	}
+	apps, err = dev.Apps(ctx)
+	return apps, false, err
+}
+
+// findAppNow finds an app by the name an agent gives (findApp) in the list
+// the driver has at once (appsNow). A name that list has no sure match for,
+// which may be an app installed since it was read, is looked up once more
+// in the list Apps returns, read again when it is old.
+func findAppNow(ctx context.Context, dev driver.Device, name string) (appMatch, error) {
+	ms, err := findAppsNow(ctx, dev, []string{name})
+	if err != nil {
+		return appMatch{}, err
+	}
+	return ms[0], nil
+}
+
+// findAppsNow is findAppNow for several names, with one list for them all
+// and at most one more look in Apps, for every name the first list has no
+// sure match for. When that look fails, ms still holds the first list's
+// matches and err says why: whether the names without a sure match name
+// apps installed since cannot be told. When the first list fails, ms is
+// nil.
+func findAppsNow(ctx context.Context, dev driver.Device, names []string) (ms []appMatch, err error) {
+	apps, now, err := appsNow(ctx, dev)
+	if err != nil {
+		return nil, err
+	}
+	ms = make([]appMatch, len(names))
+	again := false
+	for i, name := range names {
+		ms[i] = findApp(apps, name)
+		again = again || (!ms[i].ok && now)
+	}
+	if !again {
+		return ms, nil
+	}
+	if apps, err = dev.Apps(ctx); err != nil {
+		return ms, err
+	}
+	for i, name := range names {
+		if !ms[i].ok {
+			ms[i] = findApp(apps, name)
+		}
+	}
+	return ms, nil
 }
 
 // matchApp finds an app by a sure match (see findApp).
@@ -145,22 +225,23 @@ func idMatches(apps []driver.App, q string) []driver.App {
 	}
 	var whole, part []driver.App
 	for _, a := range apps {
-		matched := false
+		var isWhole, isPart bool
 		for i, seg := range strings.Split(strings.ToLower(a.ID), ".") {
 			if i == 0 && (seg == "com" || seg == "org" || seg == "net" || seg == "app") {
 				continue
 			}
-			switch {
-			case seg == q:
-				whole = append(whole, a)
-				matched = true
-			case len(q) >= 4 && strings.Contains(seg, q) && !matched:
-				part = append(part, a)
-				matched = true
-			}
-			if matched {
+			if seg == q {
+				isWhole = true
 				break
 			}
+			if len(q) >= 4 && strings.Contains(seg, q) {
+				isPart = true
+			}
+		}
+		if isWhole {
+			whole = append(whole, a)
+		} else if isPart {
+			part = append(part, a)
 		}
 	}
 	if len(whole) > 0 {

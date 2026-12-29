@@ -44,6 +44,40 @@ func TestRedactor(t *testing.T) {
 	}
 }
 
+// IPv6 addresses shortened with "::", as the phones' link-local and tunnel
+// addresses usually are, are taken out too; words that only look like one
+// stay.
+func TestRedactorShortIPv6(t *testing.T) {
+	r := &Redactor{phones: map[string]string{}}
+	for in, want := range map[string]string{
+		`msg="iphone: found on Wi-Fi" addr=fe80::1c2b:3a4d%en0`: `msg="iphone: found on Wi-Fi" addr=<ip>%en0`,
+		`tunnel [fd7b:8d2c:3e4f::1]:58783 up`:                   `tunnel [<ip>]:58783 up`,
+		`2001:db8::8a2e:370:7334, fe80::`:                       `<ip>, <ip>`,
+		`address fe80::1c2b:3a4d:62078: too many colons`:        `address <ip>:62078: too many colons`,
+		`std::string cc::Foo be::adapter at ::1 and 10:52:33`:   `std::string cc::Foo be::adapter at ::1 and 10:52:33`,
+	} {
+		if got := r.String(in); got != want {
+			t.Errorf("%q read as %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The Tailscale login of who opened the approvals or the mirror in a
+// browser names the person; one from GitHub or a passkey is no e-mail
+// address.
+func TestRedactorTailscaleLogin(t *testing.T) {
+	r := &Redactor{phones: map[string]string{}}
+	for in, want := range map[string]string{
+		`msg="web mirror: a browser joined" role=view from=127.0.0.1:50123 tailscale_user=ada@github`: `msg="web mirror: a browser joined" role=view from=127.0.0.1:50123 tailscale_user=<redacted>`,
+		`msg="approvals in the browser: phone added" login=ada@passkey browser=Safari`:                `msg="approvals in the browser: phone added" login=<redacted> browser=Safari`,
+		`login=ada@example.com browser=Safari`:                                                        `login=<redacted> browser=Safari`,
+	} {
+		if got := r.String(in); got != want {
+			t.Errorf("%q read as %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestRedactorKeepsPinkysModule(t *testing.T) {
 	r := &Redactor{phones: map[string]string{}}
 	r.add("DIYgod", "<user>", true)

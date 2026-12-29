@@ -29,6 +29,8 @@ func (p *Provider) Forget(id string) {
 	}
 	p.forgotten[id] = true
 	p.mu.Unlock()
+	// Added back, it is new again (newphones.go).
+	p.newp.unuse(id)
 }
 
 // Remember implements driver.Forgetter.
@@ -38,11 +40,13 @@ func (p *Provider) Remember(id string) {
 	p.mu.Unlock()
 }
 
-// forgot reports whether the person removed the phone with this id.
+// forgot reports whether the person removed the phone with this id, or
+// paused it (pause.go): either way the driver does not connect to it by
+// itself.
 func (p *Provider) forgot(id string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return id != "" && p.forgotten[id]
+	return id != "" && (p.forgotten[id] || p.paused[id])
 }
 
 // Disconnect implements driver.Forgetter. It drops the phone's connections
@@ -52,17 +56,25 @@ func (p *Provider) forgot(id string) bool {
 // name (adb.Client.Disconnect) and would make it again; Pinky just no
 // longer uses it. A USB connection stays too. A phone Pinky reached over
 // the network without Wireless debugging (network.go) is forgotten there,
-// and its adb stops listening, when the phone can be reached.
+// and its adb stops listening, when the phone can be reached and Pinky had
+// it listen: one that another computer had listen goes on for that one.
 func (p *Provider) Disconnect(ctx context.Context, id string) error {
 	if id == "" {
 		return nil
+	}
+	// The addresses it was last connected at over Wireless debugging go
+	// too: pairing it again keeps a new one.
+	if err := p.net.keepPaired(func(g string) bool { return guidSerial(g) != id }); err != nil {
+		p.cfg.logf("android: %s: forgetting its Wireless debugging address: %v", id, err)
 	}
 	if n, ok := p.net.get(id); ok {
 		if err := p.net.update(id, func(m *netPhone) { *m = netPhone{} }); err != nil {
 			p.cfg.logf("android: %s: forgetting its addresses: %v", id, err)
 		}
-		if err := p.stopListening(ctx, id, n); err != nil {
-			p.cfg.logf("android: %s: %v", id, err)
+		if !n.Elsewhere {
+			if err := p.stopListening(ctx, id, n); err != nil {
+				p.cfg.logf("android: %s: %v", id, err)
+			}
 		}
 	}
 	entries, err := p.devices(ctx)

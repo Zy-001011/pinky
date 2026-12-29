@@ -10,13 +10,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/policy"
+	"github.com/DIYgod/pinky/internal/screen"
 )
 
 const simDevicesJSON = `{
@@ -129,7 +133,7 @@ func TestParseSimApps(t *testing.T) {
         CFBundleName = "WebDriverAgentRunner-Runner";
     };
 }`
-	apps, err := parseSimApps([]byte(out))
+	apps, err := parseSimApps([]byte(out), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,6 +276,140 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// platformProject is a project file with references as Xcode writes them:
+// to files of the platform (PLATFORM_DIR), one with its path quoted and one
+// twice, and others that are not the platform's or not files.
+const platformProject = `// !$*UTF8*$!
+{
+	objects = {
+
+/* Begin PBXFileReference section */
+		0A0000000000000000000001 /* XCTest.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = XCTest.framework; path = Developer/Library/Frameworks/XCTest.framework; sourceTree = PLATFORM_DIR; };
+		0A0000000000000000000002 /* lib_TestingInterop.dylib */ = {isa = PBXFileReference; lastKnownFileType = compiled.mach-o.dylib; name = lib_TestingInterop.dylib; path = Developer/usr/lib/lib_TestingInterop.dylib; sourceTree = PLATFORM_DIR; };
+		0A0000000000000000000003 /* libXCTestSwiftSupport.dylib */ = {isa = PBXFileReference; lastKnownFileType = compiled.mach-o.dylib; name = libXCTestSwiftSupport.dylib; path = Developer/usr/lib/libXCTestSwiftSupport.dylib; sourceTree = PLATFORM_DIR; };
+		0A0000000000000000000004 /* _Testing_Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = _Testing_Foundation.framework; path = "Developer/Library/Frameworks/_Testing_Foundation.framework"; sourceTree = PLATFORM_DIR; };
+		0A0000000000000000000005 /* lib_TestingInterop.dylib */ = {isa = PBXFileReference; lastKnownFileType = compiled.mach-o.dylib; name = lib_TestingInterop.dylib; path = Developer/usr/lib/lib_TestingInterop.dylib; sourceTree = PLATFORM_DIR; };
+		0A0000000000000000000006 /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
+		0A0000000000000000000007 /* WebDriverAgentLib.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = WebDriverAgentLib.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		0A0000000000000000000008 /* PrivateFrameworks */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = Developer/Library/PrivateFrameworks;
+			sourceTree = PLATFORM_DIR;
+		};
+/* End PBXGroup section */
+	};
+}
+`
+
+func TestMissingPlatformFiles(t *testing.T) {
+	proj := filepath.Join(t.TempDir(), "WebDriverAgent.xcodeproj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "project.pbxproj"), []byte(platformProject), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dev := t.TempDir()
+	have := func(p string) {
+		t.Helper()
+		p = filepath.Join(dev, "Platforms", "iPhoneSimulator.platform", filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	have("Developer/Library/Frameworks/XCTest.framework")
+	have("Developer/usr/lib/libXCTestSwiftSupport.dylib")
+	x := xcode{Developer: dev, Version: "26.2", Build: "17C52"}
+
+	want := []string{"lib_TestingInterop.dylib", "_Testing_Foundation.framework"}
+	if got := missingPlatformFiles(proj, x); !slices.Equal(got, want) {
+		t.Errorf("missing = %q, want %q", got, want)
+	}
+	// Nothing to go by: xcodebuild says what is wrong.
+	if got := missingPlatformFiles(proj, xcode{Developer: t.TempDir()}); got != nil {
+		t.Errorf("without the platform: %q, want none", got)
+	}
+	if got := missingPlatformFiles(filepath.Join(dev, "None.xcodeproj"), x); got != nil {
+		t.Errorf("without the project: %q, want none", got)
+	}
+	have("Developer/usr/lib/lib_TestingInterop.dylib")
+	have("Developer/Library/Frameworks/_Testing_Foundation.framework")
+	if got := missingPlatformFiles(proj, x); got != nil {
+		t.Errorf("with all of them: %q, want none", got)
+	}
+}
+
+func TestWDABuildArgs(t *testing.T) {
+	want := []string{"build-for-testing",
+		"-project", filepath.Join("src", "WebDriverAgent.xcodeproj"),
+		"-scheme", "WebDriverAgentRunner",
+		"-destination", "generic/platform=iOS Simulator",
+		"-derivedDataPath", "dd",
+		"SYMROOT=" + filepath.Join("dd", "Build", "Products"),
+		"OBJROOT=" + filepath.Join("dd", "Build", "Intermediates.noindex"),
+		"CODE_SIGNING_ALLOWED=NO", "ARCHS=arm64",
+		"PRODUCT_BUNDLE_IDENTIFIER=pinky.simulator-1.WebDriverAgentRunner"}
+	const id = "pinky.simulator-1.WebDriverAgentRunner"
+	if got := wdaBuildArgs("src", "dd", "arm64", id, nil); !slices.Equal(got, want) {
+		t.Errorf("args = %q,\nwant %q", got, want)
+	}
+	// Left out on top of the project's own list for this Xcode.
+	want = append(want, "EXCLUDED_SOURCE_FILE_NAMES=$(inherited) lib_TestingInterop.dylib _Testing_Foundation.framework")
+	if got := wdaBuildArgs("src", "dd", "arm64", id, []string{"lib_TestingInterop.dylib", "_Testing_Foundation.framework"}); !slices.Equal(got, want) {
+		t.Errorf("args = %q,\nwant %q", got, want)
+	}
+}
+
+// TestSimHelperID: two runners of one id cannot be on a Simulator together,
+// so Pinky's is not WebDriverAgent's own, which Appium uses, and each Pinky
+// home has its own, the same at every start.
+func TestSimHelperID(t *testing.T) {
+	a, b := simHelperID("/Users/a/Library/Application Support/Pinky/WebDriverAgent"), simHelperID("/tmp/pinky-test/data/WebDriverAgent")
+	if a == b {
+		t.Errorf("two homes share %s", a)
+	}
+	if again := simHelperID("/tmp/pinky-test/data/WebDriverAgent"); again != b {
+		t.Errorf("one home got %s, then %s", b, again)
+	}
+	for _, id := range []string{a, b} {
+		if !regexp.MustCompile(`^pinky\.simulator-[0-9a-f]{8}\.WebDriverAgentRunner$`).MatchString(id) {
+			t.Errorf("id %q", id)
+		}
+		if app := (screen.App{ID: id + ".xctrunner"}); !policy.IsPinkyApp(app) || policy.IsPinkyScreen(app) {
+			t.Errorf("policy does not take %s for Pinky's helper", app.ID)
+		}
+	}
+}
+
+// TestWDARunArgs: Appium ends processes on the Simulator it takes by their
+// command lines (resetTestProcesses in appium-webdriveragent, 17.6.1).
+// Pinky's test run must not be one of them.
+func TestWDARunArgs(t *testing.T) {
+	const udid = "5757E7CB-CDF1-4713-9887-1D48CCAC24A0"
+	products := filepath.Join("home", "WebDriverAgent", "builds", "16.15.3-pinky-xcode27B52-arm64")
+	args := wdaRunArgs(filepath.Join(products, "WebDriverAgentRunner_iphonesimulator27.2-arm64.xctestrun"), udid,
+		filepath.Join("home", "WebDriverAgent", "runs", udid+"-123"))
+	line := "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild " + strings.Join(args, " ")
+	for _, p := range []string{"xctest.*" + udid, udid + ".*XCTRunner"} {
+		if regexp.MustCompile("(?i)" + p).MatchString(line) {
+			t.Errorf("Appium ends the run, which matches %s:\n%s", p, line)
+		}
+	}
+	for _, want := range []string{"test-without-building", "-destination id=" + udid, "-xctestrun " + products} {
+		if !strings.Contains(line, want) {
+			t.Errorf("no %q in %s", want, line)
+		}
+	}
+}
+
 func TestXcodeErrors(t *testing.T) {
 	out := "CompileC foo.m\n/tmp/a.m:3:1: error: use of undeclared identifier 'x'\nnote: something\n/tmp/a.m:3:1: error: use of undeclared identifier 'x'\n** TEST BUILD FAILED **\n"
 	if got := xcodeErrors(out); got != "/tmp/a.m:3:1: error: use of undeclared identifier 'x'" {
@@ -404,6 +542,34 @@ func TestSimListBuildsHelper(t *testing.T) {
 	}
 }
 
+// TestSimOpenWhileShuttingDown: a Simulator that shuts down loses its helper
+// seconds before its device.plist changes, so the list still in use says it
+// is booted. Opening it again then must not start a test run: xcodebuild
+// boots a Simulator that is not running.
+func TestSimOpenWhileShuttingDown(t *testing.T) {
+	p, f := fakeSims(t)
+	p.buildFn = func(context.Context, xcode) (string, error) { return "/built", nil }
+	now := time.Unix(1e9, 0)
+	p.now = func() time.Time { return now }
+	plistPath := filepath.Join(p.setDir, "AAA", "device.plist")
+	os.MkdirAll(filepath.Dir(plistPath), 0o755)
+	os.WriteFile(plistPath, []byte("state 3"), 0o644)
+	ctx := context.Background()
+	simEventually(t, func() bool {
+		infos, _ := p.List(ctx)
+		return len(infos) == 1 && infos[0].State == driver.StateOnline
+	})
+	f.mu.Lock()
+	f.devices = strings.Replace(f.devices, `"udid" : "AAA", "name" : "iPhone 17e", "state" : "Booted"`, `"udid" : "AAA", "name" : "iPhone 17e", "state" : "Shutting Down"`, 1)
+	f.mu.Unlock()
+	if d, err := p.Open(ctx, "AAA"); d != nil || !errors.Is(err, driver.ErrNotFound) {
+		t.Fatalf("opened %v, %v, want it not booted", d, err)
+	}
+	if infos, err := p.List(ctx); err != nil || len(infos) != 0 {
+		t.Errorf("listed %+v, %v after that, want none", infos, err)
+	}
+}
+
 func TestSimListCachesSimctl(t *testing.T) {
 	p, f := fakeSims(t)
 	p.buildFn = func(context.Context, xcode) (string, error) { return "/built", nil }
@@ -516,11 +682,18 @@ func TestBuiltProducts(t *testing.T) {
 	dir := t.TempDir()
 	x := xcode{Build: "27B52"}
 	key := buildKey(x, "arm64")
-	if key != wdaVersion+"-xcode27B52-arm64" {
+	if key != wdaVersion+"-pinky-xcode27B52-arm64" {
 		t.Errorf("key %q", key)
 	}
 	if builtProducts(dir, key) != "" {
 		t.Error("found a build in an empty folder")
+	}
+	// A build of a Pinky before the runner had its own bundle id.
+	old := filepath.Join(dir, "builds", wdaVersion+"-xcode27B52-arm64")
+	os.MkdirAll(old, 0o755)
+	os.WriteFile(filepath.Join(old, "WebDriverAgentRunner_iphonesimulator27.2-arm64.xctestrun"), nil, 0o644)
+	if builtProducts(dir, key) != "" {
+		t.Error("a build with WebDriverAgent's bundle id was taken")
 	}
 	p := filepath.Join(dir, "builds", key)
 	os.MkdirAll(p, 0o755)

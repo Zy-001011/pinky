@@ -25,6 +25,23 @@ func parseKeyguard(out string) (showing, ok bool) {
 	return false, ok
 }
 
+// The keyguard's own line: simSecure= and mSimSecure= are the SIM card's.
+var keyguardSecureRE = regexp.MustCompile(`(?m)^\s*secure=(true|false)\b`)
+
+// parseKeyguardOpen reports whether the lock screen asks for nothing
+// (Swipe), from `dumpsys window policy`: it says secure=false. An output
+// that does not say, or says both, counts as a lock that may need a PIN.
+func parseKeyguardOpen(out string) bool {
+	open := false
+	for _, m := range keyguardSecureRE.FindAllStringSubmatch(out, -1) {
+		if m[1] == "true" {
+			return false
+		}
+		open = true
+	}
+	return open
+}
+
 var imeWindowRE = regexp.MustCompile(`\b(isVisible|isOnScreen)=(true|false)\b`)
 
 // parseIMEWindowVisible reports whether `dumpsys window InputMethod` shows
@@ -45,6 +62,32 @@ var focusedAppRE = regexp.MustCompile(`mFocusedApp=.*?ActivityRecord\{[0-9a-f]+ 
 func parseFocusedApp(out string) string {
 	if m := focusedAppRE.FindStringSubmatch(out); m != nil {
 		return m[1]
+	}
+	return ""
+}
+
+// focusedAppsCmd lists each display's focused activity, under the line
+// that starts the display's section.
+const focusedAppsCmd = "dumpsys window displays | grep -E 'Display: mDisplayId=|mFocusedApp='"
+
+var displaySectionRE = regexp.MustCompile(`Display: mDisplayId=(\d+)`)
+
+// parseFocusedAppOn returns the package of the activity focused on a
+// display, from focusedAppsCmd. Output without display lines is display
+// 0's alone.
+func parseFocusedAppOn(out string, display int) string {
+	cur := 0
+	for _, line := range strings.Split(out, "\n") {
+		if m := displaySectionRE.FindStringSubmatch(line); m != nil {
+			cur, _ = strconv.Atoi(m[1])
+			continue
+		}
+		if cur != display {
+			continue
+		}
+		if pkg := parseFocusedApp(line); pkg != "" {
+			return pkg
+		}
 	}
 	return ""
 }

@@ -23,6 +23,11 @@ import (
 // that lacks the mark Pinky left on the phone (driver.SetupPhoneChanged)
 // waits on its page for the person to trust it, which they do when they
 // reset the phone or set it up again, or to plug the phone in.
+//
+// With Settings › Phones' "Add new Android phones automatically" off, an
+// Android phone or emulator Pinky has not used waits the same way
+// (driver.SetupConfirmNew, newPhone): its page, its row in Settings ›
+// Phones and Add phone › Android show Use and Ignore.
 
 type (
 	// wifiSetter turns using iPhones and iPads over Wi-Fi on or off
@@ -30,8 +35,13 @@ type (
 	wifiSetter interface {
 		SetWiFi(on bool)
 	}
-	// foundChooser answers a phone found on Wi-Fi (gateway.UseFoundPhone,
-	// IgnoreFoundPhone).
+	// autoAddSetter turns adding new phones automatically on or off
+	// (gateway.SetAutoAdd).
+	autoAddSetter interface {
+		SetAutoAdd(on bool)
+	}
+	// foundChooser answers a phone found on Wi-Fi or a new one
+	// (gateway.UseFoundPhone, IgnoreFoundPhone).
 	foundChooser interface {
 		UseFoundPhone(deviceID string) error
 		IgnoreFoundPhone(ctx context.Context, deviceID string) error
@@ -46,6 +56,13 @@ type (
 	deviceServiceRestarter interface {
 		RestartDeviceService(ctx context.Context, deviceID, reason string) error
 	}
+	// quietRestarter lets Pinky restart the device service without a
+	// password, by itself when it lost a phone an agent uses
+	// (gateway.QuietRestart, SetQuietRestart).
+	quietRestarter interface {
+		QuietRestart() (supported, allowed bool)
+		SetQuietRestart(ctx context.Context, on bool, reason string) error
+	}
 )
 
 // foundState is the person's choices on their way to the gateway, by phone,
@@ -59,6 +76,11 @@ type foundState struct {
 	// trustAsking: the dialog that asks before trusting trustFor.
 	trustAsking bool
 	trustFor    string
+	// quiet is whether the person allowed restarts without a password,
+	// and quietOK whether the gateway can do them at all, read once
+	// (quietKnown) and after each change, which quietBusy is on its way
+	// to the gateway (Settings › Phones).
+	quiet, quietOK, quietKnown, quietBusy bool
 }
 
 // foundOnWiFi reports whether a phone waits for the person to say whether
@@ -66,6 +88,16 @@ type foundState struct {
 func foundOnWiFi(d gateway.DeviceView) bool {
 	return d.Status != gateway.DeviceOffline && d.Info.State == driver.StateNeedsSetup && d.Info.Setup == driver.SetupConfirmWiFi
 }
+
+// newPhone reports whether a phone Pinky has not used waits for the person's
+// Use or Ignore because adding new phones automatically is off.
+func newPhone(d gateway.DeviceView) bool {
+	return d.Status != gateway.DeviceOffline && d.Info.State == driver.StateNeedsSetup && d.Info.Setup == driver.SetupConfirmNew
+}
+
+// waitsForUse reports whether a phone waits for the person's Use or
+// Ignore: found on Wi-Fi, or new.
+func waitsForUse(d gateway.DeviceView) bool { return foundOnWiFi(d) || newPhone(d) }
 
 // changedOnWiFi reports whether what answers for a phone over the network
 // lacks the mark Pinky left on the phone.
@@ -85,6 +117,14 @@ func lockedOnWiFi(d gateway.DeviceView) bool {
 func (a *app) applyWiFi(on bool) {
 	if ws, ok := a.api.(wifiSetter); ok {
 		a.setq.push("wifi", func() { ws.SetWiFi(on) })
+	}
+}
+
+// applyAutoAdd passes Settings › Phones' switch for new phones to the
+// gateway.
+func (a *app) applyAutoAdd(on bool) {
+	if s, ok := a.api.(autoAddSetter); ok {
+		a.setq.push("auto-add", func() { s.SetAutoAdd(on) })
 	}
 }
 
@@ -122,10 +162,10 @@ func (a *app) useFound(d gateway.DeviceView) {
 }
 
 // ignoreFound tells the gateway to leave the phone alone: it goes off the
-// list until it is plugged in.
+// list until it is plugged in (a new one: plugged in again).
 func (a *app) ignoreFound(d gateway.DeviceView) {
 	fc, ok := a.api.(foundChooser)
-	id, name := d.Info.ID, d.Info.Name
+	id, name, isNew := d.Info.ID, d.Info.Name, newPhone(d)
 	if !ok || a.foundBusy(id) {
 		return
 	}
@@ -141,6 +181,10 @@ func (a *app) ignoreFound(d gateway.DeviceView) {
 				return
 			}
 			a.forgetPhone(id, false)
+			if isNew {
+				a.toasts = append(a.toasts, locales.NewPhoneIgnored(name))
+				return
+			}
 			a.toasts = append(a.toasts, locales.FoundIgnored(name))
 		})
 	}()
@@ -167,27 +211,36 @@ func (a *app) foundButtons(c *mg.Context, d gateway.DeviceView, small bool) {
 	})
 }
 
-// foundPage is the Phone screen of a phone found on Wi-Fi: what it is, why
-// Pinky waits, and Use and Ignore.
+// foundPage is the Phone screen of a phone found on Wi-Fi, or of a new one:
+// what it is, why Pinky waits, and Use and Ignore.
 func (a *app) foundPage(c *mg.Context, d gateway.DeviceView) {
 	p := pal(c)
+	icon, title := icWifi, locales.FoundTitle(d.Info.Name)
+	useNote, ignoreNote := locales.FoundUseNote(), locales.FoundIgnoreNote()
+	if newPhone(d) {
+		icon, title = icAndroid, locales.NewPhoneTitle(d.Info.Name)
+		useNote, ignoreNote = locales.NewPhoneUseNote(), locales.NewPhoneIgnoreNote()
+	}
 	mg.Column(c).AlignItems(mg.Center).Gap(10).MaxWidth(440).Role(mg.RoleStatus).Children(func() {
-		mg.Icon(c, icWifi).FontSize(28).TextColor(p.accentInk)
-		mg.Text(c, locales.FoundTitle(d.Info.Name)).FontSize(16).FontWeight(600).TextAlign(mg.Center)
+		mg.Icon(c, icon).FontSize(iconHero).TextColor(p.accentInk)
+		mg.Text(c, title).FontSize(fsTitle3).FontWeight(fwSemibold).TextAlign(mg.Center)
 		if line := foundLine(d); line != "" {
-			mg.Text(c, line).FontSize(13).TextColor(p.ink3)
+			mg.Text(c, line).FontSize(fsSmall).TextColor(p.ink3)
 		}
-		mg.Text(c, foundDetail(d)).FontSize(13.5).TextColor(p.ink2).TextAlign(mg.Center)
+		mg.Text(c, foundDetail(d)).FontSize(fsSmall).TextColor(p.ink2).TextAlign(mg.Center)
 		mg.Box(c).Height(4)
 		a.foundButtons(c, d, false)
-		mg.Text(c, locales.FoundUseNote()).FontSize(12.5).TextColor(p.ink3).TextAlign(mg.Center)
-		mg.Text(c, locales.FoundIgnoreNote()).FontSize(12.5).TextColor(p.ink3).TextAlign(mg.Center)
+		mg.Text(c, useNote).FontSize(fsCaption).TextColor(p.ink3).TextAlign(mg.Center)
+		mg.Text(c, ignoreNote).FontSize(fsCaption).TextColor(p.ink3).TextAlign(mg.Center)
 	})
 }
 
 // foundDetail says why Pinky waits for the person to say whether a phone
-// it found is theirs.
+// it found, or a new one, is theirs.
 func foundDetail(d gateway.DeviceView) string {
+	if newPhone(d) {
+		return locales.NewPhoneDetail()
+	}
 	if d.Info.Platform == driver.Android {
 		return locales.FoundDetailAndroid()
 	}
@@ -235,16 +288,16 @@ func (a *app) foundBox(c *mg.Context) {
 	p := pal(c)
 	mg.Column(c).Padding(14, 16).Radius(12).Background(p.bg2).Gap(10).Label(locales.AddPhoneIPhoneFoundTitle()).Children(func() {
 		mg.Row(c).Gap(8).AlignItems(mg.Center).Children(func() {
-			mg.Icon(c, icWifi).FontSize(16).TextColor(p.accentInk)
-			mg.Text(c, locales.AddPhoneIPhoneFoundTitle()).FontSize(15).FontWeight(650)
+			mg.Icon(c, icWifi).FontSize(iconBody).TextColor(p.accentInk)
+			mg.Text(c, locales.AddPhoneIPhoneFoundTitle()).FontSize(fsHeadline).FontWeight(fwSemibold)
 		})
 		guideText(c, locales.AddPhoneIPhoneFoundDetail())
 		for _, d := range found {
 			mg.Row(c.Key("found-"+d.Info.ID)).Gap(12).AlignItems(mg.Center).Padding(4, 0, 0, 0).Children(func() {
 				mg.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-					mg.Text(c, d.Info.Name).FontWeight(600)
+					mg.Text(c, d.Info.Name).FontWeight(fwSemibold)
 					if line := foundLine(d); line != "" {
-						mg.Text(c, line).FontSize(13).TextColor(p.ink2)
+						mg.Text(c, line).FontSize(fsSmall).TextColor(p.ink2)
 					}
 				})
 				a.foundButtons(c, d, true)
@@ -263,9 +316,9 @@ func (a *app) changedPage(c *mg.Context, d gateway.DeviceView) {
 	busy := a.foundBusy(d.Info.ID)
 	_, can := a.api.(phoneTruster)
 	mg.Column(c).AlignItems(mg.Center).Gap(10).MaxWidth(440).Role(mg.RoleStatus).Children(func() {
-		mg.Icon(c, icAlert).FontSize(28).TextColor(p.amberDot)
-		mg.Text(c, locales.ChangedTitle(d.Info.Name)).FontSize(16).FontWeight(600).TextAlign(mg.Center)
-		mg.Text(c, locales.ChangedDetail(d.Info.Name)).FontSize(13.5).TextColor(p.ink2).TextAlign(mg.Center)
+		mg.Icon(c, icAlert).FontSize(iconHero).TextColor(p.amberDot)
+		mg.Text(c, locales.ChangedTitle(d.Info.Name)).FontSize(fsTitle3).FontWeight(fwSemibold).TextAlign(mg.Center)
+		mg.Text(c, locales.ChangedDetail(d.Info.Name)).FontSize(fsSmall).TextColor(p.ink2).TextAlign(mg.Center)
 		mg.Box(c).Height(4)
 		mg.Row(c).Gap(8).AlignItems(mg.Center).Children(func() {
 			// Not the primary button: leaving it alone is the safe choice.
@@ -278,7 +331,7 @@ func (a *app) changedPage(c *mg.Context, d gateway.DeviceView) {
 				spinner(c)
 			}
 		})
-		mg.Text(c, locales.ChangedTrustNote(d.Info.Name)).FontSize(12.5).TextColor(p.ink3).TextAlign(mg.Center)
+		mg.Text(c, locales.ChangedTrustNote(d.Info.Name)).FontSize(fsCaption).TextColor(p.ink3).TextAlign(mg.Center)
 		a.trustDialog(c, d)
 	})
 }
@@ -329,20 +382,26 @@ func (a *app) trustPhone(d gateway.DeviceView) {
 // Wi-Fi (gateway.DeviceConnecting).
 func (a *app) connectingPage(c *mg.Context, d gateway.DeviceView) {
 	p := pal(c)
-	title := locales.PhoneConnectingTitle(d.Info.Name)
+	title, sub := locales.PhoneConnectingTitle(d.Info.Name), locales.PhoneConnectingTask()
 	switch d.StatusLine {
 	case "Moving to Wi-Fi":
 		title = locales.PhoneMovingWiFiTitle(d.Info.Name)
 	case "Moving to the cable":
 		title = locales.PhoneMovingCableTitle(d.Info.Name)
+	case "Switching to Pinky on the iPhone", "Switching to Pinky for iPhone", "Switching to the helper":
+		title = locales.PhoneSwitchHelperTitle(d.Info.Name)
+		// The agent on the computer goes on: only the connection changes.
+		sub = locales.PhoneSwitchHelperTask()
+	case "Switching to CoreDevice":
+		title = locales.PhoneSwitchCoreDeviceTitle(d.Info.Name)
 	}
 	mg.Column(c).AlignItems(mg.Center).Gap(12).MaxWidth(420).Role(mg.RoleStatus).Children(func() {
 		mg.Box(c).Size(200, 420).Radius(32).Border(2, p.line2).Background(p.bg2).Center().Children(func() {
 			spinner(c)
 		})
-		mg.Text(c, title).FontSize(16).FontWeight(600).TextAlign(mg.Center)
+		mg.Text(c, title).FontSize(fsTitle3).FontWeight(fwSemibold).TextAlign(mg.Center)
 		if d.TaskID != "" {
-			mg.Text(c, locales.PhoneConnectingTask()).FontSize(13.5).TextColor(p.ink2).TextAlign(mg.Center)
+			mg.Text(c, sub).FontSize(fsSmall).TextColor(p.ink2).TextAlign(mg.Center)
 		}
 	})
 }
@@ -358,11 +417,30 @@ func lostOnWiFi(d gateway.DeviceView) bool {
 func (a *app) lostPage(c *mg.Context, d gateway.DeviceView) {
 	p := pal(c)
 	mg.Column(c).AlignItems(mg.Center).Gap(10).MaxWidth(440).Role(mg.RoleStatus).Children(func() {
-		mg.Icon(c, icWifiOff).FontSize(28).TextColor(p.amberDot)
-		mg.Text(c, locales.LostTitle(d.Info.Name)).FontSize(16).FontWeight(600).TextAlign(mg.Center)
-		mg.Text(c, locales.LostDetail(d.Info.Name)).FontSize(13.5).TextColor(p.ink2).TextAlign(mg.Center)
+		mg.Icon(c, icWifiOff).FontSize(iconHero).TextColor(p.amberDot)
+		mg.Text(c, locales.LostTitle(d.Info.Name)).FontSize(fsTitle3).FontWeight(fwSemibold).TextAlign(mg.Center)
+		mg.Text(c, locales.LostDetail(d.Info.Name)).FontSize(fsSmall).TextColor(p.ink2).TextAlign(mg.Center)
 		mg.Box(c).Height(4)
 		a.restartControls(c, d, true)
+	})
+}
+
+// onOwnHotspot reports whether the computer's device service does not reach
+// the phone because the computer is on the phone's own Personal Hotspot
+// (driver.SetupOwnHotspot).
+func onOwnHotspot(d gateway.DeviceView) bool {
+	return d.Info.State == driver.StateNeedsSetup && d.Info.Setup == driver.SetupOwnHotspot
+}
+
+// hotspotPage is the Phone screen of a phone out of reach on its own
+// Personal Hotspot: what happened and what brings it back, without the
+// restart, which does not help there.
+func hotspotPage(c *mg.Context, d gateway.DeviceView) {
+	p := pal(c)
+	mg.Column(c).AlignItems(mg.Center).Gap(10).MaxWidth(440).Role(mg.RoleStatus).Children(func() {
+		mg.Icon(c, icWifiOff).FontSize(iconHero).TextColor(p.amberDot)
+		mg.Text(c, locales.LostHotspotTitle(d.Info.Name)).FontSize(fsTitle3).FontWeight(fwSemibold).TextAlign(mg.Center)
+		mg.Text(c, locales.LostHotspotDetail(d.Info.Name)).FontSize(fsSmall).TextColor(p.ink2).TextAlign(mg.Center)
 	})
 }
 
@@ -371,25 +449,39 @@ func (a *app) lostPage(c *mg.Context, d gateway.DeviceView) {
 func (a *app) restartControls(c *mg.Context, d gateway.DeviceView, center bool) {
 	p := pal(c)
 	note := func(s string) {
-		t := mg.Text(c, s).FontSize(12.5).TextColor(p.ink3)
+		t := mg.Text(c, s).FontSize(fsCaption).TextColor(p.ink3)
 		if center {
 			t.TextAlign(mg.Center)
 		}
 	}
-	if _, ok := a.api.(deviceServiceRestarter); ok && guideOS == "darwin" {
-		mg.Row(c).Gap(8).AlignItems(mg.Center).Children(func() {
-			b := button(c.Key("restart-"+d.Info.ID), locales.LostRestart(), btnOpt{kind: btnPrimary}).Disabled(a.found.restarting)
-			if b.Clicked() {
-				a.found.asking, a.found.askFor = true, d.Info.ID
-			}
-			if a.found.restarting {
-				spinner(c)
-			}
-		})
-		note(locales.LostRestartNote())
+	if a.restartButton(c, d) {
+		if a.quietAllowed() {
+			note(locales.LostRestartNoteQuiet())
+		} else {
+			note(locales.LostRestartNote())
+		}
 	}
 	note(locales.LostManual())
 	a.restartDialog(c, d)
+}
+
+// restartButton is the restart button, which asks first (restartDialog),
+// where the gateway can restart the device service; it reports whether it
+// showed.
+func (a *app) restartButton(c *mg.Context, d gateway.DeviceView) bool {
+	if _, ok := a.api.(deviceServiceRestarter); !ok || guideOS != "darwin" {
+		return false
+	}
+	mg.Row(c).Gap(8).AlignItems(mg.Center).Children(func() {
+		b := button(c.Key("restart-"+d.Info.ID), locales.LostRestart(), btnOpt{kind: btnPrimary}).Disabled(a.found.restarting)
+		if b.Clicked() {
+			a.found.asking, a.found.askFor = true, d.Info.ID
+		}
+		if a.found.restarting {
+			spinner(c)
+		}
+	})
+	return true
 }
 
 // restartDialog asks before restarting the device service for a phone.
@@ -398,7 +490,11 @@ func (a *app) restartDialog(c *mg.Context, d gateway.DeviceView) {
 	if !st.asking || st.askFor != d.Info.ID {
 		return
 	}
-	if mg.AlertDialog(c.Key("restart-ask"), &st.asking, locales.LostConfirmTitle(), locales.LostConfirmMessage(d.Info.Name),
+	msg := locales.LostConfirmMessage(d.Info.Name)
+	if a.quietAllowed() {
+		msg = locales.LostConfirmMessageQuiet(d.Info.Name)
+	}
+	if mg.AlertDialog(c.Key("restart-ask"), &st.asking, locales.LostConfirmTitle(), msg,
 		locales.SettingsCancel(), locales.LostConfirmButton()) == 1 {
 		a.restartDeviceService(d)
 	}
@@ -430,6 +526,65 @@ func (a *app) restartDeviceService(d gateway.DeviceView) {
 			case errors.Is(err, driver.ErrCanceled):
 			default:
 				a.toasts = append(a.toasts, locales.LostRestartFailed(err.Error()))
+			}
+		})
+	}()
+}
+
+// quietRestartShown reports whether Settings › Phones shows the switch that
+// lets Pinky restart the device service without a password: on a Mac whose
+// gateway can, while iPhones are used over Wi-Fi or the person allowed it
+// (so they can take it back).
+func (a *app) quietRestartShown() bool {
+	if _, ok := a.api.(quietRestarter); !ok || guideOS != "darwin" {
+		return false
+	}
+	allowed := a.quietAllowed()
+	return a.found.quietOK && (a.settings.IOSWiFi || allowed)
+}
+
+// quietAllowed reports whether the person allowed restarts of the device
+// service without a password, as last read.
+func (a *app) quietAllowed() bool {
+	st := &a.found
+	r, ok := a.api.(quietRestarter)
+	if !ok {
+		return false
+	}
+	if !st.quietKnown {
+		st.quietOK, st.quiet = r.QuietRestart()
+		st.quietKnown = true
+	}
+	return st.quiet
+}
+
+// quietRestartRow is the switch in Settings › Phones. Turning it either way
+// asks for an administrator's password once; the switch shows the person's
+// choice meanwhile, and what the system holds once the gateway answers.
+func (a *app) quietRestartRow(c *mg.Context, last bool) {
+	st := &a.found
+	on := a.quietAllowed()
+	if !a.toggleRowFor(c, "quiet-restart", locales.SettingsPhonesQuietRestart(), locales.SettingsPhonesQuietRestartDesc(), last, &on) || st.quietBusy {
+		return
+	}
+	r, ok := a.api.(quietRestarter)
+	if !ok {
+		return
+	}
+	st.quiet, st.quietBusy = on, true
+	reason := locales.SettingsPhonesQuietRestartOffReason()
+	if on {
+		reason = locales.SettingsPhonesQuietRestartOnReason()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Minute) // the person types a password
+		defer cancel()
+		err := r.SetQuietRestart(ctx, on, reason)
+		supported, allowed := r.QuietRestart()
+		a.post(func() {
+			st.quietOK, st.quiet, st.quietKnown, st.quietBusy = supported, allowed, true, false
+			if err != nil && !errors.Is(err, driver.ErrCanceled) {
+				a.toasts = append(a.toasts, locales.SettingsPhonesQuietRestartFailed(err.Error()))
 			}
 		})
 	}()

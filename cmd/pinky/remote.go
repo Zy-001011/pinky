@@ -13,6 +13,7 @@ import (
 
 	"github.com/DIYgod/pinky/internal/mcp"
 	"github.com/DIYgod/pinky/internal/tailnet"
+	"github.com/DIYgod/pinky/internal/webmirror"
 	"github.com/DIYgod/pinky/ui"
 )
 
@@ -25,15 +26,27 @@ type remoteAgents struct {
 	token string
 	log   *slog.Logger
 
-	mu   sync.Mutex
-	addr string
-	ln   net.Listener
-	srv  *http.Server
-	h    *mcp.HTTP
+	mu     sync.Mutex
+	addr   string
+	ln     net.Listener
+	srv    *http.Server
+	h      *mcp.HTTP
+	mirror *webmirror.Server
 }
 
 func newRemoteAgents(m *mcp.Server, token string, log *slog.Logger) *remoteAgents {
 	return &remoteAgents{mcp: m, token: token, log: log}
+}
+
+// AttachMirror hangs the official web mirror on this Remote agents HTTP
+// server, at /mirror/ws, once Set starts it.
+func (r *remoteAgents) AttachMirror(m *webmirror.Server) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mirror = m
+	if r.h != nil {
+		r.h.SetMirror(m)
+	}
 }
 
 // Set starts, moves or stops the HTTP endpoint.
@@ -57,6 +70,9 @@ func (r *remoteAgents) Set(on bool, addr string) error {
 	}
 	h := r.mcp.HTTP(r.token)
 	h.OwnNames = tailnetNames
+	if r.mirror != nil {
+		h.SetMirror(r.mirror)
+	}
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	r.addr, r.ln, r.srv, r.h = addr, ln, srv, h
 	go func() {
@@ -69,6 +85,17 @@ func (r *remoteAgents) Set(on bool, addr string) error {
 		r.log.Warn("remote agents are reachable from other computers; anyone with the agent token can use the phones", "addr", ln.Addr().String())
 	}
 	return nil
+}
+
+// SetToken makes the endpoint take tok as the agent token, now and when it
+// starts again, and ends the sessions agents started with the old one.
+func (r *remoteAgents) SetToken(tok string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.token = tok
+	if r.h != nil {
+		r.h.SetToken(tok)
+	}
 }
 
 // URL is where agents connect, or "" while off.
@@ -121,7 +148,8 @@ func tailnetNames(ctx context.Context) []string {
 // remoteTailnet is what Settings › Remote agents shows about reaching
 // Pinky through the tailnet: this computer's tailnet name while Tailscale
 // is connected, and the URL at which `tailscale serve` forwards to the
-// endpoint at addr. It only reads Tailscale's state.
+// endpoint at addr, a public one first when Tailscale Funnel gives one to
+// the internet. It only reads Tailscale's state.
 func remoteTailnet(ctx context.Context, addr string) ui.RemoteTailnet {
 	st, _ := tailnet.Read(ctx)
 	if !st.Running() || st.Self.DNSName == "" {
@@ -129,8 +157,9 @@ func remoteTailnet(ctx context.Context, addr string) ui.RemoteTailnet {
 	}
 	out := ui.RemoteTailnet{Name: st.Self.DNSName}
 	if s, err := tailnet.ReadServe(ctx); err == nil {
-		if u := s.Forwarding(addr); u != "" {
-			out.URL = u + mcp.HTTPPath
+		if w, ok := s.ForwardingWeb(addr); ok {
+			out.URL = w.URL + mcp.HTTPPath
+			out.Funnel, out.FunnelOff = w.Funnel, w.FunnelOff()
 		}
 	}
 	return out

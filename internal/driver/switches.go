@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -23,6 +24,10 @@ const (
 	// SwitchLocation is a simulated location every app on the phone sees,
 	// as FormatLocation writes it, or "" when none is simulated.
 	SwitchLocation = "location"
+	// SwitchFold is how far a foldable phone is open: FoldClosed,
+	// FoldHalf or FoldOpen. A Folder sets it, not a Switcher, and it is
+	// not in Switches: only a phone that folds has it.
+	SwitchFold = "fold"
 )
 
 // Switches lists the switch names in the order they are set.
@@ -36,6 +41,15 @@ const (
 	RotationUpsideDown       = "upside_down"
 	RotationReverseLandscape = "reverse_landscape"
 	RotationAuto             = "auto"
+)
+
+// Fold values. A foldable phone shows its outer screen closed, and its
+// inner one half open and open; half open is the posture apps lay out for
+// as a laptop or a stand (the Camera keeps its picture above the hinge).
+const (
+	FoldClosed = "closed"
+	FoldHalf   = "half"
+	FoldOpen   = "open"
 )
 
 // Appearance values. AppearanceAuto is only read (Android's automatic
@@ -56,6 +70,36 @@ type Switcher interface {
 	// Switch returned, which puts it back as it was. A location of ""
 	// stops simulating one.
 	SetSwitch(ctx context.Context, name, value string) error
+}
+
+// SwitchHaver is a Switcher that has only some of the switches: an iPhone
+// over CoreDevice turns its screen, but changes its appearance and
+// simulates a location only through the helper. The gateway moves a task
+// to the helper for a switch the phone lacks, and never for one it has. A
+// Switcher that is not a SwitchHaver has every switch in Switches.
+type SwitchHaver interface {
+	// HasSwitch reports whether the phone has the switch now. It must not
+	// block: it is asked while the gateway lists the phones.
+	HasSwitch(name string) bool
+}
+
+// Folder is a Device that sets how far a foldable phone is open, as if
+// the person folded it (SwitchFold). It is apart from Switcher because a
+// phone may fold without having the other switches.
+type Folder interface {
+	// Foldable reports whether this phone folds. A Device that implements
+	// Folder for every phone of its kind answers false for those that
+	// do not, and the rest of Folder is not called.
+	Foldable() bool
+	// Fold reads how far the phone is open: FoldClosed, FoldHalf or
+	// FoldOpen.
+	Fold(ctx context.Context) (string, error)
+	// SetFold opens or closes the phone to one of those, and returns once
+	// the phone says it is so, and shows the screen of that posture where
+	// the driver can tell. An error may come after the phone folded; the
+	// gateway reads it back then. The person folding the phone afterwards
+	// wins over it.
+	SetFold(ctx context.Context, value string) error
 }
 
 // Locale is the language and region an app opens in.
@@ -88,7 +132,8 @@ type LocaleLauncher interface {
 	// apps read their language when they start. When the language stays
 	// set after the app quits (Android's per-app languages), it returns
 	// how to put the app back in the phone's language; the gateway calls
-	// that when the task ends. It returns nil when nothing stays.
+	// that when the task ends. It returns nil when nothing stays, and
+	// restore along with an error when the app may have opened all the same.
 	LaunchLocale(ctx context.Context, app string, loc Locale) (restore func(context.Context) error, err error)
 }
 
@@ -112,7 +157,8 @@ func ParseLocation(s string) (lat, lon float64, err error) {
 	if lat, err = strconv.ParseFloat(strings.TrimSpace(a), 64); err == nil {
 		lon, err = strconv.ParseFloat(strings.TrimSpace(b), 64)
 	}
-	if err != nil || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+	// NaN passes every comparison below, so it is refused on its own.
+	if err != nil || math.IsNaN(lat) || math.IsNaN(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
 		return 0, 0, fmt.Errorf("location %q is not latitude,longitude", s)
 	}
 	return lat, lon, nil

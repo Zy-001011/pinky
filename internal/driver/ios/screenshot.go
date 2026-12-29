@@ -29,15 +29,30 @@ const (
 
 // ScreenshotPNG returns a PNG of the main display at the size UIKit renders
 // (1125x2436 on an iPhone 13 mini), which is the driver's coordinate space.
+// It notes when the phone last gave one: a phone whose accessibility daemon
+// stopped answering still does (axstuck.go).
 func (d *Device) ScreenshotPNG(ctx context.Context) ([]byte, error) {
+	shot := d.screenshotPNG
+	if d.shotFn != nil {
+		shot = d.shotFn
+	}
+	b, err := shot(ctx)
+	if err == nil {
+		d.lastShot.Store(time.Now().UnixNano())
+	}
+	return b, err
+}
+
+// screenshotPNG is ScreenshotPNG from the phone's screenshot services.
+func (d *Device) screenshotPNG(ctx context.Context) ([]byte, error) {
 	d.mu.Lock()
 	uid := ""
 	if d.multiLocked() {
 		uid = d.scr.UniqueID
 	}
 	d.mu.Unlock()
-	d.svcMu.Lock()
-	defer d.svcMu.Unlock()
+	d.shotMu.Lock()
+	defer d.shotMu.Unlock()
 	if uid != "" && !d.shotUIDOff {
 		// A phone with several displays: the instruments service takes the
 		// main display, which may be the one folded away; the capture
@@ -136,7 +151,7 @@ func (s *instShot) take(ctx context.Context) ([]byte, error) {
 func (s *instShot) Close() { s.conn.Close() }
 
 // instrumentsShot uses the instruments screenshot channel. Callers hold
-// svcMu.
+// shotMu.
 func (d *Device) instrumentsShot(ctx context.Context) ([]byte, error) {
 	limit, _ := shotTimeouts(d.info.Connection)
 	if d.inst == nil {
@@ -146,7 +161,7 @@ func (d *Device) instrumentsShot(ctx context.Context) ([]byte, error) {
 		}
 		ch := make(chan result, 1)
 		go func() {
-			s, err := openInstShot(d.l.entry, limit)
+			s, err := openInstShot(d.link().entry, limit)
 			ch <- result{s, err}
 		}()
 		select {
@@ -187,7 +202,7 @@ func (d *Device) instrumentsShot(ctx context.Context) ([]byte, error) {
 	return b, nil
 }
 
-// captureShot uses CoreDevice's screen capture service. Callers hold svcMu.
+// captureShot uses CoreDevice's screen capture service. Callers hold shotMu.
 func (d *Device) captureShot(ctx context.Context) ([]byte, error) {
 	return d.captureShotOf(ctx, "")
 }
@@ -195,7 +210,7 @@ func (d *Device) captureShot(ctx context.Context) ([]byte, error) {
 // captureShotOf takes a screenshot of the display with the uniqueId uid
 // ("": the main display) with CoreDevice's screen capture service, whose
 // key for it is displayUniqueID (go-ios's ScreenshotOptions). Callers hold
-// svcMu.
+// shotMu.
 func (d *Device) captureShotOf(ctx context.Context, uid string) ([]byte, error) {
 	in := map[string]any{"requestedFormat": "png"}
 	if uid != "" {
@@ -203,7 +218,7 @@ func (d *Device) captureShotOf(ctx context.Context, uid string) ([]byte, error) 
 	}
 	for attempt := 0; ; attempt++ {
 		if d.shot == nil {
-			svc, err := dialCoreDevice(d.l.entry, screenCaptureService)
+			svc, err := dialCoreDevice(d.link().entry, screenCaptureService)
 			if err != nil {
 				return nil, err
 			}

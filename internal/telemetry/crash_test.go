@@ -2,15 +2,19 @@ package telemetry
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // The crash tests run this test binary again as a child that captures its
@@ -29,6 +33,21 @@ func runChild(mode, dir, process string) {
 	cr := CaptureCrashes(CrashOptions{Dir: dir, Process: process, Version: "1.2.3"})
 	switch mode {
 	case "panic":
+		crashHere()
+	case "panic-deferred":
+		// As the app and the daemon end the capture.
+		defer func() { cr.Exit(recover()) }()
+		crashHere()
+	case "panic-elsewhere", "panic-reclaimed":
+		// Another crash output, as MyGo's App.Run sets in a packaged app;
+		// the app takes the crashes back once MyGo is ready.
+		if f, err := os.Create(filepath.Join(dir, "other.log")); err == nil {
+			_ = debug.SetCrashOutput(f, debug.CrashOptions{})
+			f.Close()
+		}
+		if mode == "panic-reclaimed" {
+			cr.Reclaim()
+		}
 		crashHere()
 	case "fatal":
 		// A fatal error the runtime cannot recover from, on one goroutine.
@@ -72,7 +91,7 @@ func child(t *testing.T, mode, dir, process string) *exec.Cmd {
 func runChildTo(t *testing.T, mode, dir, process string) {
 	t.Helper()
 	out, _ := child(t, mode, dir, process).CombinedOutput()
-	if mode == "panic" && !strings.Contains(string(out), "boom") {
+	if strings.HasPrefix(mode, "panic") && !strings.Contains(string(out), "boom") {
 		t.Fatalf("the child did not panic:\n%s", out)
 	}
 }
@@ -134,6 +153,78 @@ func TestCrashBecomesAReport(t *testing.T) {
 	// The next start finds nothing new.
 	if again := capture(t, dir); len(again.Found()) != 0 || len(again.Unclean()) != 0 {
 		t.Fatalf("found again: %+v %v", again.Found(), again.Unclean())
+	}
+}
+
+// A panic runs the deferred calls of the process's function: Exit keeps
+// the crash file that a deferred Stop removed, and the report has the
+// first panic's message and stack.
+func TestPanicThroughExitBecomesAReport(t *testing.T) {
+	dir := t.TempDir()
+	runChildTo(t, "panic-deferred", dir, "app")
+	cr := capture(t, dir)
+	found := cr.Found()
+	if len(found) != 1 {
+		t.Fatalf("found %d reports, want 1; unclean %v", len(found), cr.Unclean())
+	}
+	r := found[0]
+	if !strings.HasPrefix(r.Reason, "panic: boom: cannot read ~") {
+		t.Fatalf("reason %q", r.Reason)
+	}
+	if !strings.Contains(r.Stack, "crashHere") {
+		t.Fatalf("the stack misses the first panic:\n%s", r.Stack)
+	}
+}
+
+func TestExitWithoutAPanicStops(t *testing.T) {
+	dir := t.TempDir()
+	cr := CaptureCrashes(CrashOptions{Dir: dir, Process: "app", Version: "1.2.4"})
+	cr.Exit(nil)
+	if entries, _ := os.ReadDir(filepath.Join(dir, "crashes")); len(entries) != 0 {
+		t.Fatalf("a clean exit left %v", entries)
+	}
+}
+
+// A crash output set after CaptureCrashes takes the crashes away from the
+// run's file, which then reads as an exit without quitting; Reclaim hands
+// the file back.
+func TestReclaimTakesTheCrashesBack(t *testing.T) {
+	for _, mode := range []string{"panic-elsewhere", "panic-reclaimed"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			runChildTo(t, mode, dir, "app")
+			cr := capture(t, dir)
+			other, err := os.ReadFile(filepath.Join(dir, "other.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := cr.Found()
+			if mode == "panic-elsewhere" {
+				if len(found) != 0 || len(cr.Unclean()) != 1 || !bytes.Contains(other, []byte("boom")) {
+					t.Fatalf("found %d reports, unclean %v; the other output has %q", len(found), cr.Unclean(), other)
+				}
+				return
+			}
+			if len(found) != 1 || len(other) != 0 {
+				t.Fatalf("found %d reports, want 1; unclean %v; the other output has %q", len(found), cr.Unclean(), other)
+			}
+			if r := found[0]; !strings.HasPrefix(r.Reason, "panic: boom: cannot read ~") || !strings.Contains(r.Stack, "crashHere") {
+				t.Fatalf("reason %q, stack:\n%s", r.Reason, r.Stack)
+			}
+		})
+	}
+}
+
+// Reclaim does nothing after Stop, without a crash folder, or on nil.
+func TestReclaimAfterStop(t *testing.T) {
+	var log bytes.Buffer
+	cr := CaptureCrashes(CrashOptions{Dir: t.TempDir(), Process: "app", Log: slog.New(slog.NewTextHandler(&log, nil))})
+	cr.Stop()
+	cr.Reclaim()
+	CaptureCrashes(CrashOptions{}).Reclaim()
+	(*Crashes)(nil).Reclaim()
+	if log.Len() != 0 {
+		t.Fatalf("logged:\n%s", log.String())
 	}
 }
 
@@ -279,5 +370,19 @@ func writeReport(t *testing.T, dir string, r CrashReport) {
 	data := fmt.Sprintf(`{"id":%q,"crashed":%q}`, r.ID, r.Crashed.Format(time.RFC3339Nano))
 	if err := os.WriteFile(filepath.Join(dir, r.ID+".json"), []byte(data), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A crash's stack and reason are cut on a character: a panic's message can
+// hold any text.
+func TestACrashTextKeepsWholeCharacters(t *testing.T) {
+	for _, pad := range []string{"", "a", "ab"} {
+		stack, reason := crashText("panic: "+pad+strings.Repeat("中", maxStack/3+1), NewRedactor())
+		if !strings.HasSuffix(stack, "\n… (cut)") || !strings.HasSuffix(reason, "…") {
+			t.Fatalf("the crash text is not cut: a stack of %d bytes, a reason of %d", len(stack), len(reason))
+		}
+		if !utf8.ValidString(stack) || !utf8.ValidString(reason) {
+			t.Errorf("a crash cut after %q ends in half a character", "panic: "+pad)
+		}
 	}
 }

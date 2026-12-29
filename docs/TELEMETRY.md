@@ -67,7 +67,7 @@ Each counter counts within the report's period. `<platform>` is `android`, `ios`
 | `agents.connected.<agent>` | MCP sessions, by agent product as above |
 | `agents.scope.<mode>` | scopes the person gave agents: `everything`, `read_only`, `watch_only`, `apps` |
 | `tools.<tool>` | tool calls, by tool: `phone_connect`, `phone_tap`, … (Pinky's own tool names; anything else is `other`) |
-| `results.<status>` | tool results, by status: `settled`, `uncertain`, `blocked_by_policy`, `approval_denied`, `approval_pending`, `stale`, `user_took_over`, `paused`, `stopped`, `device_locked`, `device_needs_setup`, `ok` (a result without a status); by error code: `error.device_offline`, `error.lease_held`, `error.scope_denied`, `error.not_found`, `error.unsupported`, `error.invalid_argument`, `error.internal`, `error.other` |
+| `results.<status>` | tool results, by status: `settled`, `uncertain`, `blocked_by_policy`, `approval_denied`, `approval_pending`, `stale`, `user_took_over`, `paused`, `stopped`, `device_locked`, `device_needs_setup`, `ok` (a result without a status); by error code: `error.device_offline`, `error.device_paused`, `error.lease_held`, `error.scope_denied`, `error.not_found`, `error.unsupported`, `error.invalid_argument`, `error.internal`, `error.other` |
 | `needs.<kind>.asked` | what Pinky asked the person: `approval`, `new_agent` (an agent's first connection), `handoff`, `unlock` |
 | `needs.approval.rule.<rule>` | approvals by the rule that asked, for Pinky's built-in rules (`payments`, `messages`, `commits`, `installs_and_links`, `calls`, `settings_changes`, `phone_settings`, `every_action`, …); the person's own rules count as `custom` |
 | `needs.<kind>.<answer>` | how the person answered: `allow_once`, `allow_task`, `allow_always`, `deny`, `take_over`, or `error` |
@@ -76,10 +76,12 @@ Each counter counts within the report's period. `<platform>` is `android`, `ios`
 | `person.take_over`, `.hand_back`, `.stop`, `.stop_all` | the person taking a phone over, handing it back, stopping a task, and Stop all |
 | `pairing.qr.started`, `.paired`, `.cancelled`; `pairing.code.paired` | pairing a phone over Wi-Fi, by QR code or with a code; a failure counts as `pairing.qr.<error>` or `pairing.code.<error>` |
 | `companion.installed`, `companion.install.<error>` | installing the Android companion app |
+| `companion.replaced`, `companion.replace.in_place`, `.installed`, `.removed`; `companion.replace.<error>` | reinstalling the Android companion app, once the person confirmed it: replaced (the old app's data deleted, also where the new app's service then did not come on), updated in place after all or already up to date (its data kept), installed where none was, removed with the new one not installed; a reinstall that removed nothing and failed, also where only the app's service did not come on, counts as `companion.replace.<error>` |
+| `companion.updated`, `companion.update.<error>` | Pinky updating the Android companion app by itself (Settings › Advanced › Update automatically) on a free phone with an older build: updated in place, or why not, as `companion.update.<error>`; one that found the app up to date did nothing and counts as nothing. The person's own Install and Update count as `companion.installed` or `companion.install.<error>` |
 | `background.turned_on`, `.turned_off` | background displays switched in Pinky |
 | `history.exported`, `history.export.<error>`, `history.wiped` | exporting activity, and deleting all of it |
 
-`<error>` is one of `cancelled`, `timeout`, `unsupported`, `offline`, `locked`, `not_found`, `unavailable` or `failed`: errors are sorted into these kinds and their messages are never kept.
+`<error>` is one of `cancelled`, `timeout`, `unsupported`, `offline`, `locked`, `not_found`, `unavailable` or `failed`, and for the companion app also `refused` (the phone refused to install it over USB: a Xiaomi phone with Install via USB off, or a phone that asked on its screen and nobody allowed it), `needs_replace` (it is signed with another key, so only a reinstall replaces it) and `newer_elsewhere` (it is a newer build signed with another key, which Pinky leaves as it is), and for its automatic updates `needs_person` (the phone would ask the person to allow the update, so it waits for their Update) and `in_use` (an agent held the phone): errors are sorted into these kinds and their messages are never kept.
 
 A phone counts once a period in each bucket. To tell phones apart, Pinky keeps a salted hash of each phone's id in `telemetry.json`; the hashes and the salt never leave the computer, and the report carries only how many phones each bucket saw.
 
@@ -110,7 +112,7 @@ Diagnostics hold:
 - Tailscale's state on the computer, the Android devices on its tailnet (online or not, which are Pinky's phones, by model, and whether Pinky reaches them), and each Android phone's **Use away from home** (on or off, and what keeps it from being set up); the tailnet's name and the devices' names are left out;
 - the end of `pinky.log` and `daemon.log`, as much as fits in the issue's address (the last 300 lines at most).
 
-Phone ids and the names people give their phones, the home folder, the user's name, e-mail and IP addresses, long hex strings, adb's Wi-Fi names for phones, and the values of log fields that may name apps, tasks, files or what a screen showed (`app=`, `task=`, `name=`, `path=`, …) are replaced with placeholders such as `<phone-1>` and `<redacted>`. A link to GitHub holds about 7 KB, so older log lines are left out when they do not fit; **Copy** puts the message and the whole diagnostics on the clipboard, to paste into the issue or send another way.
+Phone ids and the names people give their phones, the home folder, the user's name, e-mail and IP addresses, long hex strings, adb's Wi-Fi names for phones, and the values of log fields that may name apps, tasks, files or what a screen showed (`app=`, `task=`, `name=`, `path=`, …) or hold a Tailscale login (`login=`, `tailscale_user=`) are replaced with placeholders such as `<phone-1>` and `<redacted>`. A link to GitHub holds about 7 KB, so older log lines are left out when they do not fit; **Copy** puts the message and the whole diagnostics on the clipboard, to paste into the issue or send another way.
 
 ## Where it is kept
 
@@ -123,7 +125,7 @@ In Pinky's data folder (macOS `~/Library/Application Support/Pinky`, Linux `~/.l
 | `crashes/<id>.json` | a crash report not sent yet |
 | `crashes/<id>.unclean` | a run that ended without quitting, until it is counted |
 
-All are readable only by the user. Settings › Privacy's choice is `UsageStats` in `settings.json`.
+All are readable only by the user. Settings › Privacy's choice is `UsageStats` in `settings.json`. When that file is there and cannot be read, Pinky shares nothing.
 
 ## Where it goes
 

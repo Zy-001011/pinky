@@ -74,6 +74,20 @@ func TestShimReconnectsAfterAnUpdate(t *testing.T) {
 	if isErr {
 		t.Fatalf("connect: %s", text)
 	}
+	// A batch whose first step is done when Pinky restarts.
+	type answer struct {
+		res *sdk.CallToolResult
+		err error
+	}
+	waiting := make(chan answer, 1)
+	go func() {
+		res, err := agent.cs.CallTool(ctx, &sdk.CallToolParams{Name: "phone_batch", Arguments: map[string]any{"steps": []any{
+			map[string]any{"tool": "launch", "app": "Settings"},
+			map[string]any{"tool": "wait_for", "text": "Never shown", "timeout_ms": 30000},
+		}}})
+		waiting <- answer{res, err}
+	}()
+	time.Sleep(2 * time.Second)
 
 	// The app marks its restart before it quits for an update.
 	(&update.Updater{StatePath: filepath.Join(d.Config, "update.json")}).MarkRestart()
@@ -91,6 +105,18 @@ func TestShimReconnectsAfterAnUpdate(t *testing.T) {
 		t.Fatal("no tools after the restart")
 	}
 	stop2 := <-restarted
+	// The agent must not hear to call it again: that would repeat the step.
+	select {
+	case a := <-waiting:
+		if a.err != nil {
+			t.Fatalf("a batch cut off by the restart: %v", a.err)
+		}
+		if tc, ok := a.res.Content[0].(*sdk.TextContent); !a.res.IsError || !ok || tc.Text != restartDuring {
+			t.Fatalf("a batch cut off by the restart: %v %+v", a.res.IsError, a.res.Content[0])
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a batch cut off by the restart got no answer")
+	}
 	text, isErr = agent.call(t, "phone_connect", map[string]any{"device": "Pixel 9 (fake)", "task": "After the update"})
 	if isErr || !strings.Contains(text, "Pixel 9 (fake)") {
 		t.Fatalf("connect after the restart: %s", text)
@@ -165,5 +191,71 @@ func TestShimWaitsForPinkyToOpenAgain(t *testing.T) {
 	}
 	if tools, err := agent.cs.ListTools(context.Background(), nil); err != nil || len(tools.Tools) == 0 {
 		t.Fatalf("tools after opening Pinky again: %v", err)
+	}
+}
+
+// TestNothingStartsPinkyAfterAQuit: once the person quit Pinky (here with
+// `pinky quit`), a new `pinky task` and a new `pinky mcp` do not start it
+// (issue #142). The shim starts the agent's session anyway, answers its
+// calls that Pinky is not running, and picks Pinky up once it is opened.
+func TestNothingStartsPinkyAfterAQuit(t *testing.T) {
+	bin := buildPinky(t)
+	home := pinkyHome(t)
+	d := dirsFor(t, home)
+	startFakeDaemon(t, bin, home)
+
+	quit := exec.Command(bin, "quit")
+	quit.Env = env(home)
+	if out, err := quit.CombinedOutput(); err != nil {
+		t.Fatalf("pinky quit: %v\n%s", err, out)
+	}
+	if !quitByPerson(d) {
+		t.Fatal("pinky quit left no marker")
+	}
+	notRunningNow := func(when string) {
+		t.Helper()
+		if c, err := api.Dial(d); err == nil {
+			c.Close()
+			t.Fatalf("%s: Pinky was started again", when)
+		}
+	}
+
+	task := exec.Command(bin, "task", "list")
+	task.Env = env(home)
+	out, err := task.CombinedOutput()
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != exitTaskError || !strings.Contains(string(out), "the person quit it") {
+		t.Fatalf("pinky task after the quit: %v\n%s", err, out)
+	}
+	notRunningNow("pinky task")
+
+	agent := startMCP(t, bin, home, "claude-code")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	tools, err := agent.cs.ListTools(ctx, nil)
+	if err != nil || len(tools.Tools) == 0 {
+		t.Fatalf("tools after the quit: %v", err)
+	}
+	text, isErr := agent.call(t, "phone_connect", map[string]any{"device": "Pixel 9 (fake)", "task": "After the quit"})
+	if !isErr || !strings.Contains(text, "Pinky is not running") {
+		t.Fatalf("a call after the quit: %v %s", isErr, text)
+	}
+	time.Sleep(1500 * time.Millisecond) // the shim looks for Pinky meanwhile
+	notRunningNow("pinky mcp")
+
+	// The person opens Pinky: the session goes on with it.
+	startFakeDaemon(t, bin, home)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		text, isErr = agent.call(t, "phone_connect", map[string]any{"device": "Pixel 9 (fake)", "task": "After opening Pinky"})
+		if !isErr {
+			break
+		}
+		if !strings.Contains(text, "Pinky is not running") || time.Now().After(deadline) {
+			t.Fatalf("connect after opening Pinky: %s", text)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !strings.Contains(text, "Pixel 9 (fake)") {
+		t.Fatalf("connect after opening Pinky: %s", text)
 	}
 }

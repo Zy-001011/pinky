@@ -120,24 +120,12 @@ const (
 	lockPoll     = 200 * time.Millisecond // between lock checks
 )
 
-// Unlock implements driver.Unlocker. It wakes the screen, asks the system
-// to dismiss the lock screen (`wm dismiss-keyguard`, which shows the PIN
-// pad on a secure lock screen), and swipes up if no PIN pad or password
-// field shows. Only once it sees one does it enter pin, through scrcpy
-// (never in a shell command line, where other processes could read it):
-// as key events into AOSP's PIN view or a focused password field, then
-// Enter unless the phone already unlocked itself; or, on a PIN pad read
-// from its keys' labels (OEM lock screens), as taps on those keys, then
-// on its confirm key if it shows one (see tapPIN). It returns nil once the
-// lock screen is gone and wraps driver.ErrLocked when it is still there,
-// or driver.ErrPINNotEntered when it entered nothing. It enters the PIN at
-// most once and never logs it.
-func (d *Device) Unlock(ctx context.Context, pin string) error {
+// ReachLock implements driver.ReachLocker. It wakes the screen and brings
+// up the PIN pad or password field the same way Unlock does, and types
+// nothing. It returns nil when the lock screen is gone and
+// ErrPINNotEntered when a passcode is still required.
+func (d *Device) ReachLock(ctx context.Context) error {
 	d.used()
-	digits, err := checkPIN(pin)
-	if err != nil {
-		return err
-	}
 	l, err := d.session(ctx)
 	if err != nil {
 		return err
@@ -156,7 +144,63 @@ func (d *Device) Unlock(ctx context.Context, pin string) error {
 	if b.kind == bouncerGone {
 		return nil
 	}
+	if b.kind == bouncerPattern {
+		return fmt.Errorf("android: the phone is locked with a pattern; Pinky enters only a PIN or a password: %w", driver.ErrUnsupported)
+	}
+	return fmt.Errorf("android: the passcode screen is up and nothing was entered: %w", driver.ErrPINNotEntered)
+}
+
+// Unlock implements driver.Unlocker. It wakes the screen, asks the system
+// to dismiss the lock screen (`wm dismiss-keyguard`, which shows the PIN
+// pad on a secure lock screen), and swipes up if no PIN pad or password
+// field shows. Only once it sees one does it enter pin, through scrcpy
+// (never in a shell command line, where other processes could read it):
+// as key events into AOSP's PIN view or a focused password field, then
+// Enter unless the phone already unlocked itself; or, on a PIN pad read
+// from its keys' labels (OEM lock screens), as taps on those keys, then
+// on its confirm key if it shows one (see tapPIN). It returns nil once the
+// lock screen is gone and wraps driver.ErrLocked when it is still there,
+// or driver.ErrPINNotEntered when it entered nothing. It enters the PIN at
+// most once and never logs it. An empty pin only opens a lock screen that
+// asks for nothing (LockState): when it asks for a PIN, a password or a
+// pattern after all, that is driver.ErrPINNotEntered.
+func (d *Device) Unlock(ctx context.Context, pin string) error {
+	d.used()
+	var digits bool
+	if pin != "" {
+		var err error
+		if digits, err = checkPIN(pin); err != nil {
+			return err
+		}
+	}
+	l, err := d.session(ctx)
+	if err != nil {
+		return err
+	}
+	if err := d.wakeNow(ctx, l); err != nil {
+		return err
+	}
+	locked, err := d.Locked(ctx)
+	if err != nil || !locked {
+		return err
+	}
+	if pin == "" {
+		// It goes within a second, less than one read of the screen takes.
+		if gone, err := d.dismissOpenLock(ctx); err != nil || gone {
+			return err
+		}
+	}
+	b, err := d.showBouncer(ctx, l)
+	if err != nil {
+		return err
+	}
+	if b.kind == bouncerGone {
+		d.markUnlocked()
+		return nil
+	}
 	switch {
+	case pin == "":
+		return fmt.Errorf("android: the lock screen asks for a %s; nothing was entered: %w", b.kind, driver.ErrPINNotEntered)
 	case b.kind == bouncerPattern:
 		return fmt.Errorf("android: the phone is locked with a pattern; Pinky enters only a PIN or a password: %w", driver.ErrUnsupported)
 	case b.kind == bouncerPIN && !digits:
@@ -178,7 +222,7 @@ func (d *Device) Unlock(ctx context.Context, pin string) error {
 		return err
 	}
 	if locked, err := d.Locked(ctx); err == nil && !locked {
-		d.markAwake()
+		d.markUnlocked()
 		return nil
 	}
 	if err := d.withInput(ctx, false, func(l *live) error { return l.key(keycodeEnter, 0) }); err != nil {
@@ -212,6 +256,15 @@ func checkPIN(pin string) (digits bool, err error) {
 		return false, errors.New("android: a PIN has 4 to 16 digits")
 	}
 	return digits, nil
+}
+
+// dismissOpenLock opens a lock screen that asks for nothing and reports
+// whether it went away.
+func (d *Device) dismissOpenLock(ctx context.Context) (bool, error) {
+	if _, err := d.client.Shell(ctx, d.info.ID, "wm dismiss-keyguard"); err != nil {
+		return false, wrapErr(err)
+	}
+	return d.waitUnlocked(ctx, bouncerWait)
 }
 
 // enterPIN types the PIN: digits as their key codes, a password as text.
@@ -249,6 +302,22 @@ func (d *Device) showBouncer(ctx context.Context, l *live) (bouncer, error) {
 	if b.unsure {
 		return b, errPadUnsure
 	}
+	if !b.passwordLink.Empty() {
+		// A fingerprint page of the lock screen's own (vivo): its "use
+		// password" link brings up the PIN pad.
+		d.cfg.logf("android: %s: the lock screen asks for a fingerprint; tapping its password link for the PIN pad", d.info.ID)
+		p := b.passwordLink.Center()
+		tap := func(l *live) error { return l.tap(ctx, p, 0) }
+		if err := d.withInput(ctx, false, tap); err != nil {
+			return bouncer{}, err
+		}
+		if b, err = d.waitBouncer(ctx, bouncerWait); err != nil || b.kind != bouncerNone {
+			return b, err
+		}
+		if b.unsure {
+			return b, errPadUnsure
+		}
+	}
 	w, h, err := d.naturalSize(ctx)
 	if err != nil {
 		return bouncer{}, err
@@ -262,6 +331,9 @@ func (d *Device) showBouncer(ctx context.Context, l *live) (bouncer, error) {
 	if b.fingerprint {
 		// The alternate bouncer waits for a finger on the sensor at the
 		// bottom; a tap away from it brings up the PIN pad.
+		if err := d.wakeNow(ctx, l); err != nil {
+			return bouncer{}, err
+		}
 		d.cfg.logf("android: %s: the lock screen asks for a fingerprint; tapping above the sensor for the PIN pad", d.info.ID)
 		tap := func(l *live) error { return l.tap(ctx, screen.Point{X: w / 2, Y: h * 30 / 100}, 0) }
 		if err := d.withInput(ctx, false, tap); err != nil {
@@ -275,7 +347,11 @@ func (d *Device) showBouncer(ctx context.Context, l *live) (bouncer, error) {
 		}
 	}
 	// A swipe up, starting above where under-display fingerprint sensors
-	// sit: one that starts on the sensor goes to the sensor instead.
+	// sit: one that starts on the sensor goes to the sensor instead. Wake
+	// first in case a slow bouncer read let the lock screen dim or doze.
+	if err := d.wakeNow(ctx, l); err != nil {
+		return bouncer{}, err
+	}
 	d.cfg.logf("android: %s: no PIN pad after dismiss-keyguard; swiping up", d.info.ID)
 	swipe := func(l *live) error {
 		return l.swipe(ctx, screen.Point{X: w / 2, Y: h * 70 / 100}, screen.Point{X: w / 2, Y: h * 25 / 100}, 250*time.Millisecond)
@@ -326,10 +402,24 @@ func (d *Device) waitBouncer(ctx context.Context, max time.Duration) (bouncer, e
 		switch {
 		case b.pad != nil && b.pad.same(last.pad):
 			return b, nil
+		case b.pad == nil && !b.passwordLink.Empty():
+			// A link to the PIN pad counts once it stays in place: a page
+			// still sliding in would have another link under the tap.
+			if sameRect(b.passwordLink, last.passwordLink) {
+				return b, nil
+			}
+			if now.After(deadline) {
+				return bouncer{kind: bouncerNone, fingerprint: b.fingerprint}, nil
+			}
 		case b.pad == nil && (b.kind != bouncerNone || b.fingerprint):
 			// The fingerprint screen will not turn into the PIN pad by itself.
 			return b, nil
 		case b.pad == nil && now.After(deadline):
+			// The read may have taken seconds: a swipe up on a phone that
+			// unlocked meanwhile would land in the app in front.
+			if locked, err := d.Locked(ctx); err == nil && !locked {
+				return bouncer{kind: bouncerGone}, nil
+			}
 			return b, nil
 		case b.pad != nil && last.pad == nil:
 			settleBy = later(deadline, now.Add(max))
@@ -339,6 +429,14 @@ func (d *Device) waitBouncer(ctx context.Context, max time.Duration) (bouncer, e
 		}
 		last = b
 	}
+}
+
+func sameRect(a, b screen.Rect) bool {
+	if a.Empty() || b.Empty() {
+		return false
+	}
+	ac, bc := a.Center(), b.Center()
+	return abs(ac.X-bc.X) <= 3 && abs(ac.Y-bc.Y) <= 3
 }
 
 func later(a, b time.Time) time.Time {
@@ -428,6 +526,10 @@ type bouncer struct {
 	// an under-display sensor instead of the PIN (phones with one, such as
 	// the Mi 10 Pro). A tap away from the sensor brings up the PIN pad.
 	fingerprint bool
+	// passwordLink is the "use password" link of a lock screen that opens
+	// on its own fingerprint page (vivo's OriginOS), empty when it shows
+	// none; see findPasswordLink.
+	passwordLink screen.Rect
 	// pad is set for a PIN pad read from its keys' labels and layout (OEM
 	// lock screens), which takes the PIN as taps on its keys.
 	pad *pinPad
@@ -570,7 +672,7 @@ func classifyBouncer(nodes []lockNode) bouncer {
 	} else if unsure {
 		return bouncer{kind: bouncerNone, fingerprint: fingerprint, unsure: true}
 	}
-	return bouncer{kind: bouncerNone, fingerprint: fingerprint}
+	return bouncer{kind: bouncerNone, fingerprint: fingerprint, passwordLink: findPasswordLink(nodes, fingerprint)}
 }
 
 func hasName(name string, names []string) bool {
@@ -586,7 +688,26 @@ func isSystemUI(pkg string) bool {
 	return pkg == "com.android.systemui" || strings.HasSuffix(pkg, ".systemui") || strings.Contains(pkg, "keyguard")
 }
 
+// markUnlocked records that the phone is awake and unlocked, clearing any
+// companion Direct Boot backoff so the next read can use it at once.
+func (d *Device) markUnlocked() {
+	d.markAwake()
+	d.companionRetryIfNotUnlocked()
+}
+
+// UnlockedSinceBoot implements driver.BootUnlockReporter from the state of
+// user 0, which Android keeps RUNNING_LOCKED (Direct Boot) until the first
+// unlock after the phone starts.
+func (d *Device) UnlockedSinceBoot(ctx context.Context) (bool, error) {
+	out, err := d.client.Shell(ctx, d.info.ID, companion.UserStateCmd)
+	if err != nil {
+		return false, wrapErr(err)
+	}
+	return !companion.BootLocked(string(out)), nil
+}
+
 var (
-	_ driver.Waker    = (*Device)(nil)
-	_ driver.Unlocker = (*Device)(nil)
+	_ driver.Waker              = (*Device)(nil)
+	_ driver.Unlocker           = (*Device)(nil)
+	_ driver.BootUnlockReporter = (*Device)(nil)
 )

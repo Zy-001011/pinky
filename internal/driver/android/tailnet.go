@@ -69,7 +69,8 @@ func (p *Provider) Tailnet(ctx context.Context) (driver.TailnetStatus, error) {
 // phone set up for away from home listens there; one on Wi-Fi with
 // Wireless debugging on also takes connections at the port Wireless
 // debugging shows, through Tailscale too, when it is paired with this
-// computer. A phone reached at AwayPort is kept as set up.
+// computer. A phone reached at AwayPort is kept as set up; one reached at
+// Wireless debugging's port can be set up over that connection (SetAway).
 func (p *Provider) ConnectTailnet(ctx context.Context, addr string) (driver.Info, error) {
 	st, err := p.tailnetStatus(ctx)
 	if err != nil {
@@ -85,7 +86,9 @@ func (p *Provider) ConnectTailnet(ctx context.Context, addr string) (driver.Info
 	serial := net.JoinHostPort(host, strconv.Itoa(port))
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	if err := p.connectAddr(ctx, serial); err != nil {
+	// waitConnected waits for a phone that asks the person to allow this
+	// computer.
+	if err := p.connectAddr(ctx, serial); err != nil && !errors.Is(err, adb.ErrUnauthorized) {
 		return driver.Info{}, connectErr(serial, err)
 	}
 	info, err := p.waitConnected(ctx, serial, true) // the person typed the address
@@ -97,8 +100,18 @@ func (p *Provider) ConnectTailnet(ctx context.Context, addr string) (driver.Info
 		if d, ok := st.Device(host); ok {
 			node = d.ID
 		}
+		// A phone set up at an address entered by hand stays so unless its
+		// VPN shows the address: Away and SetAway would not find it there.
+		manual := false
+		if n, kept := p.net.get(info.ID); kept && n.Manual {
+			_, addrs, err := p.phoneAddrs(ctx, serial)
+			manual = err != nil || !slices.ContainsFunc(addrs, func(a netip.Addr) bool { return a.String() == host })
+		}
+		if manual {
+			node = ""
+		}
 		if err := p.net.update(info.ID, func(n *netPhone) {
-			n.Name, n.Port, n.Node, n.Tailnet = info.Name, port, node, host
+			n.Name, n.Port, n.Node, n.Tailnet, n.Manual = info.Name, port, node, host, manual
 		}); err != nil {
 			p.cfg.logf("android: keeping %s as set up for away from home: %v", info.ID, err)
 		}
@@ -143,12 +156,12 @@ const oneVPN = "Android runs one VPN at a time, so another VPN or proxy app on t
 func (p *Provider) Away(ctx context.Context, id string) (driver.Away, error) {
 	n, kept := p.net.get(id)
 	on := kept && n.Tailnet != ""
-	out := driver.Away{On: on, Port: n.port()}
+	out := driver.Away{On: on, Port: n.port(), Manual: on && n.Manual}
 	if on {
 		out.Addr = n.Tailnet
 	}
 	st, err := p.tailnetStatus(ctx)
-	if err != nil {
+	if err != nil && !out.Manual {
 		return out, err
 	}
 	entries, err := p.devices(ctx)
@@ -165,11 +178,11 @@ func (p *Provider) Away(ctx context.Context, id string) (driver.Away, error) {
 	// 100.64.0.0/10 alone may be another VPN's, as Cloudflare WARP's.
 	other := false
 	switch {
-	case c.tail != "":
+	case serialPort(c.tail) == AwayPort:
 		out.Listening = true
-		h, ps, _ := net.SplitHostPort(c.tail)
-		out.Addr = h
-		out.Port, _ = strconv.Atoi(ps)
+		out.Addr, out.Port = serialHost(c.tail), AwayPort
+	case local != "" && out.Manual:
+		out.Listening = p.listenPort(ctx, local) == out.Port
 	case local != "":
 		if _, addrs, err := p.phoneAddrs(ctx, local); err == nil {
 			// The first address the tailnet knows, IPv4 first; else the
@@ -187,8 +200,18 @@ func (p *Provider) Away(ctx context.Context, id string) (driver.Away, error) {
 			}
 		}
 		out.Listening = p.listenPort(ctx, local) == out.Port
+	case c.tail != "":
+		// Through Tailscale only, at the port Wireless debugging shows:
+		// its adb may not listen at AwayPort, before it is set up or
+		// once the phone restarted.
+		if !on {
+			out.Addr = serialHost(c.tail)
+		}
+		out.Listening = p.listenPort(ctx, c.tail) == out.Port
 	}
 	switch {
+	case out.Manual:
+		// Entered by hand: Pinky does not read Tailscale for it.
 	case !st.Running():
 		out.Missing = driver.AwayNoTailscaleHere
 		out.Detail = "Tailscale is not running on this computer"
@@ -213,14 +236,17 @@ func (p *Provider) Away(ctx context.Context, id string) (driver.Away, error) {
 	}
 	if out.Missing == "" && local == "" && c.tail == "" && !on {
 		out.Missing = driver.AwayNotConnected
-		out.Detail = "Connect the phone to this computer by cable or Wi-Fi to set it up."
+		out.Detail = "Connect the phone to this computer by cable or Wi-Fi, or through Tailscale at the port its Wireless debugging shows, to set it up."
 	}
 	return out, nil
 }
 
-// SetAway implements driver.Tailnet. Off on a phone moved to Wi-Fi
-// (SetPhoneWiFi) only stops reaching it through Tailscale: its adb keeps
-// listening for the computer's network.
+// SetAway implements driver.Tailnet. On has the phone's adb listen on the
+// network at AwayPort over a connection it has (by cable, on the
+// computer's network, or through Tailscale at the port Wireless debugging
+// shows) and connects at its Tailscale address. Off on a phone moved to
+// Wi-Fi (SetPhoneWiFi) only stops reaching it through Tailscale: its adb
+// keeps listening for the computer's network.
 func (p *Provider) SetAway(ctx context.Context, id string, on bool) (driver.Away, error) {
 	if !on {
 		if err := p.awayOff(ctx, id); err != nil {
@@ -236,6 +262,10 @@ func (p *Provider) SetAway(ctx context.Context, id string, on bool) (driver.Away
 			a.Missing, a.Detail = "", ""
 		}
 		return a, nil
+	}
+	if n, kept := p.net.get(id); kept && n.Manual && n.Tailnet != "" {
+		// Set up at an address entered by hand: on again there.
+		return p.SetAwayAt(ctx, id, n.Tailnet)
 	}
 	st, err := p.tailnetStatus(ctx)
 	if err != nil {
@@ -255,18 +285,14 @@ func (p *Provider) SetAway(ctx context.Context, id string, on bool) (driver.Away
 	}
 	name := id
 	was := true // the phone's adb listened on the network before
+	src := ""   // the connection the phone's adb is told to listen over
 	var addr netip.Addr
 	switch {
-	case c.tail != "":
-		// Connected through Tailscale already: its adb listens there.
-		h, ps, _ := net.SplitHostPort(c.tail)
-		addr, _ = netip.ParseAddr(h)
-		if n, _ := strconv.Atoi(ps); n != AwayPort {
-			return driver.Away{}, fmt.Errorf("android: %s is connected through Tailscale at port %d, which changes when Wireless debugging turns on again; connect it by cable or on this computer's Wi-Fi to set it up: %w", id, n, driver.ErrUnsupported)
-		}
-	case local == "":
-		return driver.Away{}, fmt.Errorf("android: %s: connect the phone by cable or Wi-Fi to set it up: %w", id, driver.ErrOffline)
-	default:
+	case serialPort(c.tail) == AwayPort:
+		// Connected through Tailscale at AwayPort already: its adb
+		// listens there.
+		addr, _ = netip.ParseAddr(serialHost(c.tail))
+	case local != "":
 		_, addrs, err := p.phoneAddrs(ctx, local)
 		if err != nil {
 			return driver.Away{}, err
@@ -280,29 +306,43 @@ func (p *Provider) SetAway(ctx context.Context, id string, on bool) (driver.Away
 		if !addr.IsValid() {
 			return driver.Away{}, fmt.Errorf("android: %s is not on this computer's tailnet: install Tailscale on the phone and sign in to the same account: %w", id, driver.ErrUnsupported)
 		}
-		if pr, err := p.deviceProps(ctx, entryOf(entries, local)); err == nil {
-			name = pr.Name
+		src = local
+	case c.tail != "":
+		// Connected through Tailscale only, at the port Wireless
+		// debugging shows (ConnectTailnet), which changes each time it
+		// comes on: have its adb listen at AwayPort over that connection,
+		// as over one on the computer's network, so that a computer that
+		// is never on the phone's network (a server, a VM) can set it up.
+		addr, _ = netip.ParseAddr(serialHost(c.tail))
+		if d, ok := st.Device(addr.String()); ok && d.IPv4().IsValid() {
+			addr = d.IPv4() // the address kept, as for a phone set up nearby
 		}
-		was = p.listenPort(ctx, local) == AwayPort
-		if err := p.listen(ctx, id, local); err != nil {
-			return driver.Away{}, err
-		}
+		src = c.tail
+	default:
+		return driver.Away{}, fmt.Errorf("android: %s: connect the phone by cable or Wi-Fi, or through Tailscale at the port its Wireless debugging shows, to set it up: %w", id, driver.ErrOffline)
 	}
 	node := ""
 	if d, ok := st.Device(addr.String()); ok {
 		node = d.ID
 	}
-	if c.tail == "" {
+	if src != "" {
+		if pr, err := p.deviceProps(ctx, entryOf(entries, src)); err == nil {
+			name = pr.Name
+		}
+		was = p.listenPort(ctx, src) == AwayPort
+		if err := p.listen(ctx, id, src); err != nil {
+			return driver.Away{}, err
+		}
 		// adbd restarts: connect through Tailscale once it listens.
 		if err := p.connectWhenUp(ctx, joinAddr(addr.String(), AwayPort)); err != nil {
 			if !was {
-				p.undoListen(ctx, id, local)
+				p.undoListen(ctx, id, src)
 			}
 			return driver.Away{}, err
 		}
 	}
 	if err := p.net.update(id, func(n *netPhone) {
-		n.Name, n.Port, n.Node, n.Tailnet = name, AwayPort, node, addr.String()
+		n.Name, n.Port, n.Node, n.Tailnet, n.Manual = name, AwayPort, node, addr.String(), false
 	}); err != nil {
 		return driver.Away{}, err
 	}
@@ -327,7 +367,7 @@ func (p *Provider) awayOff(ctx context.Context, id string) error {
 		}
 		return nil
 	}
-	if err := p.net.update(id, func(m *netPhone) { m.Node, m.Tailnet = "", "" }); err != nil {
+	if err := p.net.update(id, func(m *netPhone) { m.Node, m.Tailnet, m.Manual = "", "", false }); err != nil {
 		return err
 	}
 	if n.LAN != "" {

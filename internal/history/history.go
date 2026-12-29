@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
@@ -27,8 +28,14 @@ import (
 
 // schemaVersion is stored in PRAGMA user_version. Version 2 added the
 // recordings and device_settings tables, version 3 device_connections,
-// version 4 removed_devices; all versions open the same way.
-const schemaVersion = 4
+// version 4 removed_devices, version 5 paused_devices, version 6
+// recording_removals, version 7 traffic_devices, traffic_routes and
+// traffic_blocklist, version 8 nothing new but steps whose typed passwords
+// and codes are masked (scrubbedVersion), version 9 nothing new but a file
+// rebuilt without them (clearedVersion), version 10 the devices table's
+// connection and virtual columns (deviceColumns), version 11 the steps
+// table's screen_w and screen_h; all versions open the same way.
+const schemaVersion = 11
 
 const schema = `
 CREATE TABLE IF NOT EXISTS devices (
@@ -39,7 +46,9 @@ CREATE TABLE IF NOT EXISTS devices (
 	os_version  TEXT NOT NULL DEFAULT '',
 	backend     TEXT NOT NULL DEFAULT '',
 	pairing_ref TEXT NOT NULL DEFAULT '',
-	last_seen   INTEGER NOT NULL DEFAULT 0
+	last_seen   INTEGER NOT NULL DEFAULT 0,
+	connection  TEXT NOT NULL DEFAULT '',
+	virtual     INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS agents (
 	name        TEXT PRIMARY KEY,
@@ -93,8 +102,12 @@ CREATE TABLE IF NOT EXISTS steps (
 	target_h     INTEGER NOT NULL DEFAULT 0,
 	point_x      INTEGER NOT NULL DEFAULT 0,
 	point_y      INTEGER NOT NULL DEFAULT 0,
+	screen_w     INTEGER NOT NULL DEFAULT 0,
+	screen_h     INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (task_id, idx)
 );
+CREATE INDEX IF NOT EXISTS steps_before ON steps(before_media);
+CREATE INDEX IF NOT EXISTS steps_after ON steps(after_media);
 CREATE TABLE IF NOT EXISTS approvals (
 	id         TEXT PRIMARY KEY,
 	task_id    TEXT NOT NULL DEFAULT '',
@@ -139,6 +152,34 @@ CREATE TABLE IF NOT EXISTS removed_devices (
 	device_id  TEXT PRIMARY KEY,
 	removed_at INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS paused_devices (
+	device_id TEXT PRIMARY KEY,
+	paused_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS recording_removals (
+	path TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS traffic_devices (
+	device_id TEXT PRIMARY KEY,
+	on_at     INTEGER NOT NULL DEFAULT 0,
+	route     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS traffic_blocklist (
+	device_id TEXT NOT NULL,
+	host      TEXT NOT NULL,
+	PRIMARY KEY (device_id, host)
+);
+
+CREATE TABLE IF NOT EXISTS traffic_routes (
+	device_id TEXT PRIMARY KEY,
+	prev      TEXT NOT NULL DEFAULT '',
+	port      INTEGER NOT NULL DEFAULT 0,
+	routed_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // Store is the history database and its media and recordings folders.
@@ -147,7 +188,10 @@ type Store struct {
 	dir      string
 	mediaDir string
 	recDir   string
-	mu       sync.RWMutex // held for writing during Wipe and Prune
+	// userRecDir is the folder the person chose for new recordings, or ""
+	// for recDir (SetRecordingsDir).
+	userRecDir atomic.Pointer[string]
+	mu         sync.RWMutex // held for writing during Wipe and Prune
 }
 
 // Open opens or creates the store in dir: dir/pinky.db and dir/media/.
@@ -172,7 +216,35 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("history schema: %w", err)
 	}
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+	if err := addColumns(db, "steps", []column{
+		{"screen_w", "INTEGER NOT NULL DEFAULT 0"},
+		{"screen_h", "INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("history schema: %w", err)
+	}
+	if err := addDeviceColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("history schema: %w", err)
+	}
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if version < scrubbedVersion {
+		if err := scrubTypedSecrets(db); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("history: mask typed passwords: %w", err)
+		}
+	}
+	opened := schemaVersion
+	if version < clearedVersion && clearFreed(db) != nil {
+		// No room for it, say: history opens all the same, and the next
+		// Open tries again.
+		opened = scrubbedVersion
+	}
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", opened)); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -212,18 +284,27 @@ func NewID(prefix string) string {
 // Device is a phone Pinky has seen.
 type Device struct {
 	ID, Platform, Name, Model, OSVersion, Backend, PairingRef string
-	LastSeen                                                  time.Time
+	// LastSeen is when Pinky last had the phone: when it connected, when
+	// it disconnected, or when Pinky quit while it was connected
+	// (SeenDevicesAt).
+	LastSeen time.Time
+	// Connection is the way Pinky last reached it ("usb", "wifi"), as
+	// driver.Info has it; "" in records from before version 10.
+	Connection string
+	// Virtual is set for an iOS Simulator or an Android emulator.
+	Virtual bool
 }
 
 // SaveDevice inserts or updates a device.
 func (s *Store) SaveDevice(ctx context.Context, d Device) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO devices (id, platform, name, model, os_version, backend, pairing_ref, last_seen)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO devices (id, platform, name, model, os_version, backend, pairing_ref, last_seen, connection, virtual)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET platform=excluded.platform, name=excluded.name, model=excluded.model,
-			os_version=excluded.os_version, backend=excluded.backend, pairing_ref=excluded.pairing_ref, last_seen=excluded.last_seen`,
-		d.ID, d.Platform, d.Name, d.Model, d.OSVersion, d.Backend, d.PairingRef, ms(d.LastSeen))
+			os_version=excluded.os_version, backend=excluded.backend, pairing_ref=excluded.pairing_ref, last_seen=excluded.last_seen,
+			connection=excluded.connection, virtual=excluded.virtual`,
+		d.ID, d.Platform, d.Name, d.Model, d.OSVersion, d.Backend, d.PairingRef, ms(d.LastSeen), d.Connection, d.Virtual)
 	return err
 }
 
@@ -289,6 +370,16 @@ func (s *Store) SaveAgent(ctx context.Context, a Agent) error {
 	return err
 }
 
+// DeleteAgent deletes an agent's row, with its approval and scope; the
+// person removed it. Its sessions and tasks stay in the history. Deleting
+// an agent that has no row does nothing.
+func (s *Store) DeleteAgent(ctx context.Context, name string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, err := s.db.ExecContext(ctx, `DELETE FROM agents WHERE name = ?`, name)
+	return err
+}
+
 // Session is one MCP session.
 type Session struct {
 	ID, Agent string
@@ -337,6 +428,67 @@ func (s *Store) SaveTask(ctx context.Context, t Task) error {
 	return err
 }
 
+// EndUnfinished ends the tasks and sessions that have no end: the ones
+// that ran when the Pinky before this one crashed or was killed, which the
+// history would otherwise show running for ever. A task ends at the end of
+// its last step (when it started, without one) with state and outcome; a
+// session ends when its last task did (when it started, without one) with
+// reason. An approval that was still open can no longer be answered: it
+// and its step get withdrawn as decision and status, at the time it was
+// asked. It returns how many tasks it ended. For a gateway's start, before
+// a task of its own runs.
+func (s *Store) EndUnfinished(ctx context.Context, state, outcome, reason, withdrawn string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE steps SET status = ?
+		WHERE (task_id, idx) IN (SELECT task_id, step_idx FROM approvals WHERE decision = '')`, withdrawn); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE approvals SET decision = ?, decided_at = created_at WHERE decision = ''`, withdrawn); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE tasks SET state = ?, outcome = ?, ended_at = MAX(started_at,
+			COALESCE((SELECT MAX(started_at + elapsed_ms) FROM steps WHERE task_id = tasks.id), 0))
+		WHERE ended_at = 0`, state, outcome)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET end_reason = ?, ended_at = MAX(started_at,
+			COALESCE((SELECT MAX(ended_at) FROM tasks WHERE session_id = sessions.id), 0))
+		WHERE ended_at = 0`, reason); err != nil {
+		return 0, err
+	}
+	return int(n), tx.Commit()
+}
+
+// EndAllowedSteps gives the steps that still have the status waiting,
+// though the person allowed them (their approval has one of the decisions
+// allowed), the status unsure: the Pinky before this one crashed or was
+// killed while it ran them, and nobody knows whether they happened. It
+// returns how many. For a gateway's start, as EndUnfinished.
+func (s *Store) EndAllowedSteps(ctx context.Context, waiting, unsure string, allowed ...string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	args := []any{unsure, waiting}
+	for _, d := range allowed {
+		args = append(args, d)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE steps SET status = ? WHERE status = ?
+		AND (task_id, idx) IN (SELECT task_id, step_idx FROM approvals
+			WHERE decision IN (`+strings.TrimSuffix(strings.Repeat("?,", len(allowed)), ",")+`))`, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 // Step is one tool call of a task.
 type Step struct {
 	TaskID     string
@@ -353,6 +505,7 @@ type Step struct {
 	ScreenText string // the screen after the step, as the agent read it
 	Target     screen.Rect
 	Point      screen.Point
+	Screen     screen.Size // the screen Target and Point are on
 }
 
 // SaveStep inserts or updates a step.
@@ -363,16 +516,18 @@ func (s *Store) SaveStep(ctx context.Context, st Step) error {
 		st.Args = "{}"
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO steps (task_id, idx, tool, args, intent, text, status, started_at, elapsed_ms,
-			before_media, after_media, screen_text, target_x, target_y, target_w, target_h, point_x, point_y)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			before_media, after_media, screen_text, target_x, target_y, target_w, target_h, point_x, point_y, screen_w, screen_h)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(task_id, idx) DO UPDATE SET tool=excluded.tool, args=excluded.args, intent=excluded.intent,
 			text=excluded.text, status=excluded.status, elapsed_ms=excluded.elapsed_ms,
 			before_media=CASE WHEN excluded.before_media != '' THEN excluded.before_media ELSE steps.before_media END,
 			after_media=CASE WHEN excluded.after_media != '' THEN excluded.after_media ELSE steps.after_media END,
 			screen_text=excluded.screen_text, target_x=excluded.target_x, target_y=excluded.target_y,
-			target_w=excluded.target_w, target_h=excluded.target_h, point_x=excluded.point_x, point_y=excluded.point_y`,
+			target_w=excluded.target_w, target_h=excluded.target_h, point_x=excluded.point_x, point_y=excluded.point_y,
+			screen_w=excluded.screen_w, screen_h=excluded.screen_h`,
 		st.TaskID, st.Index, st.Tool, st.Args, st.Intent, st.Text, st.Status, ms(st.Started), st.Elapsed.Milliseconds(),
-		st.Before, st.After, st.ScreenText, st.Target.X, st.Target.Y, st.Target.W, st.Target.H, st.Point.X, st.Point.Y)
+		st.Before, st.After, st.ScreenText, st.Target.X, st.Target.Y, st.Target.W, st.Target.H, st.Point.X, st.Point.Y,
+		st.Screen.W, st.Screen.H)
 	return err
 }
 
@@ -472,7 +627,7 @@ func (s *Store) Steps(ctx context.Context, taskID string) ([]Step, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.db.QueryContext(ctx, `SELECT task_id, idx, tool, args, intent, text, status, started_at, elapsed_ms, before_media,
-			after_media, screen_text, target_x, target_y, target_w, target_h, point_x, point_y
+			after_media, screen_text, target_x, target_y, target_w, target_h, point_x, point_y, screen_w, screen_h
 		FROM steps WHERE task_id = ? ORDER BY idx`, taskID)
 	if err != nil {
 		return nil, err
@@ -483,7 +638,8 @@ func (s *Store) Steps(ctx context.Context, taskID string) ([]Step, error) {
 		var st Step
 		var started, elapsed int64
 		if err := rows.Scan(&st.TaskID, &st.Index, &st.Tool, &st.Args, &st.Intent, &st.Text, &st.Status, &started, &elapsed,
-			&st.Before, &st.After, &st.ScreenText, &st.Target.X, &st.Target.Y, &st.Target.W, &st.Target.H, &st.Point.X, &st.Point.Y); err != nil {
+			&st.Before, &st.After, &st.ScreenText, &st.Target.X, &st.Target.Y, &st.Target.W, &st.Target.H, &st.Point.X, &st.Point.Y,
+			&st.Screen.W, &st.Screen.H); err != nil {
 			return nil, err
 		}
 		st.Started, st.Elapsed = fromMS(started), time.Duration(elapsed)*time.Millisecond
@@ -524,6 +680,24 @@ func (s *Store) Wipe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	rows, err := txStrings(ctx, tx, `SELECT path FROM recordings`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	// Recordings in a folder the person chose go one by one: the folder is
+	// theirs, and may hold other files.
+	var chosen []string
+	for _, row := range rows {
+		if filepath.IsAbs(row) {
+			chosen = append(chosen, row)
+		}
+	}
+	outside, err := s.dropRecordingFiles(ctx, tx, chosen)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
 	for _, t := range []string{"steps", "approvals", "tasks", "sessions", "media", "recordings"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+t); err != nil {
 			tx.Rollback()
@@ -533,17 +707,12 @@ func (s *Store) Wipe(ctx context.Context) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(s.mediaDir); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(s.mediaDir, 0o700); err != nil {
-		return err
-	}
-	if err := os.RemoveAll(s.recDir); err != nil {
-		return err
-	}
+	// The rows are gone: remove every file there is to remove, whatever
+	// fails on the way.
+	errs := []error{os.RemoveAll(s.mediaDir), os.MkdirAll(s.mediaDir, 0o700), os.RemoveAll(s.recDir),
+		s.removePending(ctx), s.removeDropped(ctx, outside)}
 	_, err = s.db.ExecContext(ctx, "VACUUM")
-	return err
+	return errors.Join(append(errs, err)...)
 }
 
 func digest(b []byte) string {

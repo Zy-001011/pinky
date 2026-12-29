@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,11 +32,12 @@ import (
 
 // wifiState is the provider's Wi-Fi side, guarded by Provider.mu.
 type wifiState struct {
-	on     bool
-	use    map[string]bool       // phones the person uses (UseOverWiFi), by UDID
-	forgot map[string]bool       // phones the person removed or ignored (Forget)
-	found  map[string]foundPhone // what was read of phones found over Wi-Fi only
-	asleep map[string]heldPhone  // phones the person uses, found locked on Wi-Fi
+	on       bool
+	use      map[string]bool       // phones the person uses (UseOverWiFi), by UDID
+	forgot   map[string]bool       // phones the person removed or ignored (Forget)
+	fallback map[string]bool       // USB-loss fallback: list Network even if !on
+	found    map[string]foundPhone // what was read of phones found over Wi-Fi only
+	asleep   map[string]heldPhone  // phones the person uses, found locked on Wi-Fi
 
 	// For phones without a passcode, which never read as locked (dozing):
 	// the phones seen locked, when usbmuxd last stopped listing a phone
@@ -77,7 +79,8 @@ const lockdownTimeout = 8 * time.Second
 
 // SetWiFi implements driver.WiFiFinder. A phone that was open over Wi-Fi is
 // no longer listed once it is off, so the gateway closes it. On Linux and
-// Windows it also starts or stops the search for phones on Wi-Fi
+// Windows it also starts or stops the search for phones on Wi-Fi; on macOS
+// turning it off stops the one for phones on their own Personal Hotspot
 // (netmux.go).
 func (p *Provider) SetWiFi(on bool) {
 	p.mu.Lock()
@@ -157,6 +160,89 @@ func (p *Provider) listedOverWiFi(id string) bool {
 	return p.wifi.on && !p.wifi.forgot[id]
 }
 
+// usbFallbackRecent is how long after a phone was last listed on a cable
+// a leftover Network listing may be used while "Use iPhones and iPads over
+// Wi-Fi" is off. Long enough for usbmuxd to keep or reattach the Network
+// entry (~2s), short enough that a later random appearance is not treated
+// as a dropout fallback. A variable for tests.
+var usbFallbackRecent = 30 * time.Second
+
+// includeNetworkEntry reports whether a usbmuxd Network entry for id
+// should be used. The usual rule is listedOverWiFi. When the setting is
+// off, a phone the person already uses that just lost its cable is still
+// included, so a USB dropout can fall back to the network listing without
+// turning the stored setting on. hasUSB is whether this List also has the
+// phone on a cable (USB then wins, so the Network entry is unused).
+func (p *Provider) includeNetworkEntry(id string, hasUSB bool) bool {
+	if p.listedOverWiFi(id) {
+		return true
+	}
+	if hasUSB {
+		return false
+	}
+	return p.networkFallback(id)
+}
+
+// networkFallback starts or keeps a USB-loss fallback for id. The
+// caller must not hold p.mu.
+func (p *Provider) networkFallback(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.wifi.on || p.wifi.forgot[id] || !p.wifi.use[id] {
+		return false
+	}
+	if p.wifi.fallback[id] {
+		return true
+	}
+	if usbFallbackRecent <= 0 {
+		return false
+	}
+	p.lost.mu.Lock()
+	at, ok := p.lost.cabled[id]
+	p.lost.mu.Unlock()
+	if !ok || p.clock().Sub(at) > usbFallbackRecent {
+		return false
+	}
+	if p.wifi.fallback == nil {
+		p.wifi.fallback = map[string]bool{}
+	}
+	p.wifi.fallback[id] = true
+	p.logger().Info("iphone: falling back to the network listing after the cable dropped, without turning on Use iPhones and iPads over Wi-Fi",
+		"device", id)
+	return true
+}
+
+// clearNetworkFallback drops the USB-loss fallback once the phone is
+// listed on a cable again. The caller must not hold p.mu.
+func (p *Provider) clearNetworkFallback(hasUSB map[string]bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for id := range p.wifi.fallback {
+		if hasUSB[id] {
+			delete(p.wifi.fallback, id)
+		}
+	}
+}
+
+// noteCabled records that usbmuxd listed these phones on a cable, on every
+// OS. lostPhones also records this, but only on macOS (the Bonjour search
+// for lost phones is a usbmuxd bug seen there); the USB-loss Network
+// fallback needs the same timestamp wherever Pinky runs.
+func (p *Provider) noteCabled(hasUSB map[string]bool) {
+	if len(hasUSB) == 0 {
+		return
+	}
+	now := p.clock()
+	p.lost.mu.Lock()
+	if p.lost.cabled == nil {
+		p.lost.cabled = map[string]time.Time{}
+	}
+	for id := range hasUSB {
+		p.lost.cabled[id] = now
+	}
+	p.lost.mu.Unlock()
+}
+
 // A phone the person uses that is locked on Wi-Fi is most likely asleep: an
 // iPad on a desk then shows up on usbmuxd's list for 10 to 30 s about once a
 // minute, as a new attach each time. Opening it there starts its screen
@@ -174,7 +260,7 @@ const sleepHold = 3 * time.Minute
 
 // lockedOnWiFi is a phone the person uses that is locked on Wi-Fi.
 func (p *Provider) lockedOnWiFi(info driver.Info) driver.Info {
-	info.State, info.Setup, info.Detail = driver.StateNeedsSetup, driver.SetupUnlock, lockedWiFiDetail
+	info.State, info.Setup, info.Detail = driver.StateNeedsSetup, driver.SetupUnlock, lockedWiFiDetail(info.Model)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.wifi.asleep == nil {
@@ -311,11 +397,26 @@ func (p *Provider) heldAsleep(listed map[string]bool) []driver.Info {
 	return out
 }
 
+// lockedWiFiDetail says why a phone locked on Wi-Fi waits. The person reads
+// it (the status line in English, pinky devices) and so do agents
+// (device_needs_setup), so it calls an iPad an iPad.
+func lockedWiFiDetail(model string) string {
+	return "Unlock the " + deviceWord(model) + ": it is on Wi-Fi, where Pinky connects to it only once it is unlocked, so as not to wake its screen."
+}
+
+// deviceWord is "iPad" for an iPad's model (modelName: its name, or its
+// product type when Pinky does not know it) and "iPhone" otherwise.
+func deviceWord(model string) string {
+	if strings.HasPrefix(model, "iPad") {
+		return "iPad"
+	}
+	return "iPhone"
+}
+
 // Sentences for a phone over Wi-Fi.
 const (
-	lockedWiFiDetail = "Unlock the iPhone: it is on Wi-Fi, where Pinky connects to it only once it is unlocked, so as not to wake its screen."
-	foundDetail      = "Found on Wi-Fi: this iPhone or iPad was paired with this computer before, in Finder or Xcode, and Pinky has not used it. Pinky leaves it alone until you choose Use in Pinky."
-	trustWiFiDetail  = "This computer cannot read the iPhone over Wi-Fi: it no longer trusts this computer. Plug it in with a cable, unlock it and tap Trust; it asks only on a cable."
+	foundDetail     = "Found on Wi-Fi: this iPhone or iPad was paired with this computer before, in Finder or Xcode, and Pinky has not used it. Pinky leaves it alone until you choose Use in Pinky."
+	trustWiFiDetail = "This computer cannot read the iPhone over Wi-Fi: it no longer trusts this computer. Plug it in with a cable, unlock it and tap Trust; it asks only on a cable."
 )
 
 // foundReread is how long what was read of a phone found on Wi-Fi is kept.

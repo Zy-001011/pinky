@@ -5,6 +5,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/DIYgod/pinky/internal/driver/android/cover"
 	"github.com/DIYgod/pinky/internal/screen"
 )
 
@@ -44,9 +45,29 @@ func (t *Tree) Screen(opt ScreenOptions) *screen.Screen {
 			s.Orientation = "landscape"
 		}
 	}
+	// Where touches go to the keyboard or a system bar instead of the app:
+	// the keyboard window's largest touchable part is the keyboard, and
+	// its other parts (a stylus toolbar's strips) count as covered. A
+	// keyboard whose own nodes came (DumpOptions.IME, or a sheet the app
+	// walked unasked) is listed and is what the agent acts on, so it lies
+	// over nothing.
+	full := screen.Rect{W: s.Width, H: s.Height}
 	for _, w := range t.Windows {
-		if w.Type == WindowInputMethod {
+		ime := w.Type == WindowInputMethod
+		if ime {
 			s.Keyboard = true
+		}
+		if (ime && w.Root != nil) || (!ime && !t.isSystemBar(w)) {
+			continue
+		}
+		for _, r := range w.covers() {
+			r = clipTo(r, full)
+			if ime && r.W*r.H > s.KeyboardFrame.W*s.KeyboardFrame.H {
+				r, s.KeyboardFrame = s.KeyboardFrame, r
+			}
+			if !r.Empty() {
+				s.Covered = append(s.Covered, r)
+			}
 		}
 	}
 	s.App = t.foreground()
@@ -55,8 +76,8 @@ func (t *Tree) Screen(opt ScreenOptions) *screen.Screen {
 	if dpi <= 0 {
 		dpi = 160
 	}
-	cv := &converter{screenArea: float64(s.Width) * float64(s.Height), minTarget: minUnlabeledDP * dpi / 160}
-	full := screen.Rect{W: s.Width, H: s.Height}
+	cv := &converter{screenArea: float64(s.Width) * float64(s.Height), minTarget: minUnlabeledDP * dpi / 160,
+		bar: s.Height / 4, least: cover.MinVisibleDP * dpi / 160}
 	var above []screen.Rect // what the windows above the current one cover
 	for _, w := range t.Windows {
 		wb := w.Bounds.rect()
@@ -71,7 +92,10 @@ func (t *Tree) Screen(opt ScreenOptions) *screen.Screen {
 			}
 			cv.occluders = above
 			cv.prefix = w.Type + ":" + w.Package
+			start := len(cv.out)
+			cv.drawn, cv.from, cv.cur = &cover.Tree{}, cv.from[:0], -1
 			cv.node(w.Root, cv.prefix, false)
+			cv.cover(start)
 		}
 		above = append(above, w.covers()...)
 	}
@@ -95,6 +119,30 @@ func (w Window) covers() []screen.Rect {
 		return []screen.Rect{wb}
 	}
 	return nil
+}
+
+// OverlaysOf returns what the accessibility overlays of the app pkg cover:
+// Pinky's own pill and approval card while Pinky on a computer holds the
+// phone in on-phone mode. A tap there lands on them, not on the app below.
+// They send no nodes (accessibilityDataSensitive) and often no package, so
+// they are known by their title, the app's package.
+func (t *Tree) OverlaysOf(pkg string) []screen.Rect {
+	full := screen.Rect{W: t.Display.Width, H: t.Display.Height}
+	var out []screen.Rect
+	for _, w := range t.Windows {
+		if w.Type != WindowAccessibilityOverlay || (w.Package != pkg && w.Title != pkg) {
+			continue
+		}
+		for _, r := range w.covers() {
+			if !full.Empty() {
+				r = clipTo(r, full)
+			}
+			if !r.Empty() {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
 }
 
 // foreground picks the app the person is looking at: the top-most focused
@@ -154,9 +202,14 @@ type converter struct {
 	out        []screen.Element
 	screenArea float64
 	minTarget  int           // smallest side of an unlabeled target, in pixels
+	bar        int           // tallest a view of the app covering others may be, in pixels
+	least      int           // least width and height of what is left of a covered element
 	clip       screen.Rect   // the window's bounds on the screen
 	occluders  []screen.Rect // windows above this one
 	prefix     string
+	drawn      *cover.Tree // the window's nodes, for what the app draws over its lists
+	from       []int       // for each element of the window, its node in drawn
+	cur        int         // the node being converted, in drawn
 }
 
 // node converts n and its subtree. merged means an ancestor already took
@@ -165,6 +218,8 @@ func (cv *converter) node(n *Node, path string, merged bool) {
 	if n.Invisible {
 		return
 	}
+	up := cv.cur
+	cv.cur = cv.drawn.Add(up, n.DrawingOrder, n.Scrollable || isListClass(shortClass(n.Class)), intersect(n.Bounds.rect(), cv.clip))
 	self := path + ">" + segment(n)
 	switch {
 	case n.Editable:
@@ -206,6 +261,7 @@ func (cv *converter) node(n *Node, path string, merged bool) {
 		}
 		cv.children(n, self, merged)
 	}
+	cv.cur = up
 }
 
 func (cv *converter) children(n *Node, path string, merged bool) {
@@ -229,15 +285,21 @@ func (cv *converter) emit(n *Node, path, label string, check *Node) {
 		check = n
 	}
 	role := roleOf(n, check)
-	cv.out = append(cv.out, screen.Element{
-		Role:   role,
-		Label:  label,
-		Bounds: b,
-		States: states(n, role, check),
-		Source: screen.SourceTree,
-		Path:   path,
-		ID:     n.ID,
-	})
+	e := screen.Element{
+		Role:    role,
+		Label:   label,
+		Bounds:  b,
+		States:  states(n, role, check),
+		Source:  screen.SourceTree,
+		Path:    path,
+		ID:      n.ID,
+		Content: inputContent(n),
+	}
+	if e.Content != "" {
+		e.Hint = clean(firstNonEmpty(n.Hint, n.Desc))
+	}
+	cv.out = append(cv.out, e)
+	cv.from = append(cv.from, cv.cur)
 }
 
 // unoccluded drops an element whose center lies under a window above it,
@@ -254,6 +316,26 @@ func (cv *converter) unoccluded(b screen.Rect) (screen.Rect, bool) {
 		b = rest
 	}
 	return b, true
+}
+
+// cover cuts what the app draws over its own lists from the elements of
+// the window emitted from start on (GitHub issue #267; see package cover):
+// its bottom bar, a floating button, a snackbar. An element whose middle
+// lies under one of them keeps the largest part that none of them covers,
+// and goes when too little of it is left, as on iOS.
+func (cv *converter) cover(start int) {
+	kept := cv.out[:start]
+	for k, e := range cv.out[start:] {
+		if over := cv.drawn.Over(cv.from[k], cv.bar); len(over) > 0 {
+			b, ok := cover.Uncover(e.Bounds, over, cv.least)
+			if !ok {
+				continue
+			}
+			e.Bounds = b
+		}
+		kept = append(kept, e)
+	}
+	cv.out = kept
 }
 
 // last returns the element emitted last in this window, if any.
@@ -341,7 +423,16 @@ func ownLabel(n *Node) string {
 	if n.Editable {
 		return inputLabel(n)
 	}
-	return clean(firstNonEmpty(n.Desc, n.Text))
+	label := clean(firstNonEmpty(n.Desc, n.Text))
+	// A slider reads as its name and then its value: Android 11+ gives a
+	// SeekBar's value ("33%") as its state description.
+	if v := clean(n.State); v != "" && strings.Contains(shortClass(n.Class), "SeekBar") {
+		if label == "" {
+			return v
+		}
+		return label + ", " + v
+	}
+	return label
 }
 
 // inputLabel is the field's text, or its hint or description when empty.
@@ -351,6 +442,16 @@ func inputLabel(n *Node) string {
 		return clean(firstNonEmpty(n.Hint, n.Desc))
 	}
 	return clean(firstNonEmpty(n.Text, n.Hint, n.Desc))
+}
+
+// inputContent is the text typed into an editable field, as inputLabel
+// shows it: "" while it shows its hint (the companion sends no text then)
+// and for passwords.
+func inputContent(n *Node) string {
+	if !n.Editable || n.Password || strings.TrimSpace(n.Text) == "" {
+		return ""
+	}
+	return clean(n.Text)
 }
 
 // roleOf maps a node onto the screen model's roles. check is the node whose
@@ -467,6 +568,14 @@ func intersect(a, b screen.Rect) screen.Rect {
 		return screen.Rect{}
 	}
 	return screen.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+}
+
+// clipTo returns the part of r inside full, or r when full is unknown.
+func clipTo(r, full screen.Rect) screen.Rect {
+	if full.Empty() {
+		return r
+	}
+	return intersect(r, full)
 }
 
 // largestOutside returns the largest part of a that lies above, below, left

@@ -2,15 +2,16 @@ package ios
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"image"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/h264enc"
 )
 
 // The paths below iOS 27 get the phone's picture as separate frames (JPEG
@@ -19,11 +20,32 @@ import (
 
 // frame is one picture from a frameSource. key identifies its encoded
 // bytes, so a picture that did not change is not decoded or encoded again.
-// turn puts the picture the right way up.
+// turn puts the picture the right way up. tagged says the picture itself
+// says which way it is turned (an MJPEG frame's EXIF orientation tag).
+// size, when set, reads the picture's size as encoded, before the turn,
+// without decoding it.
 type frame struct {
 	key    uint64
 	decode func() (image.Image, error)
 	turn   quarter
+	tagged bool
+	size   func() (int, int, error)
+}
+
+// wide reports whether the frame, turned the right way up, is wider than
+// it is tall; ok is false when its size is unknown, or when the frame does
+// not say which way it is turned (untagged, an MJPEG frame may be the
+// panel as it is or upright).
+func (f frame) wide() (wide, ok bool) {
+	if f.size == nil || !f.tagged {
+		return false, false
+	}
+	w, h, err := f.size()
+	if err != nil || w <= 0 || h <= 0 || w == h {
+		return false, false
+	}
+	w, h = turnSize(w, h, f.turn)
+	return w > h, true
 }
 
 // frameSource yields the phone's picture, one frame at a time.
@@ -46,6 +68,7 @@ const (
 // frameStream is a driver.Stream of H.264 encoded from a frameSource.
 type frameStream struct {
 	src    frameSource
+	log    *slog.Logger // what the stream says; discard when there is none
 	cancel context.CancelFunc
 	pk     chan driver.Packet
 	done   chan struct{}
@@ -56,11 +79,18 @@ type frameStream struct {
 	err error
 }
 
-// startFrameStream opens a source and starts encoding. It returns once the
-// first frame is encoded, so Size is known.
+// startFrameStream opens a source and starts encoding, without a logger.
+// It returns once the first frame is encoded, so Size is known.
 func startFrameStream(ctx context.Context, open func(context.Context) (frameSource, error), screenW, screenH int) (driver.Stream, error) {
-	if err := h264Available(); err != nil {
-		return nil, err
+	return startFrameStreamLog(ctx, nil, open, screenW, screenH)
+}
+
+// startFrameStreamLog is startFrameStream with a logger for what the stream
+// does (nil: none). It returns once the first frame is encoded, so Size is
+// known.
+func startFrameStreamLog(ctx context.Context, log *slog.Logger, open func(context.Context) (frameSource, error), screenW, screenH int) (driver.Stream, error) {
+	if err := h264enc.Available(); err != nil {
+		return nil, fmt.Errorf("the live picture of iPhones below iOS 27 needs an H.264 encoder: %w", err)
 	}
 	sctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	src, err := open(sctx)
@@ -68,7 +98,7 @@ func startFrameStream(ctx context.Context, open func(context.Context) (frameSour
 		cancel()
 		return nil, fmt.Errorf("video: %w", err)
 	}
-	s := &frameStream{src: src, cancel: cancel, pk: make(chan driver.Packet, 64), done: make(chan struct{})}
+	s := &frameStream{src: src, log: logTo(log), cancel: cancel, pk: make(chan driver.Packet, 64), done: make(chan struct{})}
 	first := make(chan error, 1)
 	go s.run(sctx, first)
 	select {
@@ -88,7 +118,7 @@ func (s *frameStream) run(ctx context.Context, first chan<- error) {
 	defer close(s.done)
 	defer close(s.pk)
 	var (
-		enc     *h264Encoder
+		enc     *h264enc.Encoder
 		lastKey uint64
 		lastAt  time.Time
 		start   = time.Now()
@@ -133,38 +163,56 @@ func (s *frameStream) run(ctx context.Context, first chan<- error) {
 		}
 		y, uv, w, h = turnNV12(y, uv, w, h, f.turn)
 		s.turn.Store(int32(f.turn) + 1)
-		if enc != nil && (enc.w != w || enc.h != h) {
-			enc.Close() // the picture changed size (rotation)
-			enc = nil
+		if enc != nil {
+			if ew, eh := enc.Size(); ew != w || eh != h {
+				enc.Close() // the picture changed size (rotation)
+				enc = nil
+			}
 		}
 		forceKey := refresh
 		if enc == nil {
-			if enc, err = newH264Encoder(w, h, frameFPS, frameBitRate); err != nil {
+			if enc, err = h264enc.New(w, h, h264enc.Options{FPS: frameFPS, BitRate: frameBitRate}); err != nil {
 				fail(err)
 				return
 			}
+			// Say which encoder the live picture runs on: a user who drops
+			// a different FFmpeg next to Pinky.exe can see whether Media
+			// Foundation's encoder took, and what it was asked for. The
+			// encoder opens once per stream (and again when the picture
+			// changes size), so this is one line per stream, not per
+			// picture.
+			s.log.Info("iphone: encoding the live picture", "encoder", enc.Name(),
+				"size", fmt.Sprintf("%dx%d", w, h), "fps", frameFPS, "bitrate", frameBitRate)
 			forceKey = true
 			s.mu.Lock()
 			s.w, s.h = w, h
 			s.mu.Unlock()
 		}
-		out, err := enc.encode(y, uv, now.Sub(start), forceKey)
+		out, err := enc.Encode(y, uv, now.Sub(start), forceKey)
 		if err != nil {
 			fail(err)
 			return
 		}
+		// What the encoder gave back may be pictures from before the one
+		// just fed: stamp each packet with the time its own picture was
+		// taken, so that a viewer shows the picture as old as it is instead
+		// of treating it as fresh when the encoder finishes with it.
+		taken := enc.PacketTimes()
 		lastKey, lastAt = f.key, now
-		for _, e := range out {
+		for i, e := range out {
 			pts := now.Sub(start)
-			if e.keyFrame && len(e.config) > 0 {
-				if !s.send(ctx, driver.Packet{Data: e.config, PTS: pts, Config: true}) {
+			if i < len(taken) {
+				pts = taken[i]
+			}
+			if e.KeyFrame && len(e.Config) > 0 {
+				if !s.send(ctx, driver.Packet{Data: e.Config, PTS: pts, Config: true}) {
 					return
 				}
 			}
-			if !s.send(ctx, driver.Packet{Data: e.data, PTS: pts, KeyFrame: e.keyFrame}) {
+			if !s.send(ctx, driver.Packet{Data: e.Data, PTS: pts, KeyFrame: e.KeyFrame}) {
 				return
 			}
-			if !started && e.keyFrame {
+			if !started && e.KeyFrame {
 				started = true
 				first <- nil
 			}
@@ -211,9 +259,47 @@ func (s *frameStream) Close() error {
 	return err
 }
 
+// videoRangeTable builds the 256-entry lookup that maps full-range samples
+// onto video range. Luma of a full-range picture runs 0 to 255 and that of a
+// video-range one 16 to 235, so base is 16 and the span is 219; chroma runs
+// 0 to 255 around 128 and 16 to 240 around 128, so base is 128, the span is
+// 224, and the samples are scaled from the middle rather than from 0.
+func videoRangeTable(base, span int, centred bool) (t [256]byte) {
+	for v := range t {
+		if centred {
+			n := (v - 128) * span
+			if n >= 0 {
+				n += 127
+			} else {
+				n -= 127
+			}
+			t[v] = clamp8(base + n/255)
+			continue
+		}
+		t[v] = clamp8(base + (v*span+127)/255)
+	}
+	return t
+}
+
+// fullToVideoY and fullToVideoC take a JPEG's full-range samples into the
+// video range NV12 is read in. A JPEG always carries full range — that is
+// what the format defines, whatever the picture is — while NV12 ('420v') is
+// video range, so every sample changes format on the way in. The decoder
+// applies the inverse when it reads the stream, so the picture that comes
+// out is the picture the phone drew: white comes back as white instead of
+// clipping, black as black, and every tone between lands on its own value.
+// Because the scaling is undone exactly, this holds for any picture — a dark
+// screen, a white sheet, a photograph — and not for one of them in
+// particular.
+var (
+	fullToVideoY = videoRangeTable(16, 219, false)
+	fullToVideoC = videoRangeTable(128, 224, true)
+)
+
 // toNV12 converts a picture to NV12 planes, cropped to even sizes: the Y
-// plane, then Cb and Cr interleaved at half size. JPEG's 4:2:0 pictures
-// convert without arithmetic; others go through RGB.
+// plane, then Cb and Cr interleaved at half size. A JPEG's 4:2:0 samples are
+// full range and are scaled into video range as they are copied; other
+// pictures go through RGB, which arrives at the same video range.
 func toNV12(img image.Image) (y, uv []byte, w, h int) {
 	b := img.Bounds()
 	w, h = b.Dx()&^1, b.Dy()&^1
@@ -224,14 +310,18 @@ func toNV12(img image.Image) (y, uv []byte, w, h int) {
 	uv = make([]byte, w*h/2)
 	if yc, ok := img.(*image.YCbCr); ok && yc.SubsampleRatio == image.YCbCrSubsampleRatio420 {
 		for row := 0; row < h; row++ {
-			copy(y[row*w:(row+1)*w], yc.Y[yc.YOffset(b.Min.X, b.Min.Y+row):])
+			src := yc.Y[yc.YOffset(b.Min.X, b.Min.Y+row):]
+			dst := y[row*w : (row+1)*w]
+			for col := 0; col < w; col++ {
+				dst[col] = fullToVideoY[src[col]]
+			}
 		}
 		for row := 0; row < h/2; row++ {
 			ci := yc.COffset(b.Min.X, b.Min.Y+2*row)
 			dst := uv[row*w : (row+1)*w]
 			for col := 0; col < w/2; col++ {
-				dst[2*col] = yc.Cb[ci+col]
-				dst[2*col+1] = yc.Cr[ci+col]
+				dst[2*col] = fullToVideoC[yc.Cb[ci+col]]
+				dst[2*col+1] = fullToVideoC[yc.Cr[ci+col]]
 			}
 		}
 		return y, uv, w, h
@@ -271,42 +361,4 @@ func frameKey(b []byte) uint64 {
 	h := fnv.New64a()
 	h.Write(b)
 	return h.Sum64()
-}
-
-// avccToAnnexB turns NAL units prefixed by their length (lenSize bytes, big
-// endian) into Annex B units with start codes.
-func avccToAnnexB(b []byte, lenSize int) []byte {
-	out := make([]byte, 0, len(b)+16)
-	for len(b) >= lenSize {
-		var n int
-		switch lenSize {
-		case 4:
-			n = int(binary.BigEndian.Uint32(b))
-		case 2:
-			n = int(binary.BigEndian.Uint16(b))
-		default:
-			return out
-		}
-		b = b[lenSize:]
-		if n <= 0 || n > len(b) {
-			break
-		}
-		out = append(out, 0, 0, 0, 1)
-		out = append(out, b[:n]...)
-		b = b[n:]
-	}
-	return out
-}
-
-// hasIDR reports whether Annex B data holds an IDR slice (NAL type 5).
-func hasIDR(b []byte) bool {
-	for i := 0; i+3 < len(b); i++ {
-		if b[i] == 0 && b[i+1] == 0 && b[i+2] == 1 {
-			if b[i+3]&0x1f == 5 {
-				return true
-			}
-			i += 2
-		}
-	}
-	return false
 }

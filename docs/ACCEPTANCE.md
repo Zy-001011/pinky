@@ -36,7 +36,7 @@ mkdir -p ~/.claude/skills/pinky && cp docs/SKILL.md ~/.claude/skills/pinky/SKILL
 
 Ask a new Claude Code session: *"Use my Mi 10 Pro: open the Calculator and work out 6 × 7."*
 
-- [ ] Pinky shows a **New agent** card with a choice of what Claude Code may do; **Approve** lets it connect. *(checked with the screen on, on an emulator; with no phone added it now shows in the floating panel instead of nowhere)*
+- [ ] Pinky shows a **New agent** card with a choice of what Claude Code may do; **Allow** lets it connect. *(checked with the screen on, on an emulator; with no phone added it now shows in the floating panel instead of nowhere)*
 - [ ] The Tasks panel shows each step in plain words; the mirror outlines what the agent taps.
 - [ ] Claude reports 42 and the task ends as **Done** (37 s in round two).
 
@@ -72,11 +72,13 @@ First choose Settings › Safety › **Ask before payments, messages and deletio
 
 - [ ] **Activity** lists tasks with their steps; **Watch recording** plays a task's screen with a mark per step to jump to. Nothing of a blocked app, a lock screen or your own use is recorded.
 - [ ] **⋯ › Export…** and **Export all** write an HTML report and JSON into a folder on the Desktop.
-- [ ] Settings › Privacy: *Keep activity for* (30 days by default) deletes older tasks, screenshots and recordings; *Record the screen* turns recording off.
+- [ ] Settings › Privacy: *Keep activity for* (30 days by default) deletes older tasks, screenshots and recordings; *Record the screen* turns recording off; *Recording size* Smaller (the default) makes each recording several times smaller when its task ends, Original keeps it as the phone sent it.
 
 ## 7. Remote agents *(checked with fake phones)*
 
 - [ ] Settings › Agents › Remote agents: turn on *Let agents connect over HTTP*, copy the `claude mcp add --transport http …` command and run it. The agent connects to `http://127.0.0.1:7465/mcp` with the agent token; it asks for a first approval like any agent, named "… (remote)".
+- [ ] Remote agents › **New token**, confirmed: the agent connected over HTTP is cut off and gets `401` until its command is added again with the new token, which Show and Copy now give; an agent that started `pinkyctl mcp` on this computer keeps working, also after it connects again.
+- [ ] With Tailscale connected, run `tailscale funnel --bg 7465`: within seconds Remote agents shows **Public URL (Tailscale Funnel)** with the warning, and **Turn off Tailscale Funnel** with `tailscale funnel --https=443 off`, and no command that serves Pinky or turns Funnel on. From a machine off the tailnet, `https://<computer>.<tailnet>.ts.net/mcp` gets `401` without the agent token and connects with it. Run the off command: the public URL and the warning go, and **Agents on your tailnet** with `tailscale serve --bg 7465` comes back.
 
 ## 8. Windows and Linux *(checked in CI)*
 
@@ -95,8 +97,8 @@ open build/pinky/darwin-arm64/Pinky.app --args --fake    # quit the real Pinky f
 - [x] **Pinky updates itself** *(checked on the 7th against a local feed, with two builds signed with the Developer ID in a temporary folder: `TestUpdateEndToEnd`)*: the older Pinky, left alone in the menu bar, found the newer one within a minute, downloaded and checked it, quit, and the newer one started in its place, removed the old bundle and showed **Pinky was updated** with What's new.
 - [ ] **With the real feed**, once the release pipeline publishes `latest.json`: in an installed Pinky.app the sidebar shows **Pinky … is available**; **What's new** shows the notes; **Update now** restarts into the new version; **What's new** after the restart lists the changes since the version you had. Settings › Advanced › **Check now** says *Up to date* afterwards.
 - [ ] **Not while you work**: during an agent task, an approval or with the window in use, nothing restarts; **Update now** then asks first.
-- [x] **Pinky Companion** *(checked on the Android 10 and 16 emulators)*: a phone with an older companion is updated while it is free, and a toast and What's new say so. On phones where Play Protect checks USB installs it waits for your click instead, since the phone would ask.
-- [x] **Pinky Companion only while agents work** *(checked on the Android 16 emulator, 2026-11-08)*: its accessibility service is off between tasks, comes on as a task starts (the first read finds it), and goes off a few seconds after the task ends or you take over. A companion signed with the public key of the builds until 2026-11-08 is uninstalled and installed again, signed with Pinky's private key, with your other accessibility services kept, and a toast and What's new say so.
+- [x] **Pinky for Android** *(checked on the Android 10 and 16 emulators)*: a phone with an older Pinky for Android is updated while it is free, and a toast and What's new say so. On phones where Play Protect checks USB installs it waits for your click instead, since the phone would ask.
+- [x] **Pinky for Android only while agents work** *(checked on the Android 16 emulator, 2026-11-08)*: its accessibility service is off between tasks, comes on as a task starts (the first read finds it), and goes off a few seconds after the task ends or you take over. A copy signed with the public key of the builds until 2026-11-08 is uninstalled and installed again, signed with Pinky's private key, with your other accessibility services kept, and a toast and What's new say so.
 
 ## Decisions
 

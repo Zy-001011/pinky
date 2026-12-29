@@ -8,6 +8,7 @@ import (
 	"image"
 	"time"
 
+	"github.com/DIYgod/pinky/internal/approval"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/screen"
 )
@@ -70,20 +71,61 @@ const (
 type DeviceView struct {
 	Info       driver.Info
 	Status     DeviceStatus
-	StatusLine string // plain words: "Claude Code · Reorder lunch", "Idle", "Locked", "Needs setup", "Offline"
+	StatusLine string // plain words: "Claude Code · Reorder lunch", "Idle", "Screen off", "Locked", "Needs setup", "Camera or microphone in use", "Offline"
 	TaskID     string // the running task, if any
+	// LeaseGen changes whenever an agent's task starts or ends on the
+	// phone, and LeaseEnded is when the last one ended (zero when none
+	// has).
+	LeaseGen   uint64
+	LeaseEnded time.Time
 	// Features says what the phone's driver offers, so the client shows
 	// only the controls that work. All false while the phone is offline.
 	Features Features
+	// Paused is set while the person paused Pinky's connection to the
+	// phone (Gateway.PauseDevice): it shows offline, with StatusLine
+	// "Paused", and Pinky does not open it until they resume it or plug
+	// it in again.
+	Paused bool
+	// Streaming is set while the phone sends its screen to Pinky right
+	// now: a mirror or a recording watches it, or the driver keeps
+	// capturing it (an iPhone's display stream, which iOS shows as screen
+	// sharing, stops a while after the last look or input).
+	Streaming bool
+	// ScreenOff is set while the phone is idle and its own screen is off
+	// without a lock screen, such as an Android TV in standby, so its
+	// mirror gets no picture until the person wakes it (Gateway.Wake). The
+	// gateway reads it only while a mirror watches the phone. StatusLine
+	// is then "Screen off".
+	ScreenOff bool
+	// UnlockUntil is when the phone's unlock window ends, zero while it has
+	// none: until then Pinky enters its PIN when an agent's step finds it
+	// locked (Gateway.OpenUnlockWindow).
+	UnlockUntil time.Time
+	// UnlockRefused is set once the phone did not accept the PIN an unlock
+	// window entered, which ended the window, until the phone is unlocked
+	// or a window opens again: the unlock card says so, as after a wrong
+	// PIN from the computer.
+	UnlockRefused bool
+	// LockOpen is set for a phone whose lock screen asks for nothing, as
+	// Android's Swipe (openlock.go), locked or not: Unlock opens it without
+	// a saved PIN, and so does an agent's step that finds it locked.
+	LockOpen bool
+	// LastSeen is when Pinky last had the phone connected, for a phone
+	// that is offline now: when it disconnected in this run, or, for one
+	// not back since Pinky started, what Pinky recorded before (seen.go).
+	// Zero while it is connected, and when Pinky does not know.
+	LastSeen time.Time
 }
 
 // Features are the optional driver capabilities the client has controls for.
 type Features struct {
 	Unlock     bool // driver.Unlocker: unlock from the computer
+	Logs       bool // the person can read one app's logs (AppLogger, or RuntimeLogger as a fallback flag)
 	Background bool // driver.Backgrounder: agents can work on a background display
 	Files      bool // driver.Files: the phone's Pinky folder
 	Companion  bool // driver.CompanionInstaller: an Android companion app to install
 	Pinch      bool // driver.MultiToucher: the person pinches on the mirror (Touch2)
+	Rotate     bool // driver.Switcher, or the helper to move to (helperneed.go): the person turns the screen from the ⋯ menu (SetDeviceSwitch)
 }
 
 // TaskState is the state of an agent task.
@@ -113,6 +155,10 @@ type TaskView struct {
 	// ReadOnly is set when the agent asked to run the task read-only
 	// (phone_connect read_only), whatever its scope.
 	ReadOnly bool
+	// AgentReadOnly is set, while the task runs, when the person gave its
+	// agent read-only access (ScopeReadOnly, changed in Settings ›
+	// Agents), whatever the agent asked.
+	AgentReadOnly bool
 }
 
 // StepView is one step of a task.
@@ -131,6 +177,18 @@ type StepView struct {
 	// Both are zero for steps without a position.
 	Target screen.Rect
 	Point  screen.Point
+	// Screen is the size of the screen they are on, as it was turned then:
+	// a picture of it, live or recorded, may be smaller. Zero when unknown,
+	// as for steps recorded before it was kept.
+	Screen screen.Size `json:",omitzero"`
+	// Quotes are, on the step of a message from the person (PersonStep),
+	// the passages of Pinky's reply they quoted with it, in order
+	// (Gateway.PersonSaidQuoting); nil on every other step. The client
+	// shows them with the step, in a quote's style. Text reads right
+	// without them: "You said: “…”" with the person's own words only, or
+	// "You quoted Pinky's reply" when they wrote nothing else. Args keeps
+	// them too, as "quotes", so they come back from the history.
+	Quotes []string `json:",omitempty"`
 }
 
 // NeedKind is what a Needs you card asks for.
@@ -144,12 +202,22 @@ const (
 	// Answer it with TakeOver and HandBack, or Decide (allow = hand back
 	// with the note, Deny = decline, TakeOver = take over).
 	NeedHandoff NeedKind = "handoff"
+	// NeedSetup: a task waits for the person to do a step on the phone
+	// itself before Pinky can go on, such as entering the iPhone's
+	// passcode before the WebDriverAgent helper starts. Pinky shows it by
+	// itself, whether or not the agent calls phone_handoff, and it goes
+	// once the phone is ready; there is nothing to answer.
+	NeedSetup NeedKind = "setup"
 )
 
 // NeedView is a Needs you card.
 type NeedView struct {
-	ID         string
-	Kind       NeedKind
+	ID   string
+	Kind NeedKind
+	// Approval is what an approval holds (an Ask action, an agent's first
+	// connection, phone_request_approval, a handoff); "" for the cards
+	// that are not approvals (unlocking, setup).
+	Approval   approval.Kind
 	DeviceID   string
 	DeviceName string
 	App        string // the app's display name
@@ -201,6 +269,10 @@ type NeedView struct {
 	// asked to only browse and read (phone_connect read_only): the client
 	// offers that scope first.
 	ReadOnly bool
+	// Apps is set on an agent's first-connection card when the agent named
+	// the apps of its task (phone_connect apps), ids or names as it gave
+	// them: the client offers them first under "Only the apps I choose".
+	Apps []string
 }
 
 // Decision answers an approval.

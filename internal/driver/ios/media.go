@@ -6,12 +6,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/video"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
@@ -25,6 +28,22 @@ const rtpClock = 24000
 // changed, but the phone's RTCP sender reports keep coming every second.
 const videoSilence = 5 * time.Second
 
+// keyWaitLimit is how long the stream, once it showed a picture, may wait
+// for a key frame while the phone goes on sending video (keyWaitPackets or
+// more packets) before it counts as stalled: the phone answers a request
+// within about 70 ms, and the request is repeated every 600 ms, so this
+// many seconds of frames that cannot be shown mean it stopped answering.
+// The stream then fails, and the next view starts it again. A phone that
+// sends no video meanwhile (a still or dark screen) never stalls.
+var keyWaitLimit = 8 * time.Second
+
+const keyWaitPackets = 60
+
+// maxMisorder is how far behind the last packet a packet may come and
+// count as late (RFC 3550 A.1); one further behind may be the phone
+// numbering its packets anew (see track).
+const maxMisorder = 100
+
 // media is the long-lived display stream of one device. It runs for the
 // whole session, because HID input only works while a stream runs, and fans
 // its packets out to Stream subscribers.
@@ -35,6 +54,13 @@ type media struct {
 	ans streamAnswer
 	dst *net.UDPAddr // where RTCP goes
 
+	// The tunnel's counters as the stream was asked for, and the address
+	// the phone was told to send to: for telling where the video went when
+	// none came (noVideoTry). Tests' streams have neither.
+	tunnelAt *TunnelStats
+	local    *net.UDPAddr
+
+	log      atomic.Pointer[slog.Logger] // what the stream noticed (setLog); none before
 	started  time.Time
 	lastRTP  atomic.Int64 // unix nanos of the last RTP packet
 	lastRTCP atomic.Int64 // unix nanos of the last RTCP packet from the phone
@@ -55,6 +81,8 @@ type media struct {
 	lastSR    uint32    // middle 32 bits of the last SR's NTP time
 	lastSRAt  time.Time // when it arrived
 	rxNeedKey bool      // a copy of needKey for the feedback loop
+	badSeq    uint16    // the number that, coming next, makes far-behind packets the new sequence
+	haveBad   bool
 
 	// Receiver state, owned by the receive loop.
 	dep         depacketizer
@@ -82,6 +110,8 @@ type media struct {
 	ready    chan struct{}
 	isReady  bool
 	frameLog []frameMark // recent frames, for settle detection and stats
+	frameSeq uint64      // the number of the last frame marked (markLocked)
+	grader   *grader     // grades the frames' pictures while an agent works (gradePictures), or nil
 	exts     [][]byte    // RTP header extensions seen (noteExt)
 
 	turn    atomic.Int32 // the interface's turn from the display's frame, for packets (setTurn)
@@ -89,13 +119,42 @@ type media struct {
 	wire    wireStats // what came over the wire, for telling why no picture came
 	lastFIR time.Time // the last keyframe request
 
+	// For probes (media_probe.go). lastFrame is when the last frame came,
+	// atFrame what had come by then; srSent is the packet count of the
+	// phone's last sender report, srCame the RTP packets that had come when
+	// it did, and srCount the reports (all under mu).
+	lastFrame atomic.Int64 // unix nanos
+	atFrame   frameCounts
+	srSent    uint32
+	srCame    int
+	srCount   int
+	lastPT    atomic.Uint32 // payload type of the last RTP packet
+	lastSSRC  atomic.Uint32 // its SSRC
+	probe     probe         // owned by feedback
+	input     atomic.Pointer[atomic.Int64]
+	probeHold atomic.Int64 // unix nanos before which no probe fails the stream
+	dark      atomic.Pointer[func() bool]
+
 	display int // the display id the stream was asked for
 }
 
+// frameCounts are what had come when the last frame came out.
+type frameCounts struct {
+	packets int // RTP packets
+	units   int // access units
+}
+
+// frameMark is a frame as settling sees it: when it came, how big it was,
+// and what its picture showed, once graded (picture.go). A lost one is a
+// frame the stream dropped, because it lost packets or came while the
+// stream waited for a key frame: what it showed is unknown.
 type frameMark struct {
 	at   time.Time
 	size int
 	key  bool
+	lost bool
+	seq  uint64     // its number in the stream, from 1 (markLocked)
+	pic  picVerdict // what its picture showed
 }
 
 // mediaStats are counters since the stream started.
@@ -105,6 +164,7 @@ type mediaStats struct {
 	Frames     int
 	KeyFrames  int
 	Lost       int // RTP packets missing
+	Resyncs    int // times the phone's packet numbers jumped back and the stream followed them
 	Dropped    int // access units dropped as incomplete
 	FIRs       int
 	SRDelay    time.Duration // one-way delay estimated from RTCP SR, if any
@@ -147,12 +207,14 @@ func startMedia(ctx context.Context, l *link, displayID int) (*media, error) {
 		l: l, svc: svc, udp: udp, done: make(chan struct{}), ready: make(chan struct{}),
 		subs: map[*subscriber]struct{}{}, needKey: true, rxNeedKey: true, display: displayID,
 	}
-	port := udp.LocalAddr().(*net.UDPAddr).Port
+	m.local = udp.LocalAddr().(*net.UDPAddr)
 	opts := defaultOfferOptions()
 	opts.AllowRTCPFB = true // lets keyframe requests through
 	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	at := l.tunnel.Stats()
+	m.tunnelAt = &at
 	m.started = time.Now()
-	ans, err := startVideoStream(sctx, svc, l.tunnel.HostAddr().String(), port, l.tunnel.DeviceAddr().String(), displayID, opts)
+	ans, err := startVideoStream(sctx, svc, l.tunnel.HostAddr().String(), m.local.Port, l.tunnel.DeviceAddr().String(), displayID, opts)
 	cancel()
 	if err != nil {
 		udp.Close()
@@ -226,7 +288,9 @@ func (m *media) close() {
 		return
 	}
 	close(m.done)
-	m.udp.Close()
+	if m.udp != nil { // tests make streams without one
+		m.udp.Close()
+	}
 	m.mu.Lock()
 	for s := range m.subs {
 		if !s.closed {
@@ -235,11 +299,19 @@ func (m *media) close() {
 		}
 	}
 	m.subs = map[*subscriber]struct{}{}
+	if g := m.grader; g != nil {
+		m.grader = nil
+		close(g.ch)
+	}
 	m.mu.Unlock()
 }
 
 // stop ends the stream on the device and closes everything.
 func (m *media) stop(ctx context.Context) error {
+	if m.svc == nil { // a test's stream
+		m.close()
+		return nil
+	}
 	err := stopMediaStreams(ctx, m.svc)
 	if err != nil {
 		// The start connection is gone; try a fresh one so the device does
@@ -281,7 +353,9 @@ func (m *media) receive() {
 }
 
 func (m *media) onRTCP(b []byte) {
-	m.lastRTCP.Store(time.Now().UnixNano())
+	now := time.Now()
+	m.lastRTCP.Store(now.UnixNano())
+	traceSettle("rtcp", now, func() string { return fmt.Sprint(len(b)) })
 	m.rtcpIn.Add(1)
 	// Walk the compound packet for a sender report.
 	for len(b) >= 4 {
@@ -302,6 +376,11 @@ func (m *media) onRTCP(b []byte) {
 			m.rxMu.Unlock()
 			m.srNTP = ntpTime(sec, frac)
 			m.srTS = binary.BigEndian.Uint32(b[16:20])
+			m.mu.Lock()
+			m.srSent = binary.BigEndian.Uint32(b[20:24]) // the sender's packet count
+			m.srCame = m.stats.Packets
+			m.srCount++
+			m.mu.Unlock()
 		}
 		b = b[l:]
 	}
@@ -317,6 +396,8 @@ func ntpTime(sec, frac uint32) time.Time {
 func (m *media) onRTP(p rtpPacket, size int) {
 	now := time.Now()
 	m.lastRTP.Store(now.UnixNano())
+	m.lastPT.Store(uint32(p.PT))
+	m.lastSSRC.Store(p.SSRC)
 	m.mu.Lock()
 	m.stats.Packets++
 	m.stats.Bytes += int64(size)
@@ -367,23 +448,47 @@ func (m *media) onRTP(p rtpPacket, size int) {
 // The tunnel rides a reliable link, so loss only happens when a buffer
 // overflows under a burst. A frame that lost packets is dropped and the
 // stream skips to the next keyframe, which it asks for.
+//
+// A packet far behind the last one (more than maxMisorder) is no late
+// packet but a phone that numbers its packets anew. Dropping it as late,
+// as every packet after it, would leave the picture frozen with nothing to
+// say so: video and RTCP go on arriving. So when the packet after it comes
+// with the next number, the stream follows the new numbers, as RFC 3550
+// A.1 does, and treats the jump as a gap.
 func (m *media) track(p rtpPacket, now time.Time) (ok, gap bool) {
 	m.rxMu.Lock()
 	defer m.rxMu.Unlock()
 	if m.haveSeq {
 		d := p.Seq - (m.lastSeq + 1)
 		if d >= 0x8000 {
-			return false, false
-		}
-		if d != 0 {
+			behind := m.lastSeq - p.Seq
+			if behind <= maxMisorder || !m.haveBad || p.Seq != m.badSeq {
+				if behind > maxMisorder {
+					m.badSeq, m.haveBad = p.Seq+1, true
+				}
+				return false, false
+			}
+			from := m.lastSeq
+			m.haveBad = false
+			m.baseSeq, m.cycles, m.received, m.prior = uint32(p.Seq), 0, 0, lossPrior{}
+			m.mu.Lock()
+			m.stats.Resyncs++
+			m.mu.Unlock()
+			logTo(m.log.Load()).Info("iphone: the video stream's packet numbers jumped back; following them", "from", from, "to", p.Seq)
+			gap = true
+		} else if d != 0 {
 			gap = true
 			m.mu.Lock()
 			m.stats.Lost += int(d)
 			m.mu.Unlock()
-		}
-		if p.Seq < m.lastSeq {
+			traceSettle("loss", now, func() string { return fmt.Sprint(d) })
+			if p.Seq < m.lastSeq {
+				m.cycles += 1 << 16
+			}
+		} else if p.Seq < m.lastSeq {
 			m.cycles += 1 << 16
 		}
+		m.haveBad = false
 	}
 	if !m.haveSeq {
 		m.baseSeq = uint32(p.Seq)
@@ -438,9 +543,12 @@ func (m *media) finishAU() {
 		}
 	}
 	if bad {
+		now := time.Now()
 		m.mu.Lock()
 		m.stats.Dropped++
+		m.markLocked(frameMark{at: now, size: auSize(frame), lost: true})
 		m.mu.Unlock()
+		traceSettle("drop", now, func() string { return fmt.Sprintf("lost %d", auSize(frame)) })
 		m.setNeedKey(true)
 		m.requestKeyFrame()
 		return
@@ -449,9 +557,12 @@ func (m *media) finishAU() {
 		m.setConfig(codec, cfg)
 	}
 	if m.needKey && !key {
+		now := time.Now()
 		m.mu.Lock()
 		m.wire.WaitedKey++
+		m.markLocked(frameMark{at: now, size: auSize(frame), lost: true})
 		m.mu.Unlock()
+		traceSettle("drop", now, func() string { return fmt.Sprintf("nokey %d", auSize(frame)) })
 		m.requestKeyFrame()
 		return
 	}
@@ -475,10 +586,10 @@ func (m *media) finishAU() {
 		m.stats.SRDelay = time.Since(sent)
 		m.stats.SRDelaySet = true
 	}
-	m.frameLog = append(m.frameLog, frameMark{at: time.Now(), size: len(data), key: key})
-	if len(m.frameLog) > 600 {
-		m.frameLog = append(m.frameLog[:0], m.frameLog[len(m.frameLog)-300:]...)
-	}
+	now := time.Now()
+	m.lastFrame.Store(now.UnixNano())
+	m.atFrame = frameCounts{packets: m.stats.Packets, units: m.wire.Units}
+	m.markLocked(frameMark{at: now, size: len(data), key: key})
 	if key && !m.isReady && m.config == nil {
 		m.wire.KeyNoConfig++
 	}
@@ -506,7 +617,23 @@ func (m *media) finishAU() {
 			s.needKey = true
 		}
 	}
+	if g := m.grader; g != nil {
+		m.feedLocked(g, gradeUnit{seq: m.frameSeq, at: now, pts: pts, data: data, cfg: cfgData, key: key})
+	}
 	m.mu.Unlock()
+}
+
+// markLocked notes a frame in frameLog, which keeps the last 600 to 1200,
+// at 60 frames a second at least 10 s: settling looks back from the end of
+// an action's wait to liveBefore before its input. It numbers the frames in
+// a row, so that the grader finds a frame's mark by its number (m.mu held).
+func (m *media) markLocked(f frameMark) {
+	m.frameSeq++
+	f.seq = m.frameSeq
+	m.frameLog = append(m.frameLog, f)
+	if len(m.frameLog) > 1200 {
+		m.frameLog = append(m.frameLog[:0], m.frameLog[len(m.frameLog)-600:]...)
+	}
 }
 
 func (m *media) setNeedKey(v bool) {
@@ -535,10 +662,10 @@ func (m *media) setConfig(codec string, nals [][]byte) {
 		var err error
 		if codec == "hevc" && hevcType(n) == hevcSPS {
 			sps = true
-			w, h, err = hevcSPSSize(n)
+			w, h, err = video.HEVCSPSSize(n)
 		} else if codec == "h264" && n[0]&0x1f == h264SPS {
 			sps = true
-			w, h, err = h264SPSSize(n)
+			w, h, err = video.H264SPSSize(n)
 		}
 		if err != nil {
 			w, h = 0, 0
@@ -615,12 +742,17 @@ func (m *media) sendReceipt(ts uint32) {
 }
 
 // feedback sends receiver reports every second (the device sets an RTCP
-// timeout, 10 s on iOS 27, and stops the stream without them) and repeats
-// keyframe requests while someone waits for one.
+// timeout, 10 s on iOS 27, and stops the stream without them), repeats
+// keyframe requests while someone waits for one, and fails the stream when
+// that wait stalls (keyWaitLimit) or a probe finds it broken (probeTick).
 func (m *media) feedback() {
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
-	var lastRR time.Time
+	var (
+		lastRR   time.Time
+		keyWait  time.Time // since when someone waits for a key frame
+		keyWaitN int       // the packets that had come then
+	)
 	for {
 		select {
 		case <-m.done:
@@ -634,6 +766,15 @@ func (m *media) feedback() {
 			m.fail(fmt.Errorf("nothing from the phone's video stream for %v", since.Round(time.Second)))
 			return
 		}
+		waiting := m.waitingForKey()
+		if !waiting {
+			keyWait = time.Time{}
+		} else if keyWait.IsZero() {
+			keyWait, keyWaitN = time.Now(), m.snapshot().Packets
+		} else if err := m.keyStalled(keyWait, keyWaitN); err != nil {
+			m.fail(err)
+			return
+		}
 		if m.dst == nil {
 			continue
 		}
@@ -641,14 +782,51 @@ func (m *media) feedback() {
 			lastRR = time.Now()
 			m.udp.WriteTo(m.receiverReport(), m.dst)
 		}
-		if m.waitingForKey() {
+		// A stream that gives no frame after input, even when asked, broke
+		// without a sign (media_probe.go).
+		if err := m.probeTick(time.Now()); err != nil {
+			m.fail(err)
+			return
+		}
+		if waiting {
 			m.mu.Lock()
-			due := time.Since(m.lastFIR) >= 600*time.Millisecond
+			due := time.Since(m.lastFIR) >= keyRepeat
 			m.mu.Unlock()
 			if due {
 				m.requestKeyFrame()
 			}
 		}
+	}
+}
+
+// keyStalled returns why the stream stalled when someone has waited for a
+// key frame since since, once the stream showed a picture, for
+// keyWaitLimit, while the phone sent at least keyWaitPackets packets after
+// from (the count then) and the last of them within the last second: the
+// phone sends video but no key frame to start showing it from. It logs
+// what the stream counted.
+func (m *media) keyStalled(since time.Time, from int) error {
+	waited := time.Since(since)
+	if waited < keyWaitLimit || time.Since(unixTime(m.lastRTP.Load())) > time.Second {
+		return nil
+	}
+	m.mu.Lock()
+	ready, s, waitedKey := m.isReady, m.stats, m.wire.WaitedKey
+	m.mu.Unlock()
+	if !ready || s.Packets-from < keyWaitPackets {
+		return nil
+	}
+	logTo(m.log.Load()).Warn("iphone: the video stream stalled: no key frame from the phone; starting it again",
+		"waited", waited.Round(100*time.Millisecond), "packets", s.Packets-from, "requests", s.FIRs, "frames", s.Frames,
+		"key_frames", s.KeyFrames, "lost", s.Lost, "dropped", s.Dropped, "waited_key", waitedKey, "resyncs", s.Resyncs)
+	return fmt.Errorf("the video stream stalled: no key frame from the phone for %v while it sent %d packets",
+		waited.Round(time.Second), s.Packets-from)
+}
+
+// setLog has the stream log what it notices to l.
+func (m *media) setLog(l *slog.Logger) {
+	if l != nil {
+		m.log.Store(l)
 	}
 }
 
@@ -771,18 +949,44 @@ func (m *media) snapshot() mediaStats {
 	return m.stats
 }
 
-// frames returns the frames that arrived since t.
+// framesSince returns the frames that arrived since t and were passed on,
+// oldest first; not those the stream dropped.
 func (m *media) framesSince(t time.Time) []frameMark {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []frameMark
 	for i := len(m.frameLog) - 1; i >= 0 && m.frameLog[i].at.After(t); i-- {
-		out = append(out, m.frameLog[i])
+		if !m.frameLog[i].lost {
+			out = append(out, m.frameLog[i])
+		}
 	}
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
+	slices.Reverse(out)
 	return out
+}
+
+// settleView reads what settling looks at (see settleView.still), at now:
+// the frames that came since from, those the stream dropped too.
+func (m *media) settleView(now, from time.Time) settleView {
+	v := settleView{
+		now:      now,
+		lastRTP:  unixTime(m.lastRTP.Load()),
+		lastRTCP: unixTime(m.lastRTCP.Load()),
+		alive:    m.alive(),
+	}
+	m.rxMu.Lock()
+	v.needKey = m.rxNeedKey
+	m.rxMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := len(m.frameLog)
+	if i > 0 {
+		v.lastMark = m.frameLog[i-1].at
+	}
+	for i > 0 && m.frameLog[i-1].at.After(from) {
+		i--
+	}
+	v.marks = slices.Clone(m.frameLog[i:])
+	return v
 }
 
 // mediaStream is the driver.Stream a subscriber sees.
@@ -807,7 +1011,7 @@ func (st *mediaStream) Close() error {
 	return nil
 }
 
-// RequestKeyFrame asks the phone for a key frame now (an RTCP FIR, at most
+// RequestKeyFrame asks the phone for a key frame now (an RTCP PLI, at most
 // one every 500 ms). The gateway shares one stream among the mirror and
 // the recorder, so a member that needs a key frame (a viewer that fell
 // behind, a recording after a pause) asks through it: the stream itself

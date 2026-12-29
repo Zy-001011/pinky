@@ -71,7 +71,8 @@ func TestAddIPhoneTrustRecord(t *testing.T) {
 		t.Fatal("the steps do not follow the phone")
 	}
 	detail := "The iPhone trusts this computer, but Apple's device service could not replace its pairing record here."
-	ta.api.SetIPhone(d.Info.ID, driver.Info{State: driver.StateUnauthorized, Setup: driver.SetupTrustRecord, Detail: detail})
+	stuck := driver.Info{State: driver.StateUnauthorized, Setup: driver.SetupTrustRecord, Detail: detail}
+	ta.api.SetIPhone(d.Info.ID, stuck)
 	ta.waitFor(t, "the pairing record problem", func() bool {
 		tt.Frame()
 		return hasText(tt, locales.AddPhoneIPhoneTrustRecordTitle())
@@ -80,6 +81,15 @@ func TestAddIPhoneTrustRecord(t *testing.T) {
 	if hasText(tt, "tap Trust and enter its passcode") {
 		t.Errorf("the trust step still asks for a Trust that cannot help: %q", tt.Texts())
 	}
+	if hasText(tt, locales.AddPhoneIPhoneTrustRecordCopy()) {
+		t.Error("a command to copy where the detail names none, as for a virtual iPhone")
+	}
+	stuck.Detail += "\n" + driver.PairRecordFixCommand(d.Info.ID)
+	ta.api.SetIPhone(d.Info.ID, stuck)
+	ta.waitFor(t, "the link that copies the command", func() bool {
+		tt.Frame()
+		return hasText(tt, locales.AddPhoneIPhoneTrustRecordCopy())
+	})
 	if err := tt.Click(locales.AddPhoneIPhoneTrustRecordCopy()); err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +209,7 @@ func TestAddIPhoneStuck(t *testing.T) {
 	ta.api.SetIPhone(id, driver.Info{State: driver.StateNeedsSetup, Setup: driver.SetupUnlock})
 	ta.waitFor(t, "the unlock step", func() bool { tt.Frame(); return hasText(tt, "Unlock the iPhone so Pinky can finish.") })
 
-	ta.api.SetIPhone(id, driver.Info{State: driver.StateNeedsSetup, Setup: driver.SetupUpdate, OSVersion: "16.7"})
+	ta.api.SetIPhone(id, driver.Info{State: driver.StateNeedsSetup, Setup: driver.SetupUpdate, OSVersion: "15.7"})
 	ta.waitFor(t, "an old iOS", func() bool { tt.Frame(); return hasText(tt, "needs a newer iOS") })
 }
 
@@ -408,6 +418,29 @@ func TestAddIPhoneDownload(t *testing.T) {
 	}
 }
 
+func TestAddIPhoneLegacyImageDownload(t *testing.T) {
+	ta, tt := addIPhoneApp(t)
+	ta.api.ConnectIPhone()
+	ta.waitFor(t, "the phone", func() bool { tt.Frame(); return ta.add.iphone(ta.app) != nil })
+	id := ta.add.iphone(ta.app).Info.ID
+	ta.api.SetIPhone(id, driver.Info{OSVersion: "16.5.1", State: driver.StateNeedsSetup,
+		Setup: driver.SetupNoDiskImage, Detail: "No compatible iOS 16 developer disk image."})
+	ta.waitFor(t, "the iOS 16 image offer", func() bool {
+		tt.Frame()
+		return hasText(tt, "iOS 16 developer disk image")
+	})
+	if hasText(tt, "Xcode 27.0 beta 4") {
+		t.Fatalf("offered the newer personalized image for iOS 16: %q", tt.Texts())
+	}
+	if !hasText(tt, "Current Xcode does not include an iOS 16 developer disk image") || hasText(tt, locales.AddPhoneIPhoneGetXcode()) {
+		t.Fatalf("iOS 16 image guidance points to the wrong source: %q", tt.Texts())
+	}
+	if err := clickInView(tt, "Download (8 MB)"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "downloaded image", func() bool { tt.Frame(); return hasText(tt, "Preparing the iPhone…") })
+}
+
 func testAddIPhoneDownload(t *testing.T, height int) {
 	ta, _ := addIPhoneApp(t)
 	tt := mg.NewTester(ta.view, 1280, height)
@@ -477,4 +510,72 @@ func clickInView(tt *mg.Tester, s string) error {
 		tt.Frame()
 	}
 	return tt.Click(s)
+}
+
+// TestIPhoneFollowedKnownOffline follows an iPhone that was already in the
+// list but does not answer, so the plug-in step can say so instead of
+// keeping "Looking for your iPhone…".
+func TestIPhoneFollowedKnownOffline(t *testing.T) {
+	s := &addState{known: map[string]bool{"iphone-1": true}}
+	a := &app{devices: []gateway.DeviceView{{
+		Info: driver.Info{ID: "iphone-1", Platform: driver.IOS, Name: "iPhone 8", State: driver.StateOffline,
+			Detail: "The iPhone does not answer: timeout"},
+	}}}
+	d, already := s.iphoneFollowed(a)
+	if d == nil || d.Info.ID != "iphone-1" || already {
+		t.Fatalf("followed %+v already %v", d, already)
+	}
+}
+
+// TestAddIPhoneKnownOfflineShowsNoAnswer: an iPhone already listed when Add
+// phone opened, and offline, is shown with why it does not answer.
+func TestAddIPhoneKnownOfflineShowsNoAnswer(t *testing.T) {
+	ta, tt := addIPhoneApp(t)
+	ta.api.ConnectIPhone()
+	ta.waitFor(t, "the phone", func() bool { tt.Frame(); return ta.add.iphone(ta.app) != nil })
+	id := ta.add.iphone(ta.app).Info.ID
+	ta.api.SetIPhone(id, driver.Info{State: driver.StateOffline, Detail: "The iPhone does not answer: timeout"})
+	ta.sync()
+	ta.add.reset(ta.app)
+	ta.add.step = "iphone"
+	tt.Frame()
+	if !hasText(tt, locales.AddPhoneIPhoneNoAnswer("iPhone 16")) || !hasText(tt, "timeout") {
+		t.Errorf("known offline iPhone: %q", tt.Texts())
+	}
+	if hasText(tt, locales.AddPhoneLookingIPhone()) {
+		t.Errorf("still only looking: %q", tt.Texts())
+	}
+}
+
+// TestAddOlderIPhoneUsesAlreadyListedPhone: the older path follows an
+// iPhone that was already listed, and installs Pinky on that phone rather
+// than the one Xcode would pick with an empty id.
+func TestAddOlderIPhoneUsesAlreadyListedPhone(t *testing.T) {
+	ta, tt := addIPhoneApp(t)
+	ta.api.ConnectIPhone()
+	ta.waitFor(t, "the phone", func() bool { tt.Frame(); return ta.add.iphone(ta.app) != nil })
+	id := ta.add.iphone(ta.app).Info.ID
+	ta.api.SetIPhone(id, driver.Info{State: driver.StateNeedsSetup, Setup: driver.SetupInstallHelper})
+	ta.sync()
+	ta.add.reset(ta.app)
+	ta.add.step, ta.add.old = "iphone", true
+	ta.api.SetHelperInstall(true)
+	tt.Frame()
+	if !hasText(tt, "Found iPhone 16") {
+		t.Errorf("already-listed iPhone missing on the older path: %q", tt.Texts())
+	}
+	if err := tt.Click(locales.AddPhoneOlderHelper()); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click(locales.HelperInstall()); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "the install to end", func() bool { return len(ta.helper.runs) == 0 })
+	if runs := ta.api.HelperRuns(); len(runs) != 1 || runs[0].DeviceID != id {
+		t.Errorf("installs %+v, want %s", runs, id)
+	}
+	if ta.add.old || ta.add.focus != id || !ta.add.afterHelper {
+		t.Errorf("after install: old %v focus %q afterHelper %v", ta.add.old, ta.add.focus, ta.add.afterHelper)
+	}
 }

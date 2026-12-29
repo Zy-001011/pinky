@@ -6,9 +6,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/DIYgod/pinky/internal/approval"
 	"github.com/DIYgod/pinky/internal/demo"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/policy"
@@ -370,6 +372,9 @@ func TestStop(t *testing.T) {
 		t.Fatal("stop acted or left the panel open")
 	}
 	mustStatus(t, s.Observe(context.Background(), ObserveRequest{}), StatusStopped)
+	// Connecting again asks the person; their no keeps it off.
+	go denyAfterStop(t, g)
+	mustStatus(t, s.Connect(context.Background(), ConnectRequest{Task: "again"}), StatusDenied)
 	mustStatus(t, s.Connect(context.Background(), ConnectRequest{Task: "again"}), StatusStopped)
 	if tasks := g.Tasks(); len(tasks) == 0 || tasks[0].State != TaskStopped {
 		t.Fatalf("tasks after stop: %+v", tasks)
@@ -561,6 +566,36 @@ func TestBatchStopsAtApproval(t *testing.T) {
 	}
 }
 
+// The field report of 2026-11-26 (an iPad on iPadOS 26 over Wi-Fi): a
+// phone_batch tapped the Bluetooth switch, the tap left it as it was ("is
+// still on after the tap"), and the batch went on to open another app, as
+// if the switch had turned. A step whose own check says it did not take
+// stops the batch.
+func TestBatchStopsAtUnchangedSwitch(t *testing.T) {
+	ctx := context.Background()
+	g, dev := newTestGateway(t, func(o *Options) {
+		// The default preset, payments only: the switch's tap does not ask.
+		if err := o.Policy.SetPreset(policy.PresetPayments); err != nil {
+			t.Fatal(err)
+		}
+	})
+	s, _ := connect(t, g, "Bluetooth")
+	res := s.Act(ctx, Call{}, Action{Tool: "launch", App: "Settings"})
+	mustStatus(t, res, StatusSettled)
+	res = s.Batch(ctx, BatchRequest{Steps: []Action{
+		{Tool: "tap", Ref: ref(t, res, "Bluetooth")}, // the demo's Bluetooth switch does not turn
+		{Tool: "key", Key: "home"},
+	}})
+	if len(res.Steps) != 1 || res.IsError() || res.Status != StatusSettled ||
+		!strings.Contains(res.Steps[0].Message, "is still off after the tap") ||
+		!strings.HasPrefix(res.Message, "Stopped at step 1 of 2") || !strings.Contains(res.Message, "switch") {
+		t.Fatalf("batch: %d steps, status %q, %q", len(res.Steps), res.Status, res.Message)
+	}
+	if got := dev.Current(); got != "settings" {
+		t.Fatalf("on %q: the batch ran past the switch", got)
+	}
+}
+
 // waitUntil polls cond until it holds. Tests wait for what they expect to
 // happen rather than for a fixed time, which a stalled goroutine could
 // outlast; the deadline only ends a test that would fail anyway.
@@ -672,6 +707,9 @@ func TestNewAgentNeedsApproval(t *testing.T) {
 	if n.Rule != "New agent" || !strings.Contains(n.Title, "Claude Code") {
 		t.Fatalf("need %+v", n)
 	}
+	if !strings.HasSuffix(n.Detail, " for “Lunch”. If allowed, it can use all apps except blocked ones.") {
+		t.Errorf("detail %q", n.Detail)
+	}
 	g.Decide(n.ID, AllowOnce, "")
 	mustStatus(t, s.Connect(context.Background(), ConnectRequest{Call: Call{ApprovalID: res.ApprovalID}, Task: "Lunch"}), StatusSettled)
 	// Approved agents connect straight away next time.
@@ -679,6 +717,167 @@ func TestNewAgentNeedsApproval(t *testing.T) {
 	defer s2.Close()
 	s.Close()
 	mustStatus(t, s2.Connect(context.Background(), ConnectRequest{Task: "Dinner"}), StatusSettled)
+}
+
+// An agent in a chat ends its turn while its New agent card waits, and
+// comes back after the person allowed it, later than the answer is kept for
+// a call (approval.Options.Keep, ApprovalTimeout here). The Allow counts
+// from when the person gave it: the agent connects with its expired
+// approval_id or without one, nobody is asked again, and the agent stays
+// allowed after a restart.
+func TestNewAgentAllowedWhileAway(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	g, _ := newTestGateway(t, func(o *Options) {
+		o.TrustNewAgents, o.DataDir = false, dir
+		o.ApprovalTimeout, o.NewAgentTimeout, o.MaxBlock = 100*time.Millisecond, 5*time.Second, 30*time.Millisecond
+	})
+	s := g.OpenSession(agent)
+	defer s.Close()
+	res := s.Connect(ctx, ConnectRequest{Task: "Lunch"})
+	mustStatus(t, res, StatusPending)
+	for _, want := range []string{"first connection", "Repeat phone_connect with approval_id " + `"` + res.ApprovalID + `"`,
+		"returns as soon as they answer", "If you must end your turn", "call phone_connect again"} {
+		if !strings.Contains(res.Message, want) {
+			t.Errorf("the pending result lacks %q: %s", want, res.Message)
+		}
+	}
+	// NewAgentTimeout's 5 s, less the call's MaxBlock (4 s on a slow run).
+	if !strings.Contains(res.Message, "they have 5 s left") && !strings.Contains(res.Message, "they have 4 s left") {
+		t.Errorf("the pending result does not count NewAgentTimeout: %s", res.Message)
+	}
+	n := waitNeed(t, g)
+	if wait := n.Deadline.Sub(n.Created); wait != 5*time.Second {
+		t.Errorf("the card waits %v, want NewAgentTimeout", wait)
+	}
+
+	// No call waits when the person allows it.
+	if err := g.Decide(n.ID, AllowOnce, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !g.agentApproved(ctx, agent) {
+		t.Fatal("the agent is not allowed until it picks up the answer")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := g.approvals.Get(res.ApprovalID); errors.Is(err, approval.ErrExpired) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the answer was kept for a call forever")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Back with the expired approval_id, then without one in a new session.
+	mustStatus(t, s.Connect(ctx, ConnectRequest{Call: Call{ApprovalID: res.ApprovalID}, Task: "Lunch"}), StatusSettled)
+	s.Release(ctx, ReleaseRequest{})
+	s2 := g.OpenSession(agent)
+	defer s2.Close()
+	mustStatus(t, s2.Connect(ctx, ConnectRequest{Task: "Dinner"}), StatusSettled)
+	if needs := g.Needs(); len(needs) != 0 {
+		t.Fatalf("asked again: %+v", needs)
+	}
+
+	g.Flush()
+	g.Close()
+	g2, err := New(Options{DataDir: dir, DiscoverEvery: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g2.Close()
+	stored, err := g2.Agents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range stored {
+		if a.Name == agent.Name && (!a.Approved || a.Scope.Mode != ScopeEverything) {
+			t.Fatalf("stored: %+v", a)
+		}
+	}
+}
+
+// Two sessions of one new agent, such as two windows of it, each open a New
+// agent card. The person allows the agent, not the session: the answer to
+// one card also lets the other's call through, and leaves no card asking
+// about an agent already allowed. Another agent's card stays.
+func TestNewAgentAllowedInEverySession(t *testing.T) {
+	ctx := context.Background()
+	g, _ := newTestGateway(t, func(o *Options) { o.TrustNewAgents = false; o.MaxBlock = 30 * time.Millisecond })
+	s, s2 := g.OpenSession(agent), g.OpenSession(agent)
+	defer s.Close()
+	defer s2.Close()
+	other := g.OpenSession(AgentInfo{Name: "Codex"})
+	defer other.Close()
+	res := s.Connect(ctx, ConnectRequest{Task: "Lunch"})
+	mustStatus(t, res, StatusPending)
+	res2 := s2.Connect(ctx, ConnectRequest{Task: "Dinner"})
+	mustStatus(t, res2, StatusPending)
+	res3 := other.Connect(ctx, ConnectRequest{Task: "Taxi"})
+	mustStatus(t, res3, StatusPending)
+
+	// The scope picked on the card holds for both.
+	g.SetAgentScope(agent.Name, Scope{Mode: ScopeReadOnly})
+	if err := g.Decide(res.ApprovalID, AllowOnce, ""); err != nil {
+		t.Fatal(err)
+	}
+	if needs := g.Needs(); len(needs) != 1 || needs[0].ID != res3.ApprovalID {
+		t.Fatalf("after the answer these cards wait, want only the other agent's: %+v", needs)
+	}
+	mustStatus(t, s2.Connect(ctx, ConnectRequest{Call: Call{ApprovalID: res2.ApprovalID}, Task: "Dinner"}), StatusSettled)
+	if st := g.agentState(ctx, agent); !st.approved || st.scope.Mode != ScopeReadOnly {
+		t.Fatalf("the agent may do %+v, want what the person picked", st.scope)
+	}
+	if g.agentApproved(ctx, AgentInfo{Name: "Codex"}) {
+		t.Fatal("the other agent was allowed too")
+	}
+}
+
+// Denying one session's card answers that call only.
+func TestNewAgentDeniedInOneSession(t *testing.T) {
+	ctx := context.Background()
+	g, _ := newTestGateway(t, func(o *Options) { o.TrustNewAgents = false; o.MaxBlock = 30 * time.Millisecond })
+	s, s2 := g.OpenSession(agent), g.OpenSession(agent)
+	defer s.Close()
+	defer s2.Close()
+	res := s.Connect(ctx, ConnectRequest{Task: "Lunch"})
+	mustStatus(t, res, StatusPending)
+	res2 := s2.Connect(ctx, ConnectRequest{Task: "Dinner"})
+	mustStatus(t, res2, StatusPending)
+	if err := g.Decide(res.ApprovalID, Deny, ""); err != nil {
+		t.Fatal(err)
+	}
+	if needs := g.Needs(); len(needs) != 1 || needs[0].ID != res2.ApprovalID {
+		t.Fatalf("these cards wait, want the other session's: %+v", needs)
+	}
+}
+
+// The New agent card waits NewAgentTimeout, 5 minutes by default, or
+// ApprovalTimeout (pinky daemon --approval-timeout) when that is longer.
+func TestNewAgentTimeout(t *testing.T) {
+	for _, c := range []struct {
+		approval, newAgent, want time.Duration
+	}{
+		{3 * time.Second, 0, 5 * time.Minute},
+		{3 * time.Second, 3 * time.Minute, 3 * time.Minute},
+		{10 * time.Minute, 0, 10 * time.Minute},
+	} {
+		g, _ := newTestGateway(t, func(o *Options) {
+			o.TrustNewAgents, o.MaxBlock = false, 10*time.Millisecond
+			o.ApprovalTimeout, o.NewAgentTimeout = c.approval, c.newAgent
+		})
+		s := g.OpenSession(agent)
+		res := s.Connect(context.Background(), ConnectRequest{Task: "Lunch"})
+		mustStatus(t, res, StatusPending)
+		n := waitNeed(t, g)
+		if wait := n.Deadline.Sub(n.Created); wait != c.want {
+			t.Errorf("approval timeout %v, new agent timeout %v: the card waits %v, want %v", c.approval, c.newAgent, wait, c.want)
+		}
+		if left := approval.Human(c.want); !strings.Contains(res.Message, "they have "+left+" left") {
+			t.Errorf("the pending result does not say %s are left: %s", left, res.Message)
+		}
+		s.CloseNow()
+	}
 }
 
 func TestLockedPhone(t *testing.T) {
@@ -995,6 +1194,88 @@ func TestWipeHistory(t *testing.T) {
 	}
 }
 
+// TestDeleteTasks deletes one finished task from Activity: it leaves the
+// history and the recent tasks, with the screenshot only it showed; the
+// one the next task's first step shows too stays. A running task is
+// refused and keeps recording.
+func TestDeleteTasks(t *testing.T) {
+	ctx := context.Background()
+	g, _ := newTestGateway(t, func(o *Options) { o.DataDir = t.TempDir(); o.NoScreenshots = false })
+	old, _ := connect(t, g, "Old task")
+	oldID := taskID(t, g, old)
+	mustStatus(t, old.Act(ctx, Call{}, Action{Tool: "launch", App: "Dinely"}), StatusSettled)
+	g.Flush()
+	mustStatus(t, old.Act(ctx, Call{}, Action{Tool: "launch", App: "Chatter"}), StatusSettled)
+	g.Flush()
+	old.Release(ctx, ReleaseRequest{})
+	s, _ := connect(t, g, "Running task")
+	running := taskID(t, g, s)
+	mustStatus(t, s.Act(ctx, Call{}, Action{Tool: "launch", App: "Dinely"}), StatusSettled)
+	g.Flush()
+	shots := map[string]map[string]bool{} // media id: the tasks that show it
+	tasks, _ := g.History(ctx, HistoryQuery{})
+	for _, task := range tasks {
+		for _, st := range task.Steps {
+			for _, m := range []string{st.Before, st.After} {
+				if m == "" {
+					continue
+				}
+				if shots[m] == nil {
+					shots[m] = map[string]bool{}
+				}
+				shots[m][task.ID] = true
+			}
+		}
+	}
+	var only, shared []string
+	for m, by := range shots {
+		switch {
+		case by[oldID] && by[running]:
+			shared = append(shared, m)
+		case by[oldID]:
+			only = append(only, m)
+		}
+	}
+	if len(only) == 0 || len(shared) == 0 {
+		t.Fatalf("screenshots of the old task only %v, shared with the running task %v", only, shared)
+	}
+
+	if err := g.DeleteTasks(ctx, []string{oldID, running}); !errors.Is(err, ErrTaskRunning) {
+		t.Fatalf("deleting a running task: %v", err)
+	}
+	if tasks, _ := g.History(ctx, HistoryQuery{}); len(tasks) != 2 {
+		t.Fatalf("a refused delete deleted: %d tasks left", len(tasks))
+	}
+
+	if err := g.DeleteTasks(ctx, []string{oldID}); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _ = g.History(ctx, HistoryQuery{})
+	if len(tasks) != 1 || tasks[0].ID != running {
+		t.Fatalf("after delete: %+v", tasks)
+	}
+	for _, v := range g.Tasks() {
+		if v.ID == oldID {
+			t.Fatal("the deleted task is still among the recent tasks")
+		}
+	}
+	for _, m := range only {
+		if _, err := g.MediaPath(ctx, m); err == nil {
+			t.Fatalf("screenshot %s only the deleted task showed survived", m)
+		}
+	}
+	for _, m := range shared {
+		if _, err := g.MediaPath(ctx, m); err != nil {
+			t.Fatalf("screenshot %s the running task shows: %v", m, err)
+		}
+	}
+	mustStatus(t, s.Act(ctx, Call{}, Action{Tool: "key", Key: "home"}), StatusSettled)
+	tasks, _ = g.History(ctx, HistoryQuery{Search: "running"})
+	if len(tasks) != 1 || len(tasks[0].Steps) < 2 {
+		t.Fatalf("running task after delete: %+v", tasks)
+	}
+}
+
 func TestPersonInputOnPhoneTakesOver(t *testing.T) {
 	g, dev := newTestGateway(t)
 	s, first := connect(t, g, "Lunch")
@@ -1081,6 +1362,30 @@ func TestIdlePhoneLockShows(t *testing.T) {
 	}
 }
 
+// TestIdleWiFiPhoneLockSlower reads an idle phone over Wi-Fi that nobody
+// watches only every idleLockEveryWiFi: each read is a lockdown session
+// over the network (GitHub issue #96).
+func TestIdleWiFiPhoneLockSlower(t *testing.T) {
+	saved, savedWiFi := idleLockEvery, idleLockEveryWiFi
+	idleLockEvery, idleLockEveryWiFi = 10*time.Millisecond, time.Hour
+	t.Cleanup(func() { idleLockEvery, idleLockEveryWiFi = saved, savedWiFi })
+	x := newExtraDev("iphone", "iPhone 16 Pro")
+	x.conn.Store("wifi")
+	g := newExtraGateway(t, x)
+	status := func() DeviceStatus { return g.Devices()[0].Status }
+	for deadline := time.Now().Add(3 * time.Second); len(g.Devices()) == 0 || status() != DeviceIdle; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the phone did not come online")
+		}
+	}
+	time.Sleep(100 * time.Millisecond) // the first read, at once
+	x.SetLocked(true)
+	time.Sleep(300 * time.Millisecond)
+	if s := status(); s != DeviceIdle {
+		t.Fatalf("an idle phone over Wi-Fi was read again within the hour: %q", s)
+	}
+}
+
 // TestDefaultAsksBeforePaymentsOnly runs the bundled policy as it ships:
 // a message goes out without asking, a payment still asks.
 func TestDefaultAsksBeforePaymentsOnly(t *testing.T) {
@@ -1110,16 +1415,23 @@ func TestDefaultAsksBeforePaymentsOnly(t *testing.T) {
 	}
 }
 
-// notingProvider opens phones whose Type leaves a note for the agent, as
-// an iPhone does when it cannot read the field back.
-type notingProvider struct{ driver.Provider }
+// notingProvider opens phones whose Type and back key leave a note for
+// the agent, as an iPhone's Type does when it cannot read the field back.
+type notingProvider struct {
+	driver.Provider
+	opened *atomic.Pointer[notingPhone] // the phone Open returned last, when set
+}
 
 func (p notingProvider) Open(ctx context.Context, id string) (driver.Device, error) {
 	dev, err := p.Provider.Open(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return &notingPhone{Device: dev}, nil
+	np := &notingPhone{Device: dev}
+	if p.opened != nil {
+		p.opened.Store(np)
+	}
+	return np, nil
 }
 
 type notingPhone struct {
@@ -1128,11 +1440,22 @@ type notingPhone struct {
 	note string
 }
 
-func (p *notingPhone) Type(ctx context.Context, text string, opt driver.TypeOptions) error {
+func (p *notingPhone) leave(note string) {
 	p.mu.Lock()
-	p.note = "Pinky could not read the field back to check the text."
+	p.note = note
 	p.mu.Unlock()
+}
+
+func (p *notingPhone) Type(ctx context.Context, text string, opt driver.TypeOptions) error {
+	p.leave("Pinky could not read the field back to check the text.")
 	return p.Device.Type(ctx, text, opt)
+}
+
+func (p *notingPhone) Key(ctx context.Context, k driver.Key) error {
+	if k == driver.KeyBack {
+		p.leave("Back may not have reached the app.")
+	}
+	return p.Device.Key(ctx, k)
 }
 
 func (p *notingPhone) TakeInputNote() string {
@@ -1143,12 +1466,37 @@ func (p *notingPhone) TakeInputNote() string {
 	return n
 }
 
+// TestKeyNote: the driver's note about a key the phone may have dropped
+// reaches the agent with the result, and a note an earlier input left,
+// such as the person's typing, does not come with a key.
+func TestKeyNote(t *testing.T) {
+	dev := demo.NewDevice("pixel", "Pixel 9", driver.Android)
+	var opened atomic.Pointer[notingPhone]
+	g, _ := newTestGateway(t, func(o *Options) {
+		o.Providers = []driver.Provider{notingProvider{Provider: demo.NewProvider(driver.Android, dev), opened: &opened}}
+	})
+	s, _ := connect(t, g, "Chat")
+	dev.Show("chats")
+	tap(s, ref(t, s.Observe(context.Background(), ObserveRequest{}), "Sam"))
+	opened.Load().leave("Pinky could not read the field back to check the text.")
+	res := s.Act(context.Background(), Call{}, Action{Tool: "key", Key: "tab"})
+	mustStatus(t, res, StatusSettled)
+	if strings.Contains(res.Message, "could not read") {
+		t.Fatalf("an earlier note came with the key: %q", res.Message)
+	}
+	res = s.Act(context.Background(), Call{}, Action{Tool: "key", Key: "back"})
+	mustStatus(t, res, StatusSettled)
+	if !strings.Contains(res.Message, "may not have reached the app") {
+		t.Fatalf("key result: %q", res.Message)
+	}
+}
+
 // TestTypeNote: the driver's note about a Type that worked reaches the
 // agent with the settled result, and only that one.
 func TestTypeNote(t *testing.T) {
 	dev := demo.NewDevice("pixel", "Pixel 9", driver.Android)
 	g, _ := newTestGateway(t, func(o *Options) {
-		o.Providers = []driver.Provider{notingProvider{demo.NewProvider(driver.Android, dev)}}
+		o.Providers = []driver.Provider{notingProvider{Provider: demo.NewProvider(driver.Android, dev)}}
 	})
 	s, _ := connect(t, g, "Chat")
 	dev.Show("chats")

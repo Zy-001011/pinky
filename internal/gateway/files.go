@@ -129,7 +129,7 @@ func (s *Session) Files(ctx context.Context, req FilesRequest) *Result {
 	}
 	defer s.done(l)
 	g := s.g
-	ctx, cancel := mergeCtx(ctx, l.ctx)
+	ctx, cancel := g.callCtx(ctx, l)
 	defer cancel()
 	if res := g.gate(l, req.ApprovalID, action == "push"); res != nil {
 		return g.finish(l, res)
@@ -533,15 +533,17 @@ func pick(phone []driver.FileInfo, paths []string) (want []driver.FileInfo, miss
 	return want, missing
 }
 
-// localPath returns where a file of the Pinky folder goes under dir. No
-// folder on the way may be a link (which could lead out of dir); the
-// missing ones are made.
+// localPath returns where a file of the Pinky folder goes under dir. rel
+// is a listed or already cleaned name, used as it is: spaces at either end
+// belong to it. No folder on the way may be a link (which could lead out
+// of dir); the missing ones are made.
 func localPath(dir, rel string) (string, error) {
-	clean, ok := cleanRel(rel)
-	if !ok || clean == "" {
-		return "", fmt.Errorf("%q: %w", rel, driver.ErrNotFound)
+	parts := strings.Split(rel, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.Contains(part, `\`) {
+			return "", fmt.Errorf("%q: %w", rel, driver.ErrNotFound)
+		}
 	}
-	parts := strings.Split(clean, "/")
 	cur := dir
 	for _, part := range parts[:len(parts)-1] {
 		cur = filepath.Join(cur, part)
@@ -592,19 +594,45 @@ func pushOne(ctx context.Context, fsys driver.Files, dir string, f FileView) err
 	if err != nil {
 		return err
 	}
-	fi, err := os.Lstat(src)
-	if err != nil {
-		return err
-	}
-	if !fi.Mode().IsRegular() {
+	r, fi, err := openRegular(src)
+	switch {
+	case errors.Is(err, errNotRegular):
 		return fmt.Errorf("%s is not a regular file", f.Path)
-	}
-	r, err := os.Open(src)
-	if err != nil {
+	case errors.Is(err, errFileChanged):
+		return fmt.Errorf("%s changed while it was being opened", f.Path)
+	case err != nil:
 		return err
 	}
 	defer r.Close()
 	return fsys.Push(ctx, f.Path, io.LimitReader(r, fi.Size()), fi.Size(), fi.ModTime())
+}
+
+var (
+	errNotRegular  = errors.New("not a regular file")
+	errFileChanged = errors.New("the file changed")
+)
+
+// openRegular opens p when it is a regular file, not a link to one, and
+// checks that the file it opened is the one it checked: a path swapped for
+// a link between the two is refused.
+func openRegular(p string) (*os.File, os.FileInfo, error) {
+	li, err := os.Lstat(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !li.Mode().IsRegular() {
+		return nil, nil, errNotRegular
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(li, fi) {
+		f.Close()
+		return nil, nil, errFileChanged
+	}
+	return f, fi, nil
 }
 
 func dirs(fs []driver.FileInfo) int {

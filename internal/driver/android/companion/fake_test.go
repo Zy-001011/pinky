@@ -32,16 +32,41 @@ type fakePhone struct {
 	// rewrite simulates Android persisting the list again in its own form
 	// while the service is on.
 	rewrite func(string) string
+	// ignoreWrites takes `settings put` and `settings delete` without an
+	// error and changes nothing, as vivo's OriginOS 6 does with
+	// enabled_accessibility_services (issue #94).
+	ignoreWrites bool
+	// userLocked reports RUNNING_LOCKED for `am get-started-user-state 0`,
+	// as an FBE phone does after a reboot before its first unlock;
+	// userUnlocking reports RUNNING_UNLOCKING, as it does for a moment once
+	// the PIN went in.
+	userLocked, userUnlocking bool
+	// deaf closes every connection at once, even while Pinky's service is
+	// listed: a service that never starts.
+	deaf bool
 	// dropAfter closes a connection after that many requests on it.
 	dropAfter int
 	setText   func(req map[string]any) (any, *Error)
-	apkSum    string // sha256 of the installed APK
+	input     func(req map[string]any) *Error // gesture and global; nil answers ok
+	apkSum    string                          // sha256 of the installed APK
 	// probe is what the phone shows when the client asks why the service
 	// did not answer (probeCmd); "" fails the command.
 	probe  string
 	conns  []net.Conn
 	events chan string
+	// claim answers claim; nil gives the claim. An error with code
+	// fakeHangUp closes the connection instead of answering.
+	claim func(req map[string]any) (any, *Error)
+	// overlay answers overlay_display and launch; nil answers ok with
+	// nothing.
+	overlay func(req map[string]any) (any, *Error)
+	// tree answers tree; nil answers sampleTree.
+	tree *Tree
 }
+
+// fakeHangUp, as the code of an answer's error, makes the fake phone close
+// the connection without replying.
+const fakeHangUp = "fake_hang_up"
 
 func newFakePhone(t *testing.T) *fakePhone {
 	t.Helper()
@@ -74,7 +99,10 @@ func (p *fakePhone) serve() {
 		if err != nil {
 			return
 		}
-		if !p.on() {
+		p.mu.Lock()
+		deaf := p.deaf
+		p.mu.Unlock()
+		if !p.on() || deaf {
 			c.Close()
 			continue
 		}
@@ -87,6 +115,13 @@ func (p *fakePhone) serve() {
 
 func (p *fakePhone) handle(c net.Conn) {
 	defer c.Close()
+	var wmu sync.Mutex
+	write := func(b []byte) error {
+		wmu.Lock()
+		defer wmu.Unlock()
+		_, err := c.Write(append(b, '\n'))
+		return err
+	}
 	rd := bufio.NewReader(c)
 	n := 0
 	for {
@@ -104,6 +139,9 @@ func (p *fakePhone) handle(c net.Conn) {
 		drop := p.dropAfter
 		p.mu.Unlock()
 		result, perr := p.answer(req)
+		if perr != nil && perr.Code == fakeHangUp {
+			return
+		}
 		resp := map[string]any{"id": req["id"], "ok": perr == nil}
 		if perr != nil {
 			resp["error"] = perr
@@ -111,16 +149,21 @@ func (p *fakePhone) handle(c net.Conn) {
 			resp["result"] = result
 		}
 		b, _ := json.Marshal(resp)
-		if _, err := c.Write(append(b, '\n')); err != nil {
+		if write(b) != nil {
 			return
 		}
 		if req["cmd"] == "events" {
-			for ev := range p.events {
-				if _, err := c.Write([]byte(ev + "\n")); err != nil {
-					return
+			// Events go out while the connection takes more requests,
+			// as the app's do; closing p.events ends the connection.
+			go func() {
+				for ev := range p.events {
+					if write([]byte(ev)) != nil {
+						return
+					}
 				}
-			}
-			return
+				c.Close()
+			}()
+			continue
 		}
 		n++
 		if drop > 0 && n >= drop {
@@ -137,6 +180,9 @@ func (p *fakePhone) answer(req map[string]any) (any, *Error) {
 		p.mu.Unlock()
 		return map[string]any{"protocol": 1, "version": "0.1.0", "sdk": 29, "time": time.Now().Add(skew).UnixMilli(), "displays": []int{0}}, nil
 	case "tree":
+		if p.tree != nil {
+			return p.tree, nil
+		}
 		return json.RawMessage(sampleTree), nil
 	case "set_text":
 		if p.setText != nil {
@@ -147,8 +193,31 @@ func (p *fakePhone) answer(req map[string]any) (any, *Error) {
 		return map[string]any{"settled": true, "waited_ms": 300}, nil
 	case "config":
 		return map[string]any{}, nil
+	case "gesture", "global":
+		if p.input != nil {
+			if err := p.input(req); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"took_ms": 12}, nil
 	case "events":
 		return map[string]any{"kinds": req["kinds"]}, nil
+	case "overlay_display", "launch":
+		p.mu.Lock()
+		overlay := p.overlay
+		p.mu.Unlock()
+		if overlay != nil {
+			return overlay(req)
+		}
+		return map[string]any{}, nil
+	case "claim":
+		p.mu.Lock()
+		claim := p.claim
+		p.mu.Unlock()
+		if claim != nil {
+			return claim(req)
+		}
+		return map[string]any{"by": req["by"], "task": req["task"]}, nil
 	}
 	return nil, &Error{Code: "unknown_command", Message: fmt.Sprint(req["cmd"])}
 }
@@ -172,6 +241,14 @@ func (p *fakePhone) Shell(_ context.Context, cmd string) (string, error) {
 	p.shell = append(p.shell, cmd)
 	f := strings.Fields(cmd)
 	switch {
+	case cmd == UserStateCmd:
+		switch {
+		case p.userLocked:
+			return "[UserState: id=0, state=RUNNING_LOCKED, lastState=BOOTING, switching=false]\n", nil
+		case p.userUnlocking:
+			return "[UserState: id=0, state=RUNNING_UNLOCKING, lastState=RUNNING_LOCKED, switching=false]\n", nil
+		}
+		return "[UserState: id=0, state=RUNNING_UNLOCKED, lastState=RUNNING_UNLOCKING, switching=false]\n", nil
 	case len(f) == 4 && f[0] == "settings" && f[1] == "get" && f[2] == "secure":
 		v, ok := p.settings[f[3]]
 		if !ok {
@@ -184,12 +261,18 @@ func (p *fakePhone) Shell(_ context.Context, cmd string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if p.ignoreWrites {
+			return "", nil
+		}
 		if p.rewrite != nil {
 			v = p.rewrite(v)
 		}
 		p.settings[f[3]] = v
 		return "", nil
 	case len(f) == 4 && f[0] == "settings" && f[1] == "delete" && f[2] == "secure":
+		if p.ignoreWrites {
+			return "", nil
+		}
 		delete(p.settings, f[3])
 		return "Deleted 1 rows\n", nil
 	case len(f) == 3 && f[0] == "pm" && f[1] == "path":

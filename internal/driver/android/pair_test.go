@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,10 +37,12 @@ type fakeADB struct {
 	pairs         int
 	autoSerial    string            // a serial the server adds by itself after pairing
 	props         map[string]string // getprop output by serial; none fails the shell
+	mute          bool              // a phone the server connects does not answer getprop: its shell fails
 	connectOK     map[string]bool   // addresses host:connect reaches; nil: all
 	quitOnConnect bool              // the server crashes on host:connect, as platform-tools 37 can
 	slowDevices   time.Duration     // how long host:devices-l takes, as on a busy computer
 	connectsOff   bool              // a phone host:connect reaches stays offline
+	asksAllow     bool              // a phone host:connect reaches asks the person to allow this computer (allow)
 	noRoute       bool              // the server cannot reach the network: host:connect and host:pair get no route
 	failConnects  int               // the next host:connects fail, as a TLS handshake that failed
 
@@ -86,6 +89,24 @@ func startFakeADB(t *testing.T) *fakeADB {
 
 func (f *fakeADB) config() Config {
 	return Config{Client: &adb.Client{Addr: f.ln.Addr().String()}, Browser: f, Logf: f.t.Logf}
+}
+
+// pixelProps is what a phone the server connects answers propsCommand
+// with: a Pixel 9 whose shell reads no serial, so that it is known by the
+// serial in its connection's name, or by its address.
+const pixelProps = "Pixel 9\n14\n34\nnull\n\npinky-boot=\npinky-booted=1\n"
+
+// answers has the phone at a connection the server just made answer
+// propsCommand, unless the test set what it answers or it is mute. The
+// caller holds f.mu.
+func (f *fakeADB) answers(serial string) {
+	if _, ok := f.props[serial]; ok || f.mute {
+		return
+	}
+	if f.props == nil {
+		f.props = map[string]string{}
+	}
+	f.props[serial] = pixelProps
 }
 
 func (f *fakeADB) set(fn func(f *fakeADB)) {
@@ -181,6 +202,7 @@ func (f *fakeADB) handle(c net.Conn) {
 		io.WriteString(c, "OKAY")
 		if f.autoSerial != "" {
 			f.devices = append(f.devices, f.autoSerial+"\tdevice product:x model:Pixel_9 device:x transport_id:7")
+			f.answers(f.autoSerial)
 		}
 		if f.guid == "" {
 			reply("Successfully paired to " + addr)
@@ -216,10 +238,22 @@ func (f *fakeADB) handle(c net.Conn) {
 			reply("failed to connect to '" + addr + "': Connection refused")
 			return
 		}
+		if f.asksAllow {
+			// As platform-tools 37: the connection stays, and is there
+			// already the next time.
+			if line := addr + "\tunauthorized transport_id:8"; !slices.Contains(f.devices, line) {
+				f.devices = append(f.devices, line)
+				reply("failed to authenticate to " + addr)
+				return
+			}
+			reply("already connected to " + addr)
+			return
+		}
 		if f.connectsOff {
 			f.devices = append(f.devices, addr+"\toffline transport_id:8")
 		} else {
 			f.devices = append(f.devices, addr+"\tdevice product:x model:Pixel_9 device:x transport_id:8")
+			f.answers(addr)
 		}
 		reply("connected to " + addr)
 	case strings.HasPrefix(req, "host:disconnect:"):
@@ -323,9 +357,9 @@ func TestQRPairing(t *testing.T) {
 	}
 	// The server lists the phone, so it is connected by its service name,
 	// which is the serial the server's own auto-connect gives it. (This
-	// phone's shell reads no properties, so the serial is its id.)
+	// phone's shell reads no serial, so its id is the one in that name.)
 	const named = "adb-R5CN20ABC-x1y2z3._adb-tls-connect._tcp"
-	if info.ID != named || info.Connection != "wifi" || info.State != driver.StateOnline {
+	if info.ID != "R5CN20ABC" || info.Connection != "wifi" || info.State != driver.StateOnline {
 		t.Errorf("Wait = %+v", info)
 	}
 	f.mu.Lock()
@@ -524,7 +558,7 @@ func TestPairWithCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.ID != "adb-R5CN20ABC-x1y2z3._adb-tls-connect._tcp" || info.Connection != "wifi" {
+	if info.ID != "R5CN20ABC" || info.Connection != "wifi" {
 		t.Errorf("PairWithCode = %+v", info)
 	}
 	f.mu.Lock()
@@ -647,6 +681,54 @@ func TestPairWaitEndsInRequest(t *testing.T) {
 	stop()
 	if _, err := p.ConnectWiFi(gone, "192.168.1.42:41000"); errors.Is(err, driver.ErrOffline) {
 		t.Errorf("ConnectWiFi after the person left = %v", err)
+	}
+}
+
+// allow is the person tapping Allow on the phone at addr, which comes
+// online on the connection it has.
+func (f *fakeADB) allow(addr string) {
+	f.set(func(f *fakeADB) {
+		f.asksAllow = false
+		for i, line := range f.devices {
+			if strings.HasPrefix(line, addr+"\t") {
+				f.devices[i] = addr + "\tdevice product:x model:Pixel_9 device:x transport_id:8"
+				f.answers(addr)
+			}
+		}
+	})
+}
+
+// TestConnectWiFiWaitsForAllow: a phone that does not know this computer
+// asks the person to allow it, and the adb server says at once that it
+// failed to authenticate, while the connection waits for the answer.
+// ConnectWiFi waits too, and says that the phone did not come online only
+// when nobody allowed it in time.
+func TestConnectWiFiWaitsForAllow(t *testing.T) {
+	const addr = "192.168.1.42:5555"
+	f, p := newFakeADB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f.set(func(f *fakeADB) { f.asksAllow = true })
+	tap := time.AfterFunc(500*time.Millisecond, func() { f.allow(addr) })
+	defer tap.Stop()
+	info, err := p.ConnectWiFi(ctx, addr)
+	if err != nil || info.State != driver.StateOnline {
+		t.Fatalf("ConnectWiFi = %+v, %v", info, err)
+	}
+	if got := f.connected(); len(got) != 1 {
+		t.Errorf("connected %q, want once", got)
+	}
+
+	old := connectTimeout
+	connectTimeout = time.Second
+	defer func() { connectTimeout = old }()
+	f.set(func(f *fakeADB) { f.asksAllow, f.devices = true, nil })
+	start := time.Now()
+	if _, err := p.ConnectWiFi(ctx, addr); !errors.Is(err, driver.ErrOffline) {
+		t.Errorf("ConnectWiFi, not allowed = %v", err)
+	}
+	if d := time.Since(start); d < connectTimeout/2 {
+		t.Errorf("gave up after %v, before the person could allow it", d)
 	}
 }
 

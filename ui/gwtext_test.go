@@ -19,6 +19,11 @@ var gatewaySteps = []string{
 	"Long-pressed “Photo”",
 	"Tapped at 540,1200",
 	"Tapped",
+	"Double-tapped “Photo”",
+	"Double-tapped at 603,2600",
+	"Triple-tapped “Photo”",
+	"Triple-tapped at 603,2600",
+	"Waiting for you: Double-tapped “Like”",
 	"Typed “no cilantro”",
 	"Typed “no cilantro” into “Note”",
 	"Typed “chicken rice” and submitted",
@@ -46,6 +51,14 @@ var gatewaySteps = []string{
 	"Asked you: “Is 3pm fine?”",
 	"Asked you to take over: Sign in to Dinely",
 	"Unlocked from the computer",
+	"Unlocked without asking (until 18:30)",
+	"Unlocked without asking (until 2026-11-27 09:30)",
+	"Unlocking without asking failed: the phone did not accept the saved PIN. Unlock without asking has ended",
+	"Unlocking without asking failed: Pinky could not get to the passcode screen and entered nothing. Unlock without asking has ended",
+	"Unlocking without asking failed. Unlock without asking has ended",
+	"Did not unlock without asking: the phone has not been unlocked since it restarted, and that first unlock is yours",
+	"Unlocked the phone, which asks for no PIN",
+	"Could not unlock the phone without a PIN, so nothing was entered",
 	"Listed the phone's Pinky folder (3 files)",
 	"Copied 2 files from the phone: a.txt, b.png",
 	"Copied 7 files to the phone: a, b, c, d, e, and 2 more",
@@ -60,17 +73,25 @@ var gatewaySteps = []string{
 	"Uninstalled “Dinely”",
 	"Stopped “Dinely”",
 	"Waiting for you: Install “Dinely” 1.3 (14) on Pixel 9",
-	"Blocked by “Pinky's own apps”: uninstall “Pinky Companion”",
+	"Blocked by “Pinky's own apps”: uninstall “Pinky”",
 	"Failed: install from “base.apk” and 1 more file",
 	"Read 120 log lines of Example",
 	"Read 1 crash report of Example",
 	"Waiting for you: Read the logs of Example",
 	"Blocked by “Finance apps”: read the logs of Northbank",
+	"Read 12 network requests of Pixel 9",
+	"Read 1 network request of Pixel 9",
+	"Read network request 104 of Pixel 9",
+	"Waiting for you: Read the network traffic of Pixel 9",
+	"Waiting for you: Read the network traffic of Pixel 9 with request and response bodies",
+	"Waiting for you: Read the request and response bodies in the network traffic of Pixel 9",
+	"Blocked by “Network traffic”: read the network traffic of Pixel 9",
 	"Added 1 chicken rice bowl", // the fake's own words
 	"Set the screen's rotation to landscape",
 	"Opened Settings in ja-JP",
 	"Put the appearance back to light",
 	"Stopped the simulated location",
+	"You quoted Pinky's reply",
 }
 
 func TestGatewayWordsInEnglish(t *testing.T) {
@@ -119,45 +140,63 @@ func TestGatewayWordsInChinese(t *testing.T) {
 		"Pressed forward delete":                      zh.GwDidPress(zh.GwKeyForwardDelete()),
 		"Opened Messages":                             zh.GwDidOpen("Messages"),
 		"Opened “https://example.com/menu” in Safari": zh.GwDidOpenLink("https://example.com/menu", "Safari"),
-		"Waiting for you: Opened “dinely://order/42” in Dinely":                      zh.GwStepWaiting(zh.GwDoOpenLink("dinely://order/42", "Dinely")),
-		"Blocked by “Unsafe links”: Opened “javascript:x” in Chrome":                 zh.GwStepBlocked(zh.RuleUnsafeLinks(), zh.GwDoOpenLink("javascript:x", "Chrome")),
-		"Waiting for you: Tapped “Send SMS”":                                         zh.GwStepWaiting(zh.GwDoTap("Send SMS")),
-		"Blocked by “Payments”: Tapped “Pay”":                                        zh.GwStepBlocked(zh.RulePayments(), zh.GwDoTap("Pay")),
-		"Outside the scope: Opened Northbank":                                        zh.GwStepOutside(zh.GwDoOpen("Northbank")),
-		"Failed: Tapped “Pay”":                                                       zh.GwStepFailed(zh.GwDoTap("Pay")),
+		"Waiting for you: Opened “dinely://order/42” in Dinely":      zh.GwStepWaiting(zh.GwDoOpenLink("dinely://order/42", "Dinely")),
+		"Blocked by “Unsafe links”: Opened “javascript:x” in Chrome": zh.GwStepBlocked(zh.RuleUnsafeLinks(), zh.GwDoOpenLink("javascript:x", "Chrome")),
+		"Waiting for you: Tapped “Send SMS”":                         zh.GwStepWaiting(zh.GwDoTap("Send SMS")),
+		"Blocked by “Payments”: Tapped “Pay”":                        zh.GwStepBlocked(zh.RulePayments(), zh.GwDoTap("Pay")),
+		"Outside the scope: Opened Northbank":                        zh.GwStepOutside(zh.GwDoOpen("Northbank")),
+		"Failed: Tapped “Pay”":                                       zh.GwStepFailed(zh.GwDoTap("Pay")),
+		// Passwords and the keys of a hidden passcode keypad, masked.
+		"Typed “••••••” into “Password”":                                             zh.GwDidTypeInto("••••••", "Password"),
+		"Blocked by “credentials”: Typed “••••••” into “Password”":                   zh.GwStepBlocked(zh.RuleCredentials(), zh.GwDoTypeInto("••••••", "Password")),
+		"Waiting for you: Typed “••••••” into “Verification code”":                   zh.GwStepWaiting(zh.GwDoTypeInto("••••••", "Verification code")),
+		"Blocked by “credentials”: Tapped “•”":                                       zh.GwStepBlocked(zh.RuleCredentials(), zh.GwDoTap("•")),
 		"Connected to Pixel 9 for “Reorder lunch”":                                   zh.GwStepConnected("Pixel 9", "Reorder lunch"),
 		"Connected to Pixel 9 for “Check the balance”, read only":                    zh.GwStepConnectedReadOnly(zh.GwStepConnected("Pixel 9", "Check the balance")),
 		"Connected to Pixel 9 for “Tidy the home screen”, on the phone's own screen": zh.GwStepConnectedOwnScreen(zh.GwStepConnected("Pixel 9", "Tidy the home screen")),
-		"Finished: done":                                           zh.GwStepFinished(zh.GwOutcomeDone()),
-		"Waited for “Order placed”":                                zh.GwStepWaited("Order placed"),
-		"Asked you: “Is 3pm fine?”":                                zh.GwStepAskedYou("“Is 3pm fine?”"),
-		"Asked you to take over: Sign in to Dinely":                zh.GwStepAskedTakeOver("Sign in to Dinely"),
-		"Unlocked from the computer":                               zh.GwStepUnlocked(),
-		"Listed the phone's Pinky folder (3 files)":                zh.GwStepListedFolder("3"),
-		"Copied 2 files from the phone: a.txt, b.png":              zh.GwStepCopiedFrom("2", zh.GwFilesList("a.txt"+zh.ListSeparator()+"b.png")),
-		"Blocked by “Read-only”: copy to the phone":                zh.GwStepBlocked(zh.RuleReadOnly(), zh.GwDoCopyToPhone()),
-		"Failed: list the phone's Pinky folder":                    zh.GwStepFailed(zh.GwDoListFolder()),
-		"Received “Pictures/cat.png” (1.2 MB) from the agent":      zh.GwStepReceivedFile("Pictures/cat.png", "1.2 MB"),
-		"Blocked by “Read-only”: receive “cat.png” from the agent": zh.GwStepBlocked(zh.RuleReadOnly(), zh.GwDoReceiveFile("cat.png")),
-		"Failed: receive “cat.png” from the agent":                 zh.GwStepFailed(zh.GwDoReceiveFile("cat.png")),
-		"Saved a screenshot as “bugs/onboarding-1.png”":            zh.GwStepSavedScreenshot("bugs/onboarding-1.png"),
-		"Saved the task's report for the agent":                    zh.GwStepSavedReport(),
-		"Added 1 chicken rice bowl":                                "Added 1 chicken rice bowl",
-		"Zoomed in on “Map”":                                       zh.GwDidZoomInOn("Map"),
-		"Zoomed out":                                               zh.GwDidZoomOut(),
-		"Turned with two fingers":                                  zh.GwDidTurn(),
-		"Turned “Photo” with two fingers":                          zh.GwDidTurnOn("Photo"),
-		"Dragged “Maps”":                                           zh.GwDidDrag("Maps"),
-		"Dragged from 200,2000 to 1070,1200":                       zh.GwDidDragFromTo("200", "2000", "1070", "1200"),
-		"Waiting for you: Dragged “Maps”":                          zh.GwStepWaiting(zh.GwDoDrag("Maps")),
-		"Failed: Dragged":                                          zh.GwStepFailed(zh.GwDoDragBare()),
-		"Blocked by “Payments”: Dragged from 1,2 to 3,4":           zh.GwStepBlocked(zh.RulePayments(), zh.GwDoDragFromTo("1", "2", "3", "4")),
-		"Read 120 log lines of Example":                            zh.GwStepReadLogLines("120", "Example"),
-		"Read 1 crash report of Example":                           zh.GwStepReadCrashes("1", "Example"),
-		"Waiting for you: Read the logs of Example":                zh.GwStepWaiting(zh.GwDoReadLogs("Example")),
-		"Blocked by “Finance apps”: read the logs of Northbank":    zh.GwStepBlocked(zh.RuleFinanceApps(), zh.GwDoReadLogs("Northbank")),
-		"You allowed: Read the logs of Example":                    zh.GwStepYouAllowed(zh.GwDoReadLogs("Example")),
-		"Copied 7 files to the phone: a, b, and 2 more":            zh.GwStepCopiedTo("7", zh.GwFilesList("a"+zh.ListSeparator()+"b"+zh.ListSeparator()+zh.GwFilesMore("2"))),
+		"Finished: done":                                                   zh.GwStepFinished(zh.GwOutcomeDone()),
+		"Waited for “Order placed”":                                        zh.GwStepWaited("Order placed"),
+		"Asked you: “Is 3pm fine?”":                                        zh.GwStepAskedYou("“Is 3pm fine?”"),
+		"Asked you to take over: Sign in to Dinely":                        zh.GwStepAskedTakeOver("Sign in to Dinely"),
+		"Unlocked from the computer":                                       zh.GwStepUnlocked(),
+		"Unlocked the phone, which asks for no PIN":                        zh.GwStepUnlockedOpen(),
+		"Could not unlock the phone without a PIN, so nothing was entered": zh.GwStepUnlockOpenFailed(),
+		"Unlocked without asking (until 18:30)":                            zh.GwStepUnlockedWindow("18:30"),
+		"Unlocked without asking (until 2026-11-27 09:30)":                 zh.GwStepUnlockedWindow("2026-11-27 09:30"),
+		"Unlocking without asking failed: the phone did not accept the saved PIN. Unlock without asking has ended":                         zh.GwStepUnlockWindowWrongPIN(),
+		"Unlocking without asking failed: Pinky could not get to the passcode screen and entered nothing. Unlock without asking has ended": zh.GwStepUnlockWindowNoPad(),
+		"Unlocking without asking failed. Unlock without asking has ended":                                                                 zh.GwStepUnlockWindowFailed(),
+		"Did not unlock without asking: the phone has not been unlocked since it restarted, and that first unlock is yours":                zh.GwStepUnlockWindowRestarted(),
+		"Listed the phone's Pinky folder (3 files)":                                                                                        zh.GwStepListedFolder("3"),
+		"Copied 2 files from the phone: a.txt, b.png":                                                                                      zh.GwStepCopiedFrom("2", zh.GwFilesList("a.txt"+zh.ListSeparator()+"b.png")),
+		"Blocked by “Read-only”: copy to the phone":                                                                                        zh.GwStepBlocked(zh.RuleReadOnly(), zh.GwDoCopyToPhone()),
+		"Failed: list the phone's Pinky folder":                                                                                            zh.GwStepFailed(zh.GwDoListFolder()),
+		"Received “Pictures/cat.png” (1.2 MB) from the agent":                                                                              zh.GwStepReceivedFile("Pictures/cat.png", "1.2 MB"),
+		"Blocked by “Read-only”: receive “cat.png” from the agent":                                                                         zh.GwStepBlocked(zh.RuleReadOnly(), zh.GwDoReceiveFile("cat.png")),
+		"Failed: receive “cat.png” from the agent":                                                                                         zh.GwStepFailed(zh.GwDoReceiveFile("cat.png")),
+		"Saved a screenshot as “bugs/onboarding-1.png”":                                                                                    zh.GwStepSavedScreenshot("bugs/onboarding-1.png"),
+		"Saved the task's report for the agent":                                                                                            zh.GwStepSavedReport(),
+		"Added 1 chicken rice bowl":                                                                                                        "Added 1 chicken rice bowl",
+		"Zoomed in on “Map”":                                                                                                               zh.GwDidZoomInOn("Map"),
+		"Zoomed out":                                                                                                                       zh.GwDidZoomOut(),
+		"Turned with two fingers":                                                                                                          zh.GwDidTurn(),
+		"Turned “Photo” with two fingers":                                                                                                  zh.GwDidTurnOn("Photo"),
+		"Dragged “Maps”":                                                                                                                   zh.GwDidDrag("Maps"),
+		"Dragged from 200,2000 to 1070,1200":                                                                                               zh.GwDidDragFromTo("200", "2000", "1070", "1200"),
+		"Waiting for you: Dragged “Maps”":                                                                                                  zh.GwStepWaiting(zh.GwDoDrag("Maps")),
+		"Failed: Dragged":                                                                                                                  zh.GwStepFailed(zh.GwDoDragBare()),
+		"Blocked by “Payments”: Dragged from 1,2 to 3,4":                                                                                   zh.GwStepBlocked(zh.RulePayments(), zh.GwDoDragFromTo("1", "2", "3", "4")),
+		"Read 120 log lines of Example":                                                                                                    zh.GwStepReadLogLines("120", "Example"),
+		"Read 1 crash report of Example":                                                                                                   zh.GwStepReadCrashes("1", "Example"),
+		"Waiting for you: Read the logs of Example":                                                                                        zh.GwStepWaiting(zh.GwDoReadLogs("Example")),
+		"Blocked by “Finance apps”: read the logs of Northbank":                                                                            zh.GwStepBlocked(zh.RuleFinanceApps(), zh.GwDoReadLogs("Northbank")),
+		"You allowed: Read the logs of Example":                                                                                            zh.GwStepYouAllowed(zh.GwDoReadLogs("Example")),
+		"Read 12 network requests of Pixel 9":                                                                                              zh.GwStepReadTraffic("12", "Pixel 9"),
+		"Read network request 104 of Pixel 9":                                                                                              zh.GwStepReadTrafficOne("104", "Pixel 9"),
+		"Waiting for you: Read the network traffic of Pixel 9":                                                                             zh.GwStepWaiting(zh.GwDoReadTraffic("Pixel 9")),
+		"Waiting for you: Read the request and response bodies in the network traffic of Pixel 9":                                          zh.GwStepWaiting(zh.GwDoReadTrafficBodies("Pixel 9")),
+		"Blocked by “Network traffic”: read the network traffic of Pixel 9":                                                                zh.GwStepBlocked(zh.RuleNetworkTraffic(), zh.GwDoReadTraffic("Pixel 9")),
+		"Copied 7 files to the phone: a, b, and 2 more":                                                                                    zh.GwStepCopiedTo("7", zh.GwFilesList("a"+zh.ListSeparator()+"b"+zh.ListSeparator()+zh.GwFilesMore("2"))),
 
 		// The Recordings card and its export.
 		"Saved the task's report and screen recording for the agent":                zh.GwStepSavedReportVideo(),
@@ -173,12 +212,20 @@ func TestGatewayWordsInChinese(t *testing.T) {
 		"Waiting for you: Update “Dinely” on Pixel 9":                               zh.GwStepWaiting(zh.GwDoOnPhone(zh.GwDoUpdateAppBare("Dinely"), "Pixel 9")),
 		"Waiting for you: Uninstall “Dinely” from Pixel 9":                          zh.GwStepWaiting(zh.GwDoFromPhone(zh.GwDoUninstallApp("Dinely"), "Pixel 9")),
 		"Blocked by “Finance apps”: stop “Northbank”":                               zh.GwStepBlocked(zh.RuleFinanceApps(), zh.GwDoStopApp("Northbank")),
-		"Blocked by “Pinky's own apps”: uninstall “Pinky Companion”":                zh.GwStepBlocked(zh.RulePinkyApps(), zh.GwDoUninstallApp("Pinky Companion")),
+		"Blocked by “Pinky's own apps”: uninstall “Pinky”":                          zh.GwStepBlocked(zh.RulePinkyApps(), zh.GwDoUninstallApp("Pinky")),
 		"Blocked by “System apps”: stop “Settings”":                                 zh.GwStepBlocked(zh.RuleSystemApps(), zh.GwDoStopApp("Settings")),
 		"Outside the scope: update “Dinely” to 1.4 (15)":                            zh.GwStepOutside(zh.GwDoUpdateApp("Dinely", "1.4 (15)")),
 		"Failed: install “Dinely”":                                                  zh.GwStepFailed(zh.GwDoInstallAppBare("Dinely")),
 		"Failed: install from “base.apk” and 1 more file":                           zh.GwStepFailed(zh.GwDoInstallFrom(zh.GwAppFilesMore("base.apk", "1"))),
 		"Waiting for you: Stop “Dinely” on Pixel 9":                                 zh.GwStepWaiting(zh.GwDoOnPhone(zh.GwDoStopApp("Dinely"), "Pixel 9")),
+
+		"Double-tapped “Photo”":                 zh.GwDidDoubleTap("Photo"),
+		"Double-tapped at 603,2600":             zh.GwDidDoubleTapAt("603", "2600"),
+		"Double-tapped":                         zh.GwDidDoubleTapBare(),
+		"Triple-tapped “Photo”":                 zh.GwDidTripleTap("Photo"),
+		"Triple-tapped at 603,2600":             zh.GwDidTripleTapAt("603", "2600"),
+		"Triple-tapped":                         zh.GwDidTripleTapBare(),
+		"Waiting for you: Double-tapped “Like”": zh.GwStepWaiting(zh.GwDoDoubleTap("Like")),
 	}
 	for in, out := range want {
 		if got := stepText(in); got != out {
@@ -196,10 +243,13 @@ func TestGatewayWordsInChinese(t *testing.T) {
 		"Open Northbank?":                            zh.GwAskOpen("Northbank"),
 		"Change “Wi-Fi”?":                            zh.GwAskChange("Wi-Fi"),
 		"Tap “Delete”?":                              zh.GwAskTap("Delete"),
+		"Double-tap “Like”?":                         zh.GwAskDoubleTap("Like"),
+		"Triple-tap “Like”?":                         zh.GwAskTripleTap("Like"),
 		"Type into “Message”?":                       zh.GwAskTypeInto("Message"),
 		"Press enter in “Message”?":                  zh.GwAskPressIn(zh.GwKeyEnter(), "Message"),
 		"Tapped at 540,1200?":                        zh.GwAskQuestion(zh.GwDoTapAt("540", "1200")),
 		"Let Codex use your phones?":                 zh.GwAskAgent("Codex"),
+		"Let Codex use Pixel 9 again?":               zh.GwAskAgentAgain("Codex", "Pixel 9"),
 		"Copy “ticket.pdf” to Pixel 9?":              zh.GwAskQuestion(zh.GwDoCopyFile("ticket.pdf", "Pixel 9")),
 		"Copy 3 files to Pixel 9?":                   zh.GwAskQuestion(zh.GwDoCopyFiles("3", "Pixel 9")),
 		"Zoomed out on “Map”?":                       zh.GwAskQuestion(zh.GwDoZoomOutOn("Map")),
@@ -211,7 +261,10 @@ func TestGatewayWordsInChinese(t *testing.T) {
 		"Uninstall “Dinely” from Pixel 9?":           zh.GwAskQuestion(zh.GwDoFromPhone(zh.GwDoUninstallApp("Dinely"), "Pixel 9")),
 		"Stop “Dinely” on Pixel 9?":                  zh.GwAskQuestion(zh.GwDoOnPhone(zh.GwDoStopApp("Dinely"), "Pixel 9")),
 		"Read the logs of Example?":                  zh.GwAskQuestion(zh.GwDoReadLogs("Example")),
-		"Something the gateway never says":           "Something the gateway never says",
+		"Read the network traffic of Pixel 9?":       zh.GwAskQuestion(zh.GwDoReadTraffic("Pixel 9")),
+		"Read the network traffic of Pixel 9 with request and response bodies?":   zh.GwAskQuestion(zh.GwDoReadTrafficWithBodies("Pixel 9")),
+		"Read the request and response bodies in the network traffic of Pixel 9?": zh.GwAskQuestion(zh.GwDoReadTrafficBodies("Pixel 9")),
+		"Something the gateway never says":                                        "Something the gateway never says",
 
 		"Give Claude Code the screen recording of “Reorder lunch”?": zh.GwAskQuestion(zh.GwDoGiveRecording("Claude Code", "Reorder lunch")),
 		"Give Codex the screen recordings of 2 tasks?":              zh.GwAskQuestion(zh.GwDoGiveRecordings("Codex", "2")),
@@ -223,6 +276,30 @@ func TestGatewayWordsInChinese(t *testing.T) {
 		}
 		if got := needTitle(n); got != out {
 			t.Errorf("needTitle(%q) = %q, want %q", in, got, out)
+		}
+	}
+	afterStop := map[string]string{
+		"You stopped “Lunch” at 14:02. Codex now wants to connect for “Dinner”.":            zh.GwAfterStopOther("Lunch", "14:02", "Codex", "Dinner"),
+		"You stopped “Lunch” at 2026-12-21 09:12. Codex now wants to connect for “Dinner”.": zh.GwAfterStopOther("Lunch", "2026-12-21 09:12", "Codex", "Dinner"),
+		"You stopped “Lunch” at 14:02. Codex wants to continue it.":                         zh.GwAfterStopSame("Lunch", "14:02", "Codex"),
+		"You pressed Stop all at 14:02. Codex now wants to connect for “Lunch”.":            zh.GwAfterStopAll("14:02", "Codex", "Lunch"),
+	}
+	const access = "\nAllowing restores Codex’s access to this phone, including in other conversations. " +
+		"If you deny, Codex cannot ask again until "
+	for in, out := range afterStop {
+		for _, until := range []string{"", "14:42", "2026-12-22 00:03"} {
+			n := gateway.NeedView{Kind: gateway.NeedApproval, Rule: "After Stop", Detail: in}
+			want := out
+			if until != "" {
+				n.Detail += access + until + "."
+				want += "\n" + zh.GwAfterStopAccess("Codex", until)
+			}
+			if got := needDetail(n); got != want {
+				t.Errorf("needDetail(%q) = %q, want %q", n.Detail, got, want)
+			}
+			if got := stopUntil(n); got != until {
+				t.Errorf("stopUntil(%q) = %q, want %q", n.Detail, got, until)
+			}
 		}
 	}
 	recordings := gateway.NeedView{Kind: gateway.NeedApproval, Rule: "Recordings",
@@ -258,7 +335,7 @@ func TestGatewayWordsInChinese(t *testing.T) {
 	if got, want := needTitle(unlock)+" / "+needDetail(unlock), zh.GwUnlockTitle("Pixel 9")+" / "+zh.GwUnlockDetail("Claude Code", "Reorder lunch"); got != want {
 		t.Errorf("unlock need: %q, want %q", got, want)
 	}
-	agent := gateway.NeedView{Kind: gateway.NeedApproval, Rule: "New agent", Detail: "Codex wants to connect for “Book a table”. Allowing gives it everything access.",
+	agent := gateway.NeedView{Kind: gateway.NeedApproval, Rule: "New agent", Detail: "Codex wants to connect for “Book a table”. If allowed, it can use all apps except blocked ones.",
 		Created: time.Date(2026, 11, 7, 3, 51, 0, 0, time.Local)}
 	wants := zh.GwAgentWants("Codex", "Book a table")
 	if got, want := needDetail(agent), wants+zh.GwAgentGives(zh.ScopeLineEverything()); got != want {
@@ -266,6 +343,19 @@ func TestGatewayWordsInChinese(t *testing.T) {
 	}
 	if got, want := agentRequestDetail(agent, true), zh.SentencePair(wants, zh.AgentRequestAskedAt("03:51")); got != want {
 		t.Errorf("new agent detail with the picker: %q, want %q", got, want)
+	}
+	readOnly := agent
+	readOnly.Detail = "Codex wants to connect for “Book a table”. If allowed, it can browse and read, never commit."
+	if got, want := needDetail(readOnly), wants+zh.GwAgentGives(zh.ScopeLineReadOnly()); got != want {
+		t.Errorf("read-only agent detail: %q, want %q", got, want)
+	}
+	older := agent
+	older.Detail = "Codex wants to connect for “Book a table”. Allowing gives it read_only access."
+	if got, want := needDetail(older), wants+zh.GwAgentGives(zh.ScopeLineReadOnly()); got != want {
+		t.Errorf("an older card's detail: %q, want %q", got, want)
+	}
+	if got, want := agentRequestDetail(older, true), zh.SentencePair(wants, zh.AgentRequestAskedAt("03:51")); got != want {
+		t.Errorf("an older card's detail with the picker: %q, want %q", got, want)
 	}
 	status := map[string]string{
 		"Offline":                                         zh.GwStatusOffline(),
@@ -281,6 +371,62 @@ func TestGatewayWordsInChinese(t *testing.T) {
 	for in, out := range status {
 		if got := statusLine(gateway.DeviceView{StatusLine: in, Status: gateway.DeviceWorking}); got != out {
 			t.Errorf("statusLine(%q) = %q, want %q", in, got, out)
+		}
+	}
+}
+
+// TestApprovalTitlesInEitherTense: when nothing more particular fits, the
+// gateway asks for the action itself in the imperative ("Tap at
+// 540,1200?"); earlier gateways asked in history's past tense ("Tapped at
+// 540,1200?"), and the approvals they stored still do. In Chinese and
+// Japanese both read as the same question; in English the card shows the
+// gateway's words.
+func TestApprovalTitlesInEitherTense(t *testing.T) {
+	for _, lang := range testLanguages() {
+		inLanguage(t, lang)
+		l := locales.In(lang)
+		for _, c := range []struct{ now, before, want string }{
+			{"Tap at 540,1200?", "Tapped at 540,1200?", l.GwDoTapAt("540", "1200")},
+			{"Long-press at 540,1200?", "Long-pressed at 540,1200?", l.GwDoLongPressAt("540", "1200")},
+			{"Tap?", "Tapped?", l.GwDoTapBare()},
+			{"Long-press?", "Long-pressed?", l.GwDoLongPressBare()},
+			{"Double-tap at 603,2600?", "Double-tapped at 603,2600?", l.GwDoDoubleTapAt("603", "2600")},
+			{"Triple-tap at 603,2600?", "Triple-tapped at 603,2600?", l.GwDoTripleTapAt("603", "2600")},
+			{"Double-tap?", "Double-tapped?", l.GwDoDoubleTapBare()},
+			{"Type “no cilantro”?", "Typed “no cilantro”?", l.GwDoType("no cilantro")},
+			{"Type “chicken rice” and submit?", "Typed “chicken rice” and submitted?", l.GwDoTypeSubmit("chicken rice")},
+			{"Type “chicken rice” into “Search” and submit?", "Typed “chicken rice” into “Search” and submitted?", l.GwDoTypeIntoSubmit("chicken rice", "Search")},
+			{"Swipe up?", "Swiped up?", l.GwDoSwipe(l.GwDirUp())},
+			{"Swipe down in “Messages”?", "Swiped down in “Messages”?", l.GwDoSwipeIn(l.GwDirDown(), "Messages")},
+			{"Swipe from 540,1800 to 540,600?", "Swiped from 540,1800 to 540,600?", l.GwDoSwipeFromTo("540", "1800", "540", "600")},
+			{"Zoom in?", "Zoomed in?", l.GwDoZoomIn()},
+			{"Zoom out on “Map”?", "Zoomed out on “Map”?", l.GwDoZoomOutOn("Map")},
+			{"Turn “Photo” with two fingers?", "Turned “Photo” with two fingers?", l.GwDoTurnOn("Photo")},
+			{"Turn with two fingers?", "Turned with two fingers?", l.GwDoTurn()},
+			{"Drag?", "Dragged?", l.GwDoDragBare()},
+			{"Drag from 200,2000 to 1070,1200?", "Dragged from 200,2000 to 1070,1200?", l.GwDoDragFromTo("200", "2000", "1070", "1200")},
+			{"Press back?", "Pressed back?", l.GwDoPress(l.GwKeyBack())},
+			{"Press forward delete?", "Pressed forward delete?", l.GwDoPress(l.GwKeyForwardDelete())},
+		} {
+			for _, title := range []string{c.now, c.before} {
+				want := l.GwAskQuestion(c.want)
+				if lang == locales.Catalog.Source() {
+					want = title // the gateway's own words
+				}
+				n := gateway.NeedView{Kind: gateway.NeedApproval, Title: title, Rule: "Payments"}
+				if got := needTitle(n); got != want {
+					t.Errorf("%s: needTitle(%q) = %q, want %q", lang, title, got, want)
+				}
+			}
+		}
+		// A phone's status line carries the title too.
+		line := "Waiting for you · Press back?"
+		want := l.GwStatusWaiting(l.GwAskQuestion(l.GwDoPress(l.GwKeyBack())))
+		if lang == locales.Catalog.Source() {
+			want = line
+		}
+		if got := statusLine(gateway.DeviceView{StatusLine: line, Status: gateway.DeviceWorking}); got != want {
+			t.Errorf("%s: statusLine(%q) = %q, want %q", lang, line, got, want)
 		}
 	}
 }
@@ -307,6 +453,7 @@ func TestPhoneSettingsWordsInChinese(t *testing.T) {
 		"Put the appearance back to automatic":               zh.GwStepSwitchBack(appearance, zh.GwValueAutomatic()),
 		"Put the location back to 39.237255, -123.150032":    zh.GwStepSwitchBack(location, zh.GwValuePlace("39.237255, -123.150032")),
 		"Stopped the simulated location":                     zh.GwDidStopLocation(),
+		"You quoted Pinky's reply":                           zh.GwStepYouQuoted(),
 		"Left the appearance as the person set it":           zh.GwStepSwitchLeft(appearance),
 		"Could not put the location back to none":            zh.GwStepSwitchNotBack(location, zh.GwValueNoLocation()),
 		"Put the language of Settings back":                  zh.GwStepLanguageBack("Settings"),

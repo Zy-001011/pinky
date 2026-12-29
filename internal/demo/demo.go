@@ -102,6 +102,8 @@ type Input struct {
 	P    screen.Point
 	To   screen.Point
 	Text string
+	// Count is how many times a tap tapped, when more than once.
+	Count int
 }
 
 // Device is a scripted phone.
@@ -139,6 +141,8 @@ type Device struct {
 	switches   map[string]string
 	noSwitch   map[string]string
 	appLocales map[string]string
+	// vit is the battery and storage it reports (vitals.go).
+	vit vitals
 }
 
 // NewDevice returns a demo phone. Android phones use the Pixel launcher,
@@ -381,7 +385,11 @@ func (d *Device) Tap(ctx context.Context, p screen.Point, opt driver.TapOptions)
 		d.press(hit.ID)
 	}
 	d.mu.Unlock()
-	d.record(Input{Kind: kind, P: p})
+	in := Input{Kind: kind, P: p}
+	if n := opt.Taps(); n > 1 {
+		in.Count = n
+	}
+	d.record(in)
 	return nil
 }
 

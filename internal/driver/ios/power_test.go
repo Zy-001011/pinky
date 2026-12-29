@@ -3,6 +3,7 @@ package ios
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,10 @@ type fakePhone struct {
 	sleepsOff  int  // the screen goes dark again after this many swipes (0: never)
 	faceID     bool // the swipe unlocks it
 	unlockAt   int  // Face ID unlocks it after this many keys (0: never)
+	touchID    bool // a swipe shows the Touch ID prompt, whose button brings the pad
+	readsOn    bool // the backlight reads as on even while the screen is dark (#378)
+	homePad    bool // Home on a lit lock screen brings up the pad (Touch ID)
+	lateFaceID bool // Face ID opens the phone once the first wait for the pad gave up
 
 	home, swipes int
 	keys         []keyStroke
@@ -28,15 +33,30 @@ type fakePhone struct {
 	slept        time.Duration
 	fresh        int // accessibility sessions dropped
 	lookErrs     int // looks for the pad that fail before one works
+	axLooks      int // looks for the pad through accessibility
+	prompt       bool
+	presses      int // taps on the prompt's button
+	dark         int // swipes on a dark screen, which do nothing
+	notes        []string
 }
 
 func (f *fakePhone) freshAX() { f.fresh++ }
 
-func (f *fakePhone) screenOn(context.Context) (bool, error) { return f.on, nil }
-func (f *fakePhone) locked(context.Context) (bool, error)   { return f.isLocked, nil }
+func (f *fakePhone) backlight(context.Context) (string, error) {
+	if f.on || f.readsOn {
+		return backlightOn, nil
+	}
+	return backlightOff, nil
+}
+
+func (f *fakePhone) note(msg string, args ...any)         { f.notes = append(f.notes, msg) }
+func (f *fakePhone) locked(context.Context) (bool, error) { return f.isLocked, nil }
 
 func (f *fakePhone) pressHome(context.Context) error {
 	f.home++
+	if f.on && f.homePad && f.isLocked {
+		f.pad = true
+	}
 	if f.wakeOnHome {
 		f.on = true
 	}
@@ -45,7 +65,11 @@ func (f *fakePhone) pressHome(context.Context) error {
 
 func (f *fakePhone) swipeUp(context.Context) error {
 	if !f.on {
-		panic("swiped on a dark screen")
+		if !f.readsOn {
+			panic("swiped on a dark screen")
+		}
+		f.dark++
+		return nil
 	}
 	f.swipes++
 	if f.faceID {
@@ -53,6 +77,7 @@ func (f *fakePhone) swipeUp(context.Context) error {
 		return nil
 	}
 	f.pad = f.padOnSwipe
+	f.prompt = f.touchID
 	if f.padAt > 0 {
 		f.pad = f.swipes >= f.padAt
 	}
@@ -63,11 +88,25 @@ func (f *fakePhone) swipeUp(context.Context) error {
 }
 
 func (f *fakePhone) keypadShown(context.Context) (bool, error) {
+	f.axLooks++
 	if f.lookErrs > 0 {
 		f.lookErrs--
 		return false, errors.New("the accessibility session went away")
 	}
 	return f.pad, nil
+}
+
+func (f *fakePhone) pressPadButton(context.Context) (bool, error) {
+	if f.lateFaceID && f.isLocked {
+		f.isLocked = false
+		return false, nil
+	}
+	if !f.isLocked || f.pad || !f.prompt {
+		return false, nil
+	}
+	f.presses++
+	f.prompt, f.pad = false, true
+	return true, nil
 }
 
 func (f *fakePhone) pressKey(_ context.Context, k keyStroke) error {
@@ -133,6 +172,22 @@ func TestUnlock(t *testing.T) {
 		}
 		if f.home != 1 || f.swipes != 1 || len(f.keys) != 6 {
 			t.Errorf("home %d, swipes %d, keys %d; want 1, 1, 6 (no Return)", f.home, f.swipes, len(f.keys))
+		}
+	})
+	t.Run("Touch ID prompt", func(t *testing.T) {
+		f := lockedPhone("123456")
+		f.padOnSwipe, f.touchID = false, true
+		if err := unlock(ctx, f, "123456"); err != nil {
+			t.Fatal(err)
+		}
+		if f.swipes != 1 || f.presses != 1 || len(f.keys) != 6 {
+			t.Errorf("swipes %d, presses %d, keys %d; want 1, 1, 6", f.swipes, f.presses, len(f.keys))
+		}
+	})
+	t.Run("pad without a prompt", func(t *testing.T) {
+		f := lockedPhone("123456")
+		if err := unlock(ctx, f, "123456"); err != nil || f.presses != 0 {
+			t.Errorf("err %v, presses %d; want the pad used as it is", err, f.presses)
 		}
 	})
 	t.Run("wrong passcode", func(t *testing.T) {
@@ -236,6 +291,68 @@ func TestUnlock(t *testing.T) {
 			t.Errorf("%d keys typed; want typing to stop once unlocked", len(f.keys))
 		}
 	})
+	t.Run("the screen reads as on while dark", func(t *testing.T) {
+		// GitHub issue #378: the backlight said on, the screen was dark,
+		// and swipes on it brought no pad until Home woke it.
+		f := lockedPhone("123456")
+		f.readsOn = true
+		if err := unlock(ctx, f, "123456"); err != nil {
+			t.Fatal(err)
+		}
+		if f.home != 1 || f.dark != 1 || f.swipes != 1 || len(f.keys) != 6 {
+			t.Errorf("home %d, swipes on the dark screen %d, swipes %d, keys %d; want Home after the first swipe failed, then the pad", f.home, f.dark, f.swipes, len(f.keys))
+		}
+	})
+	t.Run("the screen reads as on and never wakes", func(t *testing.T) {
+		f := lockedPhone("123456")
+		f.readsOn, f.wakeOnHome = true, false
+		err := unlock(ctx, f, "123456")
+		if !errors.Is(err, driver.ErrPINNotEntered) || len(f.keys) != 0 {
+			t.Fatalf("err %v, keys %d; want ErrPINNotEntered and nothing typed", err, len(f.keys))
+		}
+		if f.home != unlockSwipes-1 {
+			t.Errorf("home %d; want Home before each swipe after the first", f.home)
+		}
+		for _, want := range []string{"may not have woken up", "backlight read as on (activeOn)"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("err %q; want it to say %q", err, want)
+			}
+		}
+	})
+	t.Run("Face ID opens it before the second swipe", func(t *testing.T) {
+		// The screen reads as on, so the retry would press Home, which on
+		// the phone Face ID just opened would leave the app.
+		f := lockedPhone("123456")
+		f.padOnSwipe, f.lateFaceID = false, true
+		if err := unlock(ctx, f, "123456"); err != nil {
+			t.Fatal(err)
+		}
+		if f.home != 1 || f.swipes != 1 || len(f.keys) != 0 {
+			t.Errorf("home %d, swipes %d, keys %d; want only the first Home, one swipe and nothing typed", f.home, f.swipes, len(f.keys))
+		}
+	})
+	t.Run("one note of the backlight per unlock", func(t *testing.T) {
+		f := lockedPhone("123456")
+		f.on, f.padAt = true, 2
+		if err := unlock(ctx, f, "123456"); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.notes) != 1 {
+			t.Errorf("notes %q; want one, from the first wake", f.notes)
+		}
+	})
+	t.Run("Home brings up the pad", func(t *testing.T) {
+		// A lit lock screen of a Touch ID phone that the first swipe
+		// missed: Home shows the pad, and no second swipe takes it away.
+		f := lockedPhone("123456")
+		f.on, f.padAt, f.homePad = true, 3, true
+		if err := unlock(ctx, f, "123456"); err != nil {
+			t.Fatal(err)
+		}
+		if f.home != 1 || f.swipes != 1 || len(f.keys) != 6 {
+			t.Errorf("home %d, swipes %d, keys %d; want the pad after Home, without a second swipe", f.home, f.swipes, len(f.keys))
+		}
+	})
 	t.Run("screen stays off", func(t *testing.T) {
 		f := lockedPhone("123456")
 		f.wakeOnHome = false
@@ -261,9 +378,15 @@ func TestWake(t *testing.T) {
 	if err := wake(ctx, f); err != nil || f.home != 0 {
 		t.Errorf("screen on: err %v, home %d; want nothing pressed", err, f.home)
 	}
+	if len(f.notes) != 0 {
+		t.Errorf("screen on: notes %q; want none, the gateway wakes before every read", f.notes)
+	}
 	f.on = false
 	if err := wake(ctx, f); err != nil || f.home != 1 {
 		t.Errorf("screen off: err %v, home %d; want one Home", err, f.home)
+	}
+	if len(f.notes) != 1 {
+		t.Errorf("screen off: notes %q; want one, with the backlight state", f.notes)
 	}
 	f = &fakePhone{}
 	if err := wake(ctx, f); err == nil || f.home != 1 || f.slept < wakeWait {
@@ -302,6 +425,39 @@ func TestPasscodePad(t *testing.T) {
 	}
 }
 
+func TestPadButton(t *testing.T) {
+	b := func(label string, x, y, w, h float64) raxElement {
+		return raxElement{Label: label, Type: xcButton, Visible: true, HasFrame: true, Frame: axpRect{X: x, Y: y, W: w, H: h}}
+	}
+	corners := []raxElement{b("Flashlight", 46, 750, 50, 50), b("Camera", 294, 750, 50, 50)}
+	prompt := append([]raxElement{{Label: "iPad 已锁定", Type: xcStaticText, Visible: true, HasFrame: true, Frame: axpRect{X: 300, Y: 400, W: 200, H: 30}}},
+		b("使用密码", 330, 560, 140, 44), b("取消", 330, 612, 140, 44))
+	if got, ok := padButton(prompt); !ok || got.Label != "使用密码" {
+		t.Errorf("prompt: %q, %v; want 使用密码", got.Label, ok)
+	}
+	if got, ok := padButton(append(append([]raxElement{}, corners...), prompt...)); !ok || got.Label != "使用密码" {
+		t.Errorf("prompt with the corner buttons: %q, %v; want 使用密码", got.Label, ok)
+	}
+	if got, ok := padButton(corners); ok {
+		t.Errorf("the lock screen's corner buttons gave %q", got.Label)
+	}
+	if got, ok := padButton([]raxElement{b("Use Passcode", 100, 500, 175, 44)}); !ok || got.Label != "Use Passcode" {
+		t.Errorf("the only button: %q, %v", got.Label, ok)
+	}
+	hidden := b("Use Passcode", 100, 500, 175, 44)
+	hidden.Visible = false
+	if _, ok := padButton([]raxElement{hidden}); ok {
+		t.Error("a button not on screen was taken")
+	}
+	var pad []raxElement
+	for i, l := range []string{"1", "2, ABC", "3, DEF", "4, GHI", "5, JKL", "6, MNO", "7, PQRS", "8, TUV", "9, WXYZ", "0"} {
+		pad = append(pad, b(l, float64(i%3)*100, 300+float64(i/3)*90, 80, 80))
+	}
+	if got, ok := padButton(append(pad, b("Cancel", 250, 700, 60, 30))); ok {
+		t.Errorf("on the pad, %q was taken", got.Label)
+	}
+}
+
 func TestSubmitsItself(t *testing.T) {
 	for pin, want := range map[string]bool{"1234": true, "123456": true, "12345": false, "1234567": false, "12a456": false, "abcd": false} {
 		if got := submitsItself(pin); got != want {
@@ -311,7 +467,7 @@ func TestSubmitsItself(t *testing.T) {
 }
 
 func TestIsClosedErr(t *testing.T) {
-	for _, m := range []string{"ReceiveOnServerClientStream: could not read frame. EOF", "received GOAWAY", "write: broken pipe", "connection reset by peer", "use of closed network connection"} {
+	for _, m := range []string{"ReceiveOnServerClientStream: could not read frame. EOF", "received GOAWAY", "write: broken pipe", "connection reset by peer", "use of closed network connection", "read: software caused connection abort", "wsarecv: An established connection was aborted by the software in your host machine."} {
 		if !isClosedErr(errors.New(m)) {
 			t.Errorf("%q: not taken for a closed connection", m)
 		}

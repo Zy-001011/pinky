@@ -15,6 +15,7 @@ import (
 
 	mg "github.com/egoist/mygo/ui"
 
+	"github.com/DIYgod/pinky/cmd/pinky/locales"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/secret"
@@ -340,12 +341,12 @@ func TestCompanionInstallCard(t *testing.T) {
 	tt := mg.NewTester(ta.view, 1280, 820)
 	ta.waitFor(t, "the companion state", func() bool { tt.Frame(); return ta.comp.state["pixel-9"] == driver.CompanionMissing })
 	tt.Frame()
-	for _, want := range []string{"Install Pinky Companion", "faster and more steadily", "type without using its clipboard", "If the phone asks, allow the install.", "Not now"} {
+	for _, want := range []string{"Install Pinky on the phone", "faster and more steadily", "type without using its clipboard", "If the phone asks, allow the install.", "Not now"} {
 		if !hasText(tt, want) {
 			t.Errorf("no %q in %q", want, tt.Texts())
 		}
 	}
-	if err := tt.Click("Install Pinky Companion on Pixel 9"); err != nil {
+	if err := tt.Click("Install Pinky on Pixel 9"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -357,12 +358,12 @@ func TestCompanionInstallCard(t *testing.T) {
 		t.Errorf("installs: %v", got)
 	}
 	tt.Frame()
-	if hasText(tt, "Install Pinky Companion") {
+	if hasText(tt, "Install Pinky on the phone") {
 		t.Errorf("the card stays after the install: %q", tt.Texts())
 	}
 	ta.page, ta.set.sec = pageSettings, secPhones
 	tt.Frame()
-	if !hasText(tt, "Pinky Companion turns on only while an agent works") {
+	if !hasText(tt, "Pinky on the phone turns on only while an agent works") {
 		t.Errorf("Settings › Phones: %q", tt.Texts())
 	}
 }
@@ -371,11 +372,11 @@ func TestCompanionNotNow(t *testing.T) {
 	ta := newTestApp(t, fakeapi.Companion)
 	ta.sync()
 	tt := mg.NewTester(ta.view, 1280, 820)
-	ta.waitFor(t, "the card", func() bool { tt.Frame(); return hasText(tt, "Install Pinky Companion") })
+	ta.waitFor(t, "the card", func() bool { tt.Frame(); return hasText(tt, "Install Pinky on the phone") })
 	if err := tt.Click("Not now"); err != nil {
 		t.Fatal(err)
 	}
-	if hasText(tt, "Install Pinky Companion") || len(ta.api.Installs()) != 0 {
+	if hasText(tt, "Install Pinky on the phone") || len(ta.api.Installs()) != 0 {
 		t.Errorf("after Not now: %q", tt.Texts())
 	}
 }
@@ -450,6 +451,39 @@ func TestAgentScreenInMirror(t *testing.T) {
 	tt.Frame()
 	if _, ok := tt.Find("Pixel 9 screen, live"); !ok || hasText(tt, "Phone's screen") {
 		t.Errorf("in control, the mirror does not show the phone's screen: %q", tt.Texts())
+	}
+}
+
+// TestAgentScreenOwnScreen stops asking for the agent's display while the
+// task works on the phone's own screen, where none opens, and asks again
+// for the next task.
+func TestAgentScreenOwnScreen(t *testing.T) {
+	ta := newTestApp(t, fakeapi.Background)
+	ta.waitFor(t, "the task", func() bool { return len(ta.tasks) == 1 && running(ta.tasks[0].State) })
+	tt := mg.NewTester(ta.view, 1280, 820)
+	task := ta.tasks[0].ID
+	am := ta.mirrors["agent:pixel-9"]
+	if am == nil || am.task != task {
+		t.Fatalf("agent mirror %+v", am)
+	}
+	// Tests have no video, which stops every mirror from asking again.
+	ta.videoErr = nil
+	gen := am.gen
+	own := fmt.Errorf("no agent works on a background display of Pixel 9: %w (%w)", gateway.ErrOwnScreen, driver.ErrNotFound)
+	am.state, am.err, am.retry, am.ownTask = "failed", own, time.Now().Add(-time.Second), task
+	tt.Frame()
+	tt.Frame()
+	if am.gen != gen || am.opening {
+		t.Fatal("the mirror asked again for a display the task does not have")
+	}
+	if _, ok := tt.Find("Pixel 9 screen, live"); !ok {
+		t.Errorf("the phone's own screen does not show: %q", tt.Texts())
+	}
+	// The next task may have a display.
+	am.ownTask = "an earlier task"
+	tt.Frame()
+	if am.gen == gen {
+		t.Fatal("the mirror does not ask again for the next task's display")
 	}
 }
 
@@ -546,6 +580,15 @@ func TestExport(t *testing.T) {
 		t.Errorf("exports %+v", ex)
 	}
 
+	// Years of history, or recordings on a slow disk, take what they take.
+	limited := make(chan bool, 1)
+	ta.app.api = exportLimit{ta.api, limited}
+	ta.exportHistory(nil, "activity")
+	if <-limited {
+		t.Error("the export has a time limit")
+	}
+	ta.waitFor(t, "the third export", func() bool { return len(revealed) == 3 })
+
 	// A gateway without ExportHistory, or with the stub, gets the
 	// client's own report.
 	for _, api := range []gateway.API{struct{ gateway.API }{ta.api}, unsupportedExport{ta.api}} {
@@ -561,6 +604,18 @@ func TestExport(t *testing.T) {
 			t.Error(err)
 		}
 	}
+}
+
+// exportLimit says whether an export it is asked for has a time limit.
+type exportLimit struct {
+	*fakeapi.API
+	limited chan<- bool
+}
+
+func (e exportLimit) ExportHistory(ctx context.Context, ids []string, dir string) (string, error) {
+	_, ok := ctx.Deadline()
+	e.limited <- ok
+	return e.API.ExportHistory(ctx, ids, dir)
 }
 
 type unsupportedExport struct{ gateway.API }
@@ -601,7 +656,7 @@ func TestRemoteAgents(t *testing.T) {
 	ta.opt.OnSettings = func(_, s Settings) { saved = append(saved, s) }
 	ta.sync()
 	ta.page, ta.set.sec = pageSettings, secAgents
-	tt := mg.NewTester(ta.view, 1280, 820)
+	tt := mg.NewTester(ta.view, 1280, 1600)
 	if hasText(tt, "http://127.0.0.1:7465/mcp") {
 		t.Errorf("the URL shows while remote agents are off: %q", tt.Texts())
 	}
@@ -611,6 +666,8 @@ func TestRemoteAgents(t *testing.T) {
 	if !ta.settings.RemoteAgents || len(saved) == 0 || !saved[len(saved)-1].RemoteAgents {
 		t.Fatal("the switch did not turn remote agents on")
 	}
+	tt.Frame()
+	tt.Scroll(640, 400, 0, 2000)
 	tt.Frame()
 	if !hasText(tt, "http://127.0.0.1:7465/mcp") || hasText(tt, "tok-5ecret") {
 		t.Errorf("URL, or the token in the open: %q", tt.Texts())
@@ -726,8 +783,8 @@ func TestLockCardOffersPIN(t *testing.T) {
 
 // TestRefusedPINIsNotRetried keeps Unlock from trying a PIN the phone
 // refused again, which could lock the person out, until the phone is
-// unlocked on it or the PIN changes; a PIN that was never entered may be
-// tried again.
+// unlocked on it or the PIN changes, unless the person clicks Try again;
+// a PIN that was never entered may be tried again.
 func TestRefusedPINIsNotRetried(t *testing.T) {
 	ta := newTestApp(t, fakeapi.OnePhone)
 	ta.waitFor(t, "the phones and the keychain probe", func() bool { return ta.pin.ready && len(ta.devices) > 0 })
@@ -744,9 +801,18 @@ func TestRefusedPINIsNotRetried(t *testing.T) {
 	if label, _ := unlockWords(); hasText(tt, label) {
 		t.Errorf("Unlock offered again after the phone refused the PIN: %q", tt.Texts())
 	}
-	if !hasText(tt, "The saved PIN didn't unlock it, so Pinky won't try it again. Unlock it on the phone. If its PIN changed, update it in Settings › Phones.") {
+	if !hasText(tt, "The saved PIN didn't unlock it, so Pinky won't try it again by itself. Unlock it on the phone. If you're sure the PIN is right, click Try again; if it changed, update it in Settings › Phones.") {
 		t.Errorf("the card does not say why: %q", tt.Texts())
 	}
+	if !hasText(tt, "Try again") {
+		t.Fatalf("no Try again on the card: %q", tt.Texts())
+	}
+	if err := tt.Click("Try the saved PIN on " + d.Info.Name + " again"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "Try again to unlock the phone", func() bool {
+		return !ta.pin.unlocking[d.Info.ID] && !ta.pin.wrong[d.Info.ID]
+	})
 	if msg := unlockError(fmt.Errorf("unlock: the passcode pad did not appear: %w", driver.ErrPINNotEntered), "iPhone"); !strings.Contains(msg, "entered nothing") {
 		t.Errorf("a PIN that was never entered: %q", msg)
 	}
@@ -796,6 +862,13 @@ func TestPairingStuck(t *testing.T) {
 	set(driver.PairingProgress{}, 0)
 	tt := mg.NewTester(ta.view, 1280, 820)
 	tt.Frame()
+	// The note sits under the QR code, at the bottom of the scrolling card,
+	// and with Linux's taller fonts its buttons are below the fold: scroll
+	// down to them as a person would.
+	toNote := func() {
+		tt.Scroll(640, 400, 0, 2000)
+		tt.Frame()
+	}
 	if hasText(tt, "The phone hasn't shown up on the network yet") {
 		t.Fatal("the note shows at once")
 	}
@@ -832,6 +905,7 @@ func TestPairingStuck(t *testing.T) {
 		openURL = func(_ *mg.Context, u string, done func(error)) { opened = u; done(nil) }
 		t.Cleanup(func() { openURL = saved })
 		tt.Frame()
+		toNote()
 		if err := tt.Click("Open Local Network settings"); err != nil {
 			t.Fatal(err)
 		}
@@ -859,6 +933,7 @@ func TestPairingStuck(t *testing.T) {
 	// The note's button goes to the pairing-code form.
 	set(driver.PairingProgress{}, 31*time.Second)
 	tt.Frame()
+	toNote()
 	if err := tt.Click("Pair with a code instead"); err != nil {
 		t.Fatal(err)
 	}
@@ -926,5 +1001,134 @@ func TestPairWithCodeConnectStep(t *testing.T) {
 	})
 	if st.connect || st.form {
 		t.Errorf("the form stayed: connect %v, form %v", st.connect, st.form)
+	}
+}
+
+// TestConnectByIPAddress connects an Android phone in Add phone › Android
+// › Connect by IP address, where nothing pairs: an Android 10 phone
+// switched to Wi-Fi on another computer, reached from a computer with no
+// cable to it (GitHub DIYgod/pinky#296).
+func TestConnectByIPAddress(t *testing.T) {
+	ta := newTestAppWith(t, fakeapi.Options{Scenario: fakeapi.OnePhone, Speed: 50, PairDelay: -1})
+	ta.sync()
+	ta.page = pageAddPhone
+	ta.add.reset(ta.app)
+	ta.add.step = "android"
+	// Tall enough for the steps of every system, so the link is in view.
+	tt := mg.NewTester(ta.view, 1280, 1700)
+	tt.Frame()
+	open := func() {
+		t.Helper()
+		if err := tt.Click("Connect by IP address"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if ta.add.step != "address" || !hasText(tt, "For a phone whose adb already listens on the network") {
+			t.Fatalf("step %q: %q", ta.add.step, tt.Texts())
+		}
+	}
+	open()
+	st := &ta.add.pair
+	try := func(addr, want string) {
+		t.Helper()
+		st.connAddr = addr
+		tt.Frame()
+		if err := tt.Click("Connect"); err != nil {
+			t.Fatal(err)
+		}
+		ta.waitFor(t, "an answer", func() bool { return !st.formBusy })
+		if st.formErr != want {
+			t.Errorf("%s: %q, want %q", addr, st.formErr, want)
+		}
+	}
+	try("the phone", "Enter the phone's IP address and port, like 192.168.1.20:5555.")
+	try("192.168.1.20:1", "Couldn't connect at that address. Check the IP address and port, and that the phone is on the same network as this computer. After a restart, the phone stops listening until it's switched to Wi-Fi again over USB.")
+	try("192.168.1.20:3", "Pinky reached the phone, but it didn't come online. If the phone asks whether to allow debugging, tap Allow, then try again.")
+	// Back leads to the Android step; the link opens the step again
+	// without the last error. A frame first lays out the error, which
+	// moves the centered card, so the click lands where Back is.
+	tt.Frame()
+	if err := tt.Click("‹ Back"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if ta.add.step != "android" {
+		t.Fatalf("Back went to %q", ta.add.step)
+	}
+	open()
+	if st.formErr != "" || hasText(tt, "didn't come online") {
+		t.Errorf("the last error stayed: %q", st.formErr)
+	}
+	// An IP address typed without a port gets adb's.
+	st.connAddr = "192.168.1.20"
+	tt.Frame()
+	if err := tt.Click("Connect"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "the connected phone", func() bool { return ta.page == pagePhones })
+	d := ta.device(ta.sel)
+	if d == nil || d.Info.Connection != "wifi" {
+		t.Fatalf("selected %q: %+v", ta.sel, d)
+	}
+	if want := "Connected to " + d.Info.Name + " over Wi-Fi"; !slices.Contains(ta.toasts, want) {
+		t.Errorf("toasts %q, want %q", ta.toasts, want)
+	}
+	if ta.add.step != "" || st.formErr != "" || st.formBusy {
+		t.Errorf("step %q, error %q, busy %v", ta.add.step, st.formErr, st.formBusy)
+	}
+}
+
+// TestConnectError names why connecting at an address failed, in the
+// connect step after a pairing and in Connect by IP address (direct).
+func TestConnectError(t *testing.T) {
+	refused := errors.New("adb: connect 192.168.1.20:5555: failed to connect to '192.168.1.20:5555': Connection refused")
+	offline := fmt.Errorf("android: adb connected to 192.168.1.20:5555, but the phone did not come online: %w", driver.ErrOffline)
+	noServer := fmt.Errorf("%w: adb server not running", driver.ErrOffline)
+	timeout := fmt.Errorf("adb: connect 192.168.1.20:5555: %w", context.DeadlineExceeded)
+	other := errors.New("adb: protocol fault")
+	for _, c := range []struct {
+		err    error
+		direct bool
+		want   string
+	}{
+		{refused, false, locales.PairingConnectErrUnreachable()},
+		{refused, true, locales.AddAndroidAddressErrUnreachable()},
+		{offline, false, locales.PairingConnectErrOffline()},
+		{offline, true, locales.PairingConnectErrOffline()},
+		{noServer, true, locales.PairingErrNoAdb()},
+		{gateway.ErrNoPairing, true, locales.PairingErrNoAdb()},
+		{fmt.Errorf("android: %w", driver.ErrPairNoNetwork), true, locales.PairingErrNoNetwork()},
+		{timeout, false, locales.PairingErrTimeout()},
+		{timeout, true, locales.AddAndroidAddressErrUnreachable()},
+		{other, true, locales.PairingConnectErrOther(other.Error())},
+	} {
+		if got := connectError(c.err, c.direct); got != c.want {
+			t.Errorf("%v (direct %v): %q, want %q", c.err, c.direct, got, c.want)
+		}
+	}
+	for in, want := range map[string]string{
+		"192.168.1.20":       "192.168.1.20:5555",
+		"192.168.1.20:41234": "192.168.1.20:41234",
+		"fe80::1":            "[fe80::1]:5555",
+		"pixel.local":        "pixel.local",
+		"the phone":          "the phone",
+	} {
+		if got := withADBPort(in); got != want {
+			t.Errorf("withADBPort(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, c := range []struct {
+		via  pairVia
+		name string
+		want string
+	}{
+		{viaAddress, "Pixel 9", locales.AddAndroidAddressDone("Pixel 9")},
+		{viaAddress, "", locales.AddAndroidAddressDonePhone()},
+		{viaConnect, "Pixel 9", locales.PairingPaired("Pixel 9")},
+		{viaQR, "", locales.PairingPairedPhone()},
+	} {
+		if got := pairedToast(c.via, c.name); got != c.want {
+			t.Errorf("pairedToast(%v, %q) = %q, want %q", c.via, c.name, got, c.want)
+		}
 	}
 }

@@ -40,6 +40,11 @@ const (
 	configFile          = "cmd/pinky/mygo.json"
 )
 
+// timeNow is the clock the next version is dated by. TestTag puts a fixed
+// one in its place: with the computer's, a run across midnight in
+// Asia/Shanghai would tag a version of the next day.
+var timeNow = time.Now
+
 func usage() {
 	fmt.Fprint(os.Stderr, `usage: go run ./scripts/release <command> [arguments]
 
@@ -178,7 +183,7 @@ func runNext(args []string) error {
 	if err != nil {
 		return err
 	}
-	v, err := Next(time.Now(), tags)
+	v, err := Next(timeNow(), tags)
 	if err != nil {
 		return err
 	}
@@ -239,7 +244,7 @@ func runTag(args []string) error {
 	if err != nil {
 		return err
 	}
-	v, err := Next(time.Now(), tags)
+	v, err := Next(timeNow(), tags)
 	if err != nil {
 		return err
 	}
@@ -475,7 +480,9 @@ func runManifest(args []string) error {
 		return notes, err
 	}
 	notes := *given
+	var enText string
 	var localized map[string]string
+	var trTexts map[string]string
 	if notes == "" {
 		path, err := sourceFile(*file, changelogFile)
 		if err != nil {
@@ -485,16 +492,23 @@ func runManifest(args []string) error {
 		if err != nil {
 			return err
 		}
-		if notes, err = notesOf(changelogFile, string(text)); err != nil {
+		enText = string(text)
+		if notes, err = notesOf(changelogFile, enText); err != nil {
 			return err
 		}
 		// The translations, next to the changelog, where they have the
 		// version's notes; the app shows the English ones where not.
 		for _, t := range translations {
-			text, err := os.ReadFile(filepath.Join(filepath.Dir(path), t.file))
+			trData, err := os.ReadFile(filepath.Join(filepath.Dir(path), t.file))
+			if err == nil {
+				if trTexts == nil {
+					trTexts = map[string]string{}
+				}
+				trTexts[t.lang] = string(trData)
+			}
 			var translated string
 			if err == nil {
-				translated, err = notesOf(t.file, string(text))
+				translated, err = notesOf(t.file, string(trData))
 			}
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "release manifest: warning: latest.json has no notes in %s: %v\n", t.lang, err)
@@ -511,10 +525,25 @@ func runManifest(args []string) error {
 		return err
 	}
 	m.LocalizedNotes = localized
+	if enText != "" {
+		clData, err := BuildChangelog(m.Version, enText, trTexts, notes, localized, maxChangelogAssetSize)
+		if err != nil {
+			return err
+		}
+		clPath := filepath.Join(*dir, changelogAssetName)
+		if err := os.WriteFile(clPath, clData, 0o644); err != nil {
+			return err
+		}
+		sum, size, err := fileSum(clPath)
+		if err != nil {
+			return err
+		}
+		m.Changelog = &Asset{URL: downloadURL(*repo, m.Tag, changelogAssetName), SHA256: sum, Size: size}
+	}
 	if len(missing) > 0 {
 		fmt.Fprintf(os.Stderr, "release manifest: warning: latest.json leaves out %s, which %s lacks\n", strings.Join(missing, ", "), *dir)
 	}
-	if err := writeJSON(filepath.Join(*dir, "latest.json"), m); err != nil {
+	if err := writeManifest(filepath.Join(*dir, "latest.json"), m); err != nil {
 		return err
 	}
 	// The tap takes the cask from the latest release.

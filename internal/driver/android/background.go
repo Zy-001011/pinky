@@ -38,6 +38,9 @@ type DisplayOptions struct {
 	SystemDecorations bool
 	// MaxSize and MaxFPS tune the display's video stream.
 	MaxSize, MaxFPS int
+	// Input is how taps, swipes and keys reach the display: InputAuto,
+	// InputScrcpy or InputCompanion (displayinput.go).
+	Input string
 }
 
 // Background is a scrcpy virtual display on the phone, so an agent can
@@ -54,6 +57,10 @@ type Background struct {
 	l       *live
 	display int
 	w, h    int // the display's size in its natural orientation
+	// viaCompanion: taps, swipes, drags, pinches, back and enter go
+	// through the companion's accessibility service, not scrcpy
+	// (displayinput.go).
+	viaCompanion bool
 
 	mu       sync.Mutex
 	tapPoint screen.Point // the last tap, for typing into the field under it
@@ -69,16 +76,31 @@ type Background struct {
 	// the display has no window, which accessibility reports as it does a
 	// display it cannot see, so Observe shows it as empty.
 	started atomic.Bool
+	// read is set once the companion read the display's windows: Android
+	// lets accessibility see it, so a later read that finds it untracked
+	// means it has no window left (its app closed), not that Pinky cannot
+	// read it.
+	read atomic.Bool
 	// launch is the app last started on the display, when, and how many
 	// nudges its reads have sent since (nudgeAfterLaunch). Guarded by mu.
 	launch     launchTarget
 	launchedAt time.Time
 	nudges     int
+	// nudging is held through a nudge, and by MoveAppsToMain as it ends
+	// them: a nudge would start the app on the display again after its
+	// task moved away.
+	nudging sync.Mutex
 	// shared: the display is in the main display's group and follows its
 	// power (Android 17), and Pinky keeps the phone awake and dark while
 	// it is open (dark.go); false where it has a group of its own.
 	shared bool
 	closed chan struct{} // closed once Close is done
+	// closing is set once Close starts: a session that ends then was
+	// ended by Pinky (watch).
+	closing atomic.Bool
+	// gone says why the display ended by itself while the phone stayed
+	// connected (Ended), nil while it works. Guarded by mu.
+	gone error
 }
 
 // alwaysUnlocked reports whether scrcpy's virtual displays ignore the
@@ -137,11 +159,15 @@ func (d *Device) OpenDisplay(ctx context.Context, opt DisplayOptions) (*Backgrou
 			return nil, err
 		}
 	}
+	via, err := d.displayInput(ctx, opt.Input)
+	if err != nil {
+		return nil, err
+	}
 	// The display's size, which agents' coordinates use: the video may be
 	// smaller, when MaxSize asks or when the server scales it down for an
 	// encoder that cannot take the full size (an emulator's H.265 encoder
 	// sends 230x512 for a 1080x2400 display).
-	b := &Background{d: d, closed: make(chan struct{}), w: opt.Width, h: opt.Height}
+	b := &Background{d: d, closed: make(chan struct{}), w: opt.Width, h: opt.Height, viaCompanion: via}
 	if b.w == 0 || b.h == 0 {
 		natW, natH, err := d.naturalSize(ctx)
 		if err != nil {
@@ -150,7 +176,8 @@ func (d *Device) OpenDisplay(ctx context.Context, opt DisplayOptions) (*Backgrou
 		b.w, b.h = natW, natH
 	}
 	// The main display's stream settings: over Wi-Fi, a lower bit rate and
-	// H.265 (see baseOptions).
+	// H.265 when a hardware encoder is available (see baseOptions).
+	d.checkHEVCEncoder(ctx)
 	base := d.baseOptions()
 	if opt.MaxFPS == 0 {
 		opt.MaxFPS = int(base.MaxFPS)
@@ -180,7 +207,7 @@ func (d *Device) OpenDisplay(ctx context.Context, opt DisplayOptions) (*Backgrou
 			return nil, err
 		}
 	}
-	err := b.start(ctx, sopt)
+	err = b.start(ctx, sopt)
 	if why := encoderFailure(err); why != "" && sopt.VideoCodec == "h265" {
 		// The H.265 encoder failed before the stream began.
 		d.mu.Lock()
@@ -231,6 +258,7 @@ func (d *Device) OpenDisplay(ctx context.Context, opt DisplayOptions) (*Backgrou
 		go b.keepAwake(func() bool { return true })
 	}
 	d.addBackground(b)
+	go b.watch()
 	if app.pkg != "" {
 		if err := b.startApp(ctx, app); err != nil {
 			b.Close()
@@ -334,11 +362,11 @@ func (b *Background) start(ctx context.Context, sopt scrcpy.Options) error {
 
 // screenSize maps the video's size to the display's, in the video's
 // orientation.
-func (b *Background) screenSize(vw, vh int) (int, int) {
+func (b *Background) screenSize(_ context.Context, vw, vh int) (int, int, error) {
 	if b.w > 0 && b.h > 0 {
-		return orient(b.w, b.h, vw, vh)
+		vw, vh = orient(b.w, b.h, vw, vh)
 	}
-	return vw, vh
+	return vw, vh, nil
 }
 
 // ready gets the display running for an agent's call: on a phone where it
@@ -387,12 +415,13 @@ func (b *Background) ObserveWithText(ctx context.Context, opt driver.ObserveOpti
 	if err != nil {
 		return nil, TextStats{}, err
 	}
-	st := addText(ctx, s, scanCompanion(t), opt, since, textSource{
+	st := addText(ctx, s, scanRead(s, t), opt, since, textSource{
 		frame: opt.Frame,
 		moved: func(_ context.Context, since time.Time, _ screen.App) bool {
 			changed, ok := b.d.comp.windowSince(b.display, since)
 			return changed || !ok
 		},
+		langs: b.d.lang.Languages,
 	})
 	b.d.textLog.note(b.d.cfg.logf, b.d.info.ID, st)
 	return s, st, nil
@@ -404,16 +433,23 @@ func (b *Background) ReadsText() bool { return ocrSupported() == nil }
 // observeTree reads the display's tree through the companion. The tree is
 // nil for a display that shows nothing yet.
 func (b *Background) observeTree(ctx context.Context) (*screen.Screen, *companion.Tree, error) {
-	b.d.used()
+	if err := b.d.acting(ctx); err != nil {
+		return nil, nil, err
+	}
 	if err := b.ready(ctx); err != nil {
 		return nil, nil, err
 	}
 	c := b.d.companionClientFor(ctx, forBackground)
 	if c == nil {
+		if b.d.companionManual() {
+			// The gateway passes this on to the agent, which can tell the
+			// person.
+			return nil, nil, fmt.Errorf("android: observing a virtual display needs the companion app, and %s: %w", companionManualWords, driver.ErrUnsupported)
+		}
 		return nil, nil, fmt.Errorf("android: observing a virtual display needs the companion app: %w", driver.ErrUnsupported)
 	}
 	t, err := c.Dump(ctx, companion.DumpOptions{Display: b.display})
-	if err != nil && ctx.Err() == nil && !errors.Is(err, driver.ErrUnsupported) {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, driver.ErrUnsupported) && !errors.Is(err, driver.ErrNotFound) {
 		// The service went away (another client turned it off, Android
 		// restarted it): turn it on again and read once more, since there
 		// is no other way to read this display.
@@ -434,22 +470,40 @@ func (b *Background) observeTree(ctx context.Context) (*screen.Screen, *companio
 				}
 				return s, nil, err
 			}
+			// Accessibility read the display before and stopped tracking
+			// it when its last window went: the app left it (Back from its
+			// first screen, a crash, Android stopping it). An empty
+			// display, or the gateway would move the task to the phone's
+			// own screen.
+			if b.read.Load() {
+				s, err := b.emptyScreen(ctx)
+				return s, nil, err
+			}
 			return nil, nil, err
+		}
+		if errors.Is(err, driver.ErrNotFound) && ctx.Err() == nil {
+			// The companion finds no display with this id: the display is
+			// gone, and no read brings it back. The companion answered, so
+			// its service stays on; the gateway opens another display.
+			b.lose(err)
+			return nil, nil, fmt.Errorf("android: background display %d is gone: %w", b.display, err)
 		}
 		if ctx.Err() == nil {
 			b.d.companionFailed(err)
 		}
 		return nil, nil, err
 	}
+	b.read.Store(true)
 	s := t.Screen(companion.ScreenOptions{})
 	s.CapturedAt = c.HostTime(t.Time)
-	s.App.Name = b.d.companionAppName(s.App)
 	if s.App.ID == "" && b.started.Load() {
 		b.nudge(ctx, t)
 	}
 	// The phone's lock screen is on the main display; from Android 13 the
 	// virtual display is always unlocked.
 	s.Locked = t.Locked && !b.d.alwaysUnlocked()
+	b.d.hiddenApp(ctx, t, s, b.display)
+	s.App.Name = b.d.companionAppName(s.App)
 	return s, t, nil
 }
 
@@ -459,7 +513,11 @@ func (b *Background) Screenshot(ctx context.Context) (image.Image, error) {
 	if err != nil {
 		return nil, wrapErr(err)
 	}
-	img, err := png.Decode(bytes.NewReader(out))
+	pic, _, ok := cutPNG(out)
+	if !ok {
+		pic = out
+	}
+	img, err := png.Decode(bytes.NewReader(pic))
 	if err != nil {
 		return nil, fmt.Errorf("android: screencap of display %d: %q: %w", b.display, firstLine(out), driver.ErrUnsupported)
 	}
@@ -468,15 +526,28 @@ func (b *Background) Screenshot(ctx context.Context) (image.Image, error) {
 
 // Tap implements driver.Device.
 func (b *Background) Tap(ctx context.Context, p screen.Point, opt driver.TapOptions) error {
-	b.d.used()
+	if err := b.d.acting(ctx); err != nil {
+		return err
+	}
 	if err := b.ready(ctx); err != nil {
 		return err
+	}
+	if opt.LongPress && opt.Taps() > 1 {
+		return errors.New("android: a long press taps once")
 	}
 	hold := tapHold
 	if opt.LongPress {
 		hold = b.d.longPressHold(ctx)
 	}
-	err := b.l.input(func() error { return b.l.tap(ctx, p, hold) })
+	c, err := b.inputClient(ctx)
+	if err != nil {
+		return err
+	}
+	if c != nil {
+		err = b.gestureVia(ctx, c, companion.TapStrokes(p, hold, opt.Taps(), driver.MultiTapHold, driver.MultiTapGap)...)
+	} else {
+		err = b.l.input(func() error { return b.l.taps(ctx, p, hold, opt.Taps()) })
+	}
 	if err == nil {
 		b.mu.Lock()
 		b.tapPoint, b.tapAt = p, time.Now()
@@ -497,9 +568,21 @@ func (b *Background) recentTap() (screen.Point, bool) {
 
 // Swipe implements driver.Device.
 func (b *Background) Swipe(ctx context.Context, from, to screen.Point, dur time.Duration) error {
-	b.d.used()
+	if err := b.d.acting(ctx); err != nil {
+		return err
+	}
 	if err := b.ready(ctx); err != nil {
 		return err
+	}
+	c, err := b.inputClient(ctx)
+	if err != nil {
+		return err
+	}
+	if c != nil {
+		if dur <= 0 {
+			dur = defaultSwipe
+		}
+		return b.gestureVia(ctx, c, companion.Stroke{Points: []screen.Point{from, to}, Duration: dur})
 	}
 	return b.l.input(func() error { return b.l.swipe(ctx, from, to, dur) })
 }
@@ -511,6 +594,13 @@ func (b *Background) Touch(ctx context.Context, a driver.TouchAction, p screen.P
 			return err
 		}
 	}
+	c, err := b.inputClient(ctx)
+	if err != nil {
+		return err
+	}
+	if c != nil {
+		return b.touchVia(ctx, c, a, p)
+	}
 	return b.l.input(func() error { return b.l.touch(ctx, a, p) })
 }
 
@@ -519,12 +609,17 @@ func (b *Background) Touch(ctx context.Context, a driver.TouchAction, p screen.P
 // on this display, as on the main one, and is read back; otherwise as key
 // events or a paste (Device.Type).
 func (b *Background) Type(ctx context.Context, text string, opt driver.TypeOptions) error {
-	b.d.used()
+	if err := b.d.acting(ctx); err != nil {
+		return err
+	}
 	b.d.setInputNote("")
 	if err := b.ready(ctx); err != nil {
 		return err
 	}
-	enter := func() error { return b.l.input(func() error { return b.l.key(keycodeEnter, 0) }) }
+	// Enter keeps the note the typing left, such as a field Pinky could not
+	// read back; only a note that the key itself may not have arrived
+	// replaces it (keyVia).
+	enter := func() error { return b.key(ctx, driver.KeyEnter) }
 	c := b.d.companionClientFor(ctx, forBackground)
 	var refused error
 	if c != nil && b.d.comp.displays() {
@@ -544,6 +639,9 @@ func (b *Background) Type(ctx context.Context, text string, opt driver.TypeOptio
 	if err := check.after(ctx, text, opt.Append, opt.Submit, keys, refused, !b.d.keyTyping(ctx)); err != nil {
 		return err
 	}
+	if check == nil {
+		b.d.setInputNote(noteUnread)
+	}
 	if opt.Submit {
 		return enter()
 	}
@@ -552,12 +650,26 @@ func (b *Background) Type(ctx context.Context, text string, opt driver.TypeOptio
 
 // Key implements driver.Device.
 func (b *Background) Key(ctx context.Context, k driver.Key) error {
+	b.d.setInputNote("")
+	return b.key(ctx, k)
+}
+
+// key presses k on the display. Unlike Key it keeps the input note, so
+// that Type's enter does not drop what the typing noted.
+func (b *Background) key(ctx context.Context, k driver.Key) error {
 	code, ok := keycodes[k]
 	if !ok {
 		return fmt.Errorf("android: key %q: %w", k, driver.ErrUnsupported)
 	}
 	if err := b.ready(ctx); err != nil {
 		return err
+	}
+	c, err := b.inputClient(ctx)
+	if err != nil {
+		return err
+	}
+	if c != nil {
+		return b.keyVia(ctx, c, k, code)
 	}
 	return b.l.input(func() error { return b.l.key(code, 0) })
 }
@@ -642,6 +754,12 @@ func (b *Background) sinceLaunch() time.Duration {
 // found no app on the display, and it is time for one. t is the read's
 // tree, nil when the display was not tracked.
 func (b *Background) nudge(ctx context.Context, t *companion.Tree) {
+	// One at a time; while another read nudges, or the apps move to the
+	// main display, there is nothing to add.
+	if !b.nudging.TryLock() {
+		return
+	}
+	defer b.nudging.Unlock()
 	b.mu.Lock()
 	since := time.Since(b.launchedAt)
 	step, target := b.nudges, b.launch
@@ -752,8 +870,89 @@ func (b *Background) returnTheirs() {
 	}
 }
 
+// MoveAppsToMain implements driver.AppMover with the shell command
+// returnTheirs uses. `cmd activity stack list` lists each display's root
+// tasks from the top one down (RootWindowContainer.getAllRootTaskInfos
+// walks them top to bottom; Android 11's getAllStackInfos does the same),
+// and a root task moved to the main display lands on top of it, so they
+// move from the bottom one up and the one in front ends up in front. A
+// move that Android refuses can still print nothing (Task.reparent only
+// logs a task that cannot run on the main display), so the tasks are
+// listed again to see which moved.
+//
+// A read that finds the display empty afterwards must not start the app
+// there again (nudge), so the nudges of the last launch end first; one
+// under way finishes before the tasks are listed, and what it started
+// moves too.
+func (b *Background) MoveAppsToMain(ctx context.Context) (int, error) {
+	b.nudging.Lock()
+	b.mu.Lock()
+	b.nudges = 2 // as if both were sent; the next launch starts over
+	b.mu.Unlock()
+	b.nudging.Unlock()
+	roots, err := b.d.rootTasks(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("android: listing the apps on display %d: %w", b.display, err)
+	}
+	var ids []int // top first
+	for _, r := range roots {
+		if r.display == b.display {
+			ids = append(ids, r.id)
+		}
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	for _, id := range slices.Backward(ids) {
+		out, err := b.d.client.Shell(ctx, b.d.info.ID, fmt.Sprintf("cmd activity display move-stack %d 0", id))
+		if err != nil {
+			// The listing below says what moved before the phone stopped
+			// answering, or fails too.
+			b.d.cfg.logf("android: %s: moving task %d to the main display: %v", b.d.info.ID, id, err)
+			break
+		}
+		if len(bytes.TrimSpace(out)) > 0 {
+			b.d.cfg.logf("android: %s: moving task %d to the main display: %s", b.d.info.ID, id, firstLine(out))
+		}
+	}
+	after, err := b.d.rootTasks(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("android: listing the apps after moving them off display %d: %w", b.display, err)
+	}
+	where := make(map[int]int, len(after))
+	for _, r := range after {
+		where[r.id] = r.display
+	}
+	moved := 0
+	var left []int
+	for _, id := range ids {
+		switch disp, ok := where[id]; {
+		case !ok:
+			// It closed meanwhile: nothing of it is left on the display.
+		case disp == b.display:
+			left = append(left, id)
+		default:
+			moved++
+		}
+	}
+	if len(left) > 0 && left[0] == ids[0] {
+		return moved, fmt.Errorf("android: the app in front (task %d) stayed on display %d", ids[0], b.display)
+	}
+	if len(left) > 0 {
+		b.d.cfg.logf("android: %s: tasks %v stayed on display %d and close with it; %d moved to the main display", b.d.info.ID, left, b.display, moved)
+	} else {
+		b.d.cfg.logf("android: %s: moved %d tasks from display %d to the main display", b.d.info.ID, moved, b.display)
+	}
+	return moved, nil
+}
+
 // Apps implements driver.Device.
 func (b *Background) Apps(ctx context.Context) ([]driver.App, error) { return b.d.Apps(ctx) }
+
+// AppsNow implements driver.AppsNower.
+func (b *Background) AppsNow(ctx context.Context) ([]driver.App, error) { return b.d.AppsNow(ctx) }
+
+var _ driver.AppsNower = (*Background)(nil)
 
 // Stream implements driver.Device. The display's video size is fixed when
 // it is created, so opt is ignored.
@@ -826,11 +1025,114 @@ func (b *Background) VideoStats(ctx context.Context, since time.Time) (VideoStat
 	return VideoStats{Width: w, Height: h, Codec: string(b.l.codec), SettleBytes: b.l.settle.bytes(), Packets: b.l.stats.since(since)}, nil
 }
 
+// Ended implements driver.Ender: why the display ended by itself while
+// the phone stayed connected (its scrcpy session ended, or the companion
+// found it gone), nil while it works or before that is known. Its apps
+// closed with it, unless KeepContent was set.
+func (b *Background) Ended() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.gone
+}
+
+// setGone records why the display ended by itself and reports whether it
+// is the first reason; later ones are dropped.
+func (b *Background) setGone(why error) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.gone != nil {
+		return false
+	}
+	b.gone = why
+	return true
+}
+
+// watch waits for the display's session to end. When Pinky did not end
+// it and the phone still answers, the display ended by itself: Ended says
+// so, and the log keeps the server's last words. When the phone does not
+// answer, the display went with its connection, which the gateway handles
+// as the phone going offline.
+func (b *Background) watch() {
+	l, d := b.l, b.d
+	<-l.done
+	if b.closing.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err := d.client.Shell(ctx, d.info.ID, "true")
+	cancel()
+	if b.closing.Load() {
+		return
+	}
+	why := l.cause()
+	if why == nil {
+		why = errors.New("its session ended")
+	}
+	// Read after the phone answered, which gives the server's last lines
+	// time to arrive.
+	if err != nil {
+		d.cfg.logf("android: %s: background display %d closed, and the phone does not answer (%v): %v; the server's last words: %s",
+			d.info.ID, b.display, err, why, b.serverWords())
+		return
+	}
+	if b.setGone(why) {
+		d.cfg.logf("android: %s: background display %d closed while the phone stayed connected: %v; the server's last words: %s",
+			d.info.ID, b.display, why, b.serverWords())
+	}
+}
+
+// lose records that the companion found no display with the display's
+// id: Android removed it, whether or not its session still runs. The
+// gateway closes it and opens another (Ended).
+func (b *Background) lose(err error) {
+	if b.closing.Load() || !b.setGone(err) {
+		return
+	}
+	state := "its session still runs"
+	if b.l != nil && b.l.ended() {
+		state = fmt.Sprintf("its session ended (%v)", b.l.cause())
+	}
+	b.d.cfg.logf("android: %s: background display %d is gone (%v), and %s; the server's last words: %s",
+		b.d.info.ID, b.display, err, state, b.serverWords())
+}
+
+// serverWords returns the last lines the display's scrcpy server logged.
+func (b *Background) serverWords() string {
+	if b.l == nil || b.l.s == nil {
+		return "none"
+	}
+	return lastWords(b.l.s.Logs())
+}
+
+// lastWords joins the last few non-empty log lines, each cut short, for a
+// log line saying why a session ended.
+func lastWords(lines []string) string {
+	var out []string
+	for _, s := range lines {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) > 8 {
+		out = out[len(out)-8:]
+	}
+	if len(out) == 0 {
+		return "none"
+	}
+	for i, s := range out {
+		if len(s) > 300 {
+			out[i] = strings.ToValidUTF8(s[:300], "") + "…"
+		}
+	}
+	return strings.Join(out, " | ")
+}
+
 // Close implements driver.Device. Unless KeepContent was set, the apps on
 // the display close with it. Where Pinky keeps the phone dark for the
 // display, Close first lets the phone time out by itself (up to
 // darkWindDown), so it is left asleep as it was.
 func (b *Background) Close() error {
+	b.closing.Store(true)
 	b.closeOnce.Do(func() {
 		defer close(b.closed)
 		defer b.d.removeBackground(b)
@@ -853,5 +1155,7 @@ var (
 	_ driver.Clipboard    = (*Background)(nil)
 	_ driver.Settler      = (*Background)(nil)
 	_ driver.Files        = (*Background)(nil)
+	_ driver.Ender        = (*Background)(nil)
+	_ driver.AppMover     = (*Background)(nil)
 	_ driver.Backgrounder = (*Device)(nil)
 )

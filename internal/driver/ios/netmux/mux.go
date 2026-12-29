@@ -2,7 +2,9 @@
 // Wi-Fi, for systems whose usbmuxd does not list them there by itself:
 // Linux, where libimobiledevice's usbmuxd has no network support, and
 // Windows, where Apple's lists a phone on Wi-Fi only while it is on a
-// cable too.
+// cable too. On macOS it is only for iPhones Apple's usbmuxd does not
+// reach: a phone whose own Personal Hotspot the Mac is on, and the virtual
+// iPhones of vphone 3.x, each on a usbmuxd of its machine's (machine.go).
 //
 // A Mux serves the usbmuxd protocol on a socket of its own. It hands
 // everything about phones on a cable to the system's usbmuxd (the
@@ -53,6 +55,12 @@ type Mux struct {
 	upDown bool            // the upstream did not answer the last ListDevices
 	upNet  map[string]bool // UDIDs the upstream listed on the network last
 
+	// Virtual iPhones' machines with a usbmuxd of their own (machine.go).
+	machines    []string                    // their sockets
+	mphones     map[machineKey]machinePhone // the phones on them, as of the last ListDevices
+	mudid       map[string]machinePhone     // the same, by UDID
+	nextMachine int
+
 	// DialTimeout bounds connecting to a phone on the network.
 	DialTimeout time.Duration
 
@@ -67,13 +75,16 @@ type Mux struct {
 	// (LockdownDir). The Finder reads them there while that usbmuxd is not
 	// running: libimobiledevice's exits once no phone is on a cable
 	// (usbmuxd --systemd), and udev starts it again when one is plugged in.
+	// "" for none, as on macOS: the records are read through the system's
+	// usbmuxd only.
 	PairDir string
 	// ServePairDir answers clients' ReadPairRecord from PairDir too while
 	// the system's usbmuxd is not running. Not on Windows (New), where the
 	// Mux listens on a loopback port any local user can reach and the pair
 	// records, the computer's private key among them, are readable by
 	// administrators only: a Pinky run as one would hand them out. Apple's
-	// usbmuxd keeps running there anyway.
+	// usbmuxd keeps running there anyway, as launchd keeps it on macOS,
+	// which has no PairDir either.
 	ServePairDir bool
 }
 
@@ -97,8 +108,8 @@ func New(upstream string, log *slog.Logger) *Mux {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Mux{upstream: upstream, log: log, phones: map[string]netPhone{}, nextID: firstNetworkID, DialTimeout: 5 * time.Second,
-		PairDir: LockdownDir, ServePairDir: runtime.GOOS != "windows"}
+	return &Mux{upstream: upstream, log: log, phones: map[string]netPhone{}, nextID: firstNetworkID, nextMachine: firstMachineID, DialTimeout: 5 * time.Second,
+		PairDir: LockdownDir, ServePairDir: runtime.GOOS != "windows" && runtime.GOOS != "darwin"}
 }
 
 // SetPhones sets the phones on the network. A phone keeps its DeviceID
@@ -286,6 +297,10 @@ func (m *Mux) serve(c net.Conn) {
 				m.connectNetwork(c, h.Tag, p, bits.ReverseBytes16(req.PortNumber))
 				return
 			}
+			if p, ok := m.machineByID(req.DeviceID); ok {
+				m.connectMachine(c, h.Tag, p, req.PortNumber)
+				return
+			}
 			_, rbody, err := relay(h, body)
 			if err != nil {
 				return
@@ -339,6 +354,15 @@ func (m *Mux) listDevices(c net.Conn, h header, body []byte) error {
 		DeviceList []map[string]any
 	}
 	rh, err := m.upstreamList(h, body, &list)
+	listed := map[string]bool{}
+	for _, d := range list.DeviceList {
+		if props, ok := d["Properties"].(map[string]any); ok {
+			if id, ok := props["SerialNumber"].(string); ok {
+				listed[id] = true
+			}
+		}
+	}
+	machine := m.machineList(listed)
 	m.mu.Lock()
 	changed := m.upDown != (err != nil)
 	m.upDown = err != nil
@@ -348,7 +372,7 @@ func (m *Mux) listDevices(c net.Conn, h header, body []byte) error {
 		m.log.Debug("netmux: the system's usbmuxd answers", "ok", err == nil, "err", err)
 	}
 	if err != nil {
-		if len(m.Phones()) == 0 {
+		if len(m.Phones()) == 0 && len(machine) == 0 {
 			return err
 		}
 		rh, list.DeviceList = header{Version: 1, Request: 8, Tag: h.Tag}, nil
@@ -373,6 +397,9 @@ func (m *Mux) listDevices(c net.Conn, h header, body []byte) error {
 	}
 	m.mu.Unlock()
 	sort.Slice(phones, func(i, j int) bool { return phones[i].id < phones[j].id })
+	for _, p := range machine {
+		list.DeviceList = append(list.DeviceList, machineEntry(p))
+	}
 	for _, p := range phones {
 		list.DeviceList = append(list.DeviceList, map[string]any{
 			"DeviceID":    p.id,
@@ -434,8 +461,12 @@ func (m *Mux) answerFromPairDir(c net.Conn, tag uint32, req request) error {
 	return writePlist(c, tag, map[string]any{"PairRecordData": data})
 }
 
-// pairFile reads a phone's pair record, by UDID, from PairDir.
+// pairFile reads a phone's pair record, by UDID, from PairDir. Without
+// one it reads nothing, not the current folder.
 func (m *Mux) pairFile(name string) ([]byte, error) {
+	if m.PairDir == "" {
+		return nil, errors.New("netmux: no folder of pair records")
+	}
 	if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
 		return nil, fmt.Errorf("netmux: bad pair record name %q", name)
 	}

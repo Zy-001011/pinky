@@ -173,12 +173,14 @@ func needKind(n gateway.NeedView) string {
 // emulators count apart from phones: "ios_simulator", "android_emulator".
 func platformName(info driver.Info) string {
 	switch {
-	case info.Platform != driver.Android && info.Platform != driver.IOS:
+	case info.Platform != driver.Android && info.Platform != driver.IOS && info.Platform != driver.Harmony:
 		return "other"
 	case info.Virtual && info.Platform == driver.IOS:
 		return "ios_simulator"
-	case info.Virtual:
+	case info.Virtual && info.Platform == driver.Android:
 		return "android_emulator"
+	case info.Virtual:
+		return "other"
 	}
 	return string(info.Platform)
 }
@@ -194,7 +196,7 @@ func connectionName(c string) string {
 // backendName keeps the backends the drivers name.
 func backendName(b string) string {
 	switch b = strings.ToLower(strings.TrimSpace(b)); b {
-	case "scrcpy", "companion", "adb", "coredevice", "wda", "mirroring", "fake", "demo":
+	case "scrcpy", "companion", "adb", "coredevice", "wda", "mirroring", "fake", "demo", "hdc":
 		return b
 	case "":
 		return ""
@@ -243,7 +245,7 @@ var knownRules = map[string]bool{
 	"Blocked by you": true, "credentials": true, "Finance apps": true, "Password managers": true,
 	"Task apps": true, "Agent scope": true, "New agent": true, "Files": true, "Recordings": true, "App logs": true,
 	"Installing from the computer": true, "Uninstalling apps": true, "Pinky's own apps": true, "System apps": true,
-	"Phone settings": true,
+	"Phone settings": true, "After Stop": true,
 }
 
 func ruleName(rule string) string {

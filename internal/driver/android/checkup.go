@@ -13,6 +13,7 @@ import (
 
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/driver/android/adb"
+	"github.com/DIYgod/pinky/internal/driver/android/companion"
 	"github.com/DIYgod/pinky/internal/driver/android/mdns"
 )
 
@@ -87,15 +88,33 @@ func (d *Device) checkCompanion(ctx context.Context) driver.Check {
 	switch cs {
 	case driver.CompanionOn, driver.CompanionReady:
 		c.Status = driver.CheckPass
+	case driver.CompanionManualOn:
+		c.Status = driver.CheckPass
+		c.Detail += ": the person turned its service on on a phone that does not let Pinky turn it on or off over USB debugging, " +
+			"so it stays on until they turn it off on the phone; the phone's apps, banking apps among them, can see it while it is on"
 	case driver.CompanionOff:
 		c.Status, c.Fix = driver.CheckFail, driver.FixTurnOnCompanion
 		if f := d.companionFailure(); f != nil {
 			c.Detail += ": " + f.Error()
 		}
+	case driver.CompanionManual:
+		// Turn on would write the setting again, which this phone ignores.
+		c.Status, c.Fix = driver.CheckFail, driver.FixTurnOnCompanionByHand
+		c.Detail += ": " + companion.IgnoredDetail
 	case driver.CompanionMissing:
 		c.Status, c.Fix = driver.CheckFail, driver.FixInstallCompanion
-	case driver.CompanionOutdated, driver.CompanionPublicKey:
+	case driver.CompanionOutdated:
 		c.Status, c.Fix = driver.CheckWarn, driver.FixUpdateCompanion
+	case driver.CompanionPublicKey, driver.CompanionSignedElsewhere:
+		// The same fix, which the client offers as a reinstall once the
+		// person confirms: an Update alone refuses (ErrNeedsReplace).
+		c.Status, c.Fix = driver.CheckWarn, driver.FixUpdateCompanion
+		c.Detail += ": signed with another key, so only a reinstall, which deletes the app's data, replaces it"
+	case driver.CompanionNewerElsewhere:
+		// No fix Pinky can make: the person uninstalls it on the phone.
+		c.Status, c.Fix = driver.CheckWarn, driver.FixReinstallCompanionByHand
+		c.Detail += ": a newer build signed with another key, which Android does not replace with an older one, so Pinky removes nothing; " +
+			"uninstalling it on the phone, which deletes the app's data, lets Pinky install its own"
 	default: // this build of Pinky carries no companion app
 		c.Status, c.Detail = driver.CheckSkip, "this build of Pinky has no companion app to install"
 	}

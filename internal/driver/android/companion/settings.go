@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/DIYgod/pinky/internal/driver"
 )
 
 // settingKey is the only setting Pinky changes on a phone, and only its own
@@ -24,35 +26,104 @@ type restoreState struct {
 	list  []string // its components
 }
 
+// IgnoredDetail is the Detail of the error Enable and TurnOn return on a
+// phone that takes their change to enabled_accessibility_services without
+// an error and does not keep Pinky's entry: vivo's OriginOS 6 (issue #94).
+const IgnoredDetail = "the phone took the change to " + settingKey + " without an error but did not keep Pinky's entry in it, " +
+	"so it does not let Pinky turn the service on over USB debugging; the person can turn on Pinky in the phone's accessibility settings by hand"
+
+// settingIgnored is the error of Enable and TurnOn when the phone did not
+// keep their change.
+func settingIgnored() error {
+	return &driver.CompanionStartError{Reason: driver.CompanionStartSettingIgnored, Detail: IgnoredDetail}
+}
+
+// notUnlockedDetail is the Detail of the error Enable and TurnOn return
+// when the phone has not been unlocked since it started (Direct Boot /
+// RUNNING_LOCKED).
+const notUnlockedDetail = "the phone was not unlocked since it started"
+
+// notUnlocked is the error of Enable and TurnOn while user 0 is in Direct
+// Boot: Android does not bind Pinky's non-directBootAware accessibility
+// service until the first unlock.
+func notUnlocked() error {
+	return &driver.CompanionStartError{Reason: driver.CompanionStartNotUnlocked, Detail: notUnlockedDetail}
+}
+
+// UserStateCmd prints the state of user 0, which Android keeps
+// RUNNING_LOCKED (Direct Boot) from the phone's start until its first
+// unlock.
+const UserStateCmd = "am get-started-user-state 0"
+
+// BootLocked reports whether out, what UserStateCmd prints, says that user 0
+// has not been unlocked since the phone started. Android prints
+// "[UserState: id=0, state=RUNNING_LOCKED, lastState=BOOTING, ...]", and
+// lastState still names RUNNING_LOCKED while the phone unlocks
+// (RUNNING_UNLOCKING), so only the word after "state=" counts. Output
+// without one counts as locked when it names RUNNING_LOCKED, and anything
+// else, such as "User is not started: 0", as unlocked.
+func BootLocked(out string) bool {
+	i := strings.Index(out, "state=")
+	if i < 0 {
+		return strings.Contains(out, "RUNNING_LOCKED")
+	}
+	s := out[i+len("state="):]
+	s = s[:len(s)-len(strings.TrimLeft(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_"))]
+	return s == "BOOTING" || s == "RUNNING_LOCKED"
+}
+
+// userLocked reports whether user 0 has not been unlocked since the phone
+// started (Direct Boot, BootLocked). When the command fails or is absent on
+// a ROM, it returns false so Enable proceeds as before.
+func (c *Client) userLocked(ctx context.Context) bool {
+	out, err := c.run.Shell(ctx, UserStateCmd)
+	return err == nil && BootLocked(out)
+}
+
 // Enable turns the companion's accessibility service on for a task and
 // waits until it answers. It reads enabled_accessibility_services, adds
 // only Pinky's own service and keeps every other entry. If the service was
 // already on (the person enabled it, or an earlier run did not clean up),
 // the setting is left alone and Disable will not turn it off.
 //
-// If the service does not answer within 10 seconds, Enable restores the
-// setting itself and returns the error.
+// If user 0 has not been unlocked since the phone started (Direct Boot,
+// RUNNING_LOCKED), Enable fails at once with driver.CompanionStartNotUnlocked
+// without writing the setting or waiting 10 seconds, so unlocking after a
+// reboot can fall back to uiautomator before the lock screen times out.
+//
+// It reads the setting back after changing it: a phone that did not keep
+// Pinky's entry (vivo's OriginOS 6 takes the change without an error and
+// keeps nothing) fails at once with a *driver.CompanionStartError whose
+// Reason is driver.CompanionStartSettingIgnored. If the service does not
+// answer within 10 seconds, Enable restores the setting itself and
+// returns the error.
 func (c *Client) Enable(ctx context.Context) error {
 	c.setMu.Lock()
 	defer c.setMu.Unlock()
+	if c.userLocked(ctx) {
+		return notUnlocked()
+	}
 	wrote := false
+	var err error
 	if c.restore == nil {
-		raw, unset, err := c.readSetting(ctx)
-		if err != nil {
-			return err
+		raw, unset, rerr := c.readSetting(ctx)
+		if rerr != nil {
+			return rerr
 		}
 		list := parseServices(raw)
 		if !slices.ContainsFunc(list, c.isOurs) {
 			st := &restoreState{raw: raw, unset: unset, list: list}
-			value := strings.Join(append(slices.Clone(list), c.app.Component()), ":")
-			if err := c.writeSetting(ctx, value, false); err != nil {
+			if err := c.writeSetting(ctx, c.withOurs(list), false); err != nil {
 				return err
 			}
 			c.restore = st
 			wrote = true
+			err = c.kept(ctx)
 		}
 	}
-	err := c.waitReady(ctx, startWait)
+	if err == nil {
+		err = c.waitReady(ctx, startWait)
+	}
 	if err != nil && wrote {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -110,8 +181,9 @@ func (c *Client) restoreLocked(ctx context.Context) error {
 // client's Install button): it adds only Pinky's entry to
 // enabled_accessibility_services, keeps every other entry, waits until
 // the service answers, and stops the app's idle backstop (idle_disable_ms
-// 0), which would otherwise turn the service off after three minutes
-// without a connection. Unlike Enable, a later Disable leaves it on.
+// 0), which would otherwise turn the service off after a minute without a
+// connection. Unlike Enable, a later Disable leaves it on. Like Enable, it
+// fails at once on a phone that does not keep its change.
 func (c *Client) TurnOn(ctx context.Context) error {
 	if err := c.turnOn(ctx); err != nil {
 		return err
@@ -122,6 +194,9 @@ func (c *Client) TurnOn(ctx context.Context) error {
 func (c *Client) turnOn(ctx context.Context) error {
 	c.setMu.Lock()
 	defer c.setMu.Unlock()
+	if c.userLocked(ctx) {
+		return notUnlocked()
+	}
 	c.restore = nil
 	raw, _, err := c.readSetting(ctx)
 	if err != nil {
@@ -129,12 +204,35 @@ func (c *Client) turnOn(ctx context.Context) error {
 	}
 	list := parseServices(raw)
 	if !slices.ContainsFunc(list, c.isOurs) {
-		value := strings.Join(append(slices.Clone(list), c.app.Component()), ":")
-		if err := c.writeSetting(ctx, value, false); err != nil {
+		if err := c.writeSetting(ctx, c.withOurs(list), false); err != nil {
+			return err
+		}
+		if err := c.kept(ctx); err != nil {
 			return err
 		}
 	}
 	return c.waitReady(ctx, startWait)
+}
+
+// withOurs is the setting's value for list with Pinky's entry added.
+func (c *Client) withOurs(list []string) string {
+	return strings.Join(append(slices.Clone(list), c.app.Component()), ":")
+}
+
+// kept reads the setting back after Pinky added its entry, and returns
+// settingIgnored when the entry is not there: some phones take the change
+// without an error and keep nothing of it (vivo's OriginOS 6, issue #94),
+// and waiting for a service that cannot come on would only end in a
+// timeout and a probe that blames the service.
+func (c *Client) kept(ctx context.Context) error {
+	raw, _, err := c.readSetting(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(parseServices(raw), c.isOurs) {
+		return settingIgnored()
+	}
+	return nil
 }
 
 // KeepEnabled makes Disable leave the service on: another client turned

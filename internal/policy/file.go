@@ -3,6 +3,7 @@ package policy
 import (
 	_ "embed"
 	"fmt"
+	"slices"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -21,8 +22,21 @@ type File struct {
 	ReadOnlyDevices []string `yaml:"read_only_devices"`
 	// MaskCodes masks one-time codes on the screen and in events, and
 	// covers them in screenshots (codes.go). Default true.
-	MaskCodes *bool  `yaml:"mask_codes"`
-	Rules     []Rule `yaml:"rules"`
+	MaskCodes *bool `yaml:"mask_codes"`
+	// VirtualCredentials lets agents type into password and one-time-code
+	// fields, and tap an app's own passcode keypad, on virtual phones (an
+	// emulator or a Simulator on this computer), for signing in with test
+	// accounts. Phones go by PhoneCredentials. Default false.
+	VirtualCredentials bool `yaml:"virtual_credentials,omitempty"`
+	// PhoneCredentials lets agents type into password and one-time-code
+	// fields on phones (not virtual ones), for signing in with test
+	// accounts: each time it asks the person (rule credentials), who may
+	// always allow it in that app (an Exemption). Never where the field
+	// may take the phone's own passcode (PhoneLockScreen), never into an
+	// app's hidden passcode keypad, and never without ref beside a
+	// password field. Default false: refused, as before.
+	PhoneCredentials bool   `yaml:"phone_credentials,omitempty"`
+	Rules            []Rule `yaml:"rules"`
 	// AlwaysAllow holds the person's "Always allow" answers to approvals
 	// (see Exemption), oldest first.
 	AlwaysAllow []Exemption `yaml:"always_allow,omitempty"`
@@ -93,16 +107,19 @@ func knownAction(a string) bool {
 // paths. A missing rules file is created with the bundled defaults, and a
 // missing app file with a commented template, so the person can edit both.
 // Empty paths use the bundled defaults without touching the disk. The
-// engine takes in later edits of the files (see Refresh).
+// engine takes in later edits of the files (see Refresh). A file with
+// fields Pinky does not know is no reason not to start: the rest of it is in
+// force, and Problems and the next Refresh say so.
 func Load(rulesPath, appsPath string) (*Engine, error) {
 	e := New(DefaultFile(), nil)
 	e.rulesDisk.path, e.appsDisk.path = rulesPath, appsPath
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.refreshLocked(true)
-	e.changes, e.version = nil, 0
+	e.changes = slices.DeleteFunc(e.changes, func(c FileChange) bool { return c.Err == nil })
+	e.version = 0
 	for _, d := range []*diskFile{&e.rulesDisk, &e.appsDisk} {
-		if d.err != nil {
+		if _, ok := d.err.(unknownFields); d.err != nil && !ok {
 			return nil, fmt.Errorf("%s: %w", d.path, d.err)
 		}
 	}

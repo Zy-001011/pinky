@@ -21,11 +21,13 @@ type switchWDA struct {
 	mu          sync.Mutex
 	orientation string // UIDeviceOrientation…
 	stuck       bool   // the app only runs upright: POST /orientation fails, the device turns
+	stays       bool   // the same on iOS 27: the device stays too
 	style       string
 	lat, lon    *float64
 	locale      string
 	appState    int // XCUIApplicationState of every app
 	calls       []string
+	launched    func() // runs once an app opened, before the answer
 }
 
 func (f *switchWDA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +50,11 @@ func (f *switchWDA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET /wda/deviceOrientation":
 		fmt.Fprintf(w, `{"value":%q}`, f.orientation)
 	case "POST /orientation":
+		if f.stays {
+			w.WriteHeader(500)
+			fmt.Fprint(w, `{"value":{"error":"unknown error","message":"Unable To Rotate Device"}}`)
+			return
+		}
 		f.orientation = map[string]string{"PORTRAIT": "UIDeviceOrientationPortrait", "LANDSCAPE": "UIDeviceOrientationLandscapeLeft",
 			"UIA_DEVICE_ORIENTATION_LANDSCAPERIGHT":      "UIDeviceOrientationLandscapeRight",
 			"UIA_DEVICE_ORIENTATION_PORTRAIT_UPSIDEDOWN": "UIDeviceOrientationPortraitUpsideDown"}[body["orientation"].(string)]
@@ -78,6 +85,11 @@ func (f *switchWDA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.lat, f.lon = nil, nil
 		fmt.Fprint(w, `{"value":null}`)
 	case "POST /wda/apps/terminate", "POST /wda/apps/launch":
+		if route == "POST /wda/apps/launch" && f.launched != nil {
+			f.launched()
+			<-r.Context().Done()
+			return
+		}
 		fmt.Fprint(w, `{"value":true}`)
 	case "POST /wda/apps/state":
 		fmt.Fprintf(w, `{"value":%d}`, f.appState)
@@ -138,6 +150,18 @@ func TestWDASwitches(t *testing.T) {
 	if err := d.SetSwitch(ctx, driver.SwitchRotation, "landscape"); err != nil {
 		t.Fatalf("turn with an upright app: %v", err)
 	}
+	// On iOS 27 the device stays as the app in front allows: said in words,
+	// not in WDA's.
+	f.mu.Lock()
+	f.stays = true
+	f.mu.Unlock()
+	if err := d.SetSwitch(ctx, driver.SwitchRotation, "reverse_landscape"); err == nil ||
+		err.Error() != "the app in front does not turn reverse landscape, so the phone stayed landscape" {
+		t.Fatalf("turn where the device stays: %v", err)
+	}
+	f.mu.Lock()
+	f.stays = false
+	f.mu.Unlock()
 	if err := d.SetSwitch(ctx, driver.SwitchRotation, "auto"); !errors.Is(err, driver.ErrUnsupported) {
 		t.Fatalf("auto: %v", err)
 	}
@@ -206,6 +230,25 @@ func TestWDALaunchLocale(t *testing.T) {
 	}
 	if got := f.took("POST /wda/apps/terminate"); len(got) != 3 {
 		t.Fatalf("quit an app that no longer runs: %q", got)
+	}
+}
+
+// A launch cancelled before the phone's answer may have opened the app in
+// the language: it still says how to put that back.
+func TestWDALaunchLocaleCancelledMidway(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f, d := newSwitchWDA(t)
+	f.appState, f.launched = 4, cancel
+	restore, err := d.LaunchLocale(ctx, "com.apple.Preferences", driver.Locale{Language: "ja"})
+	if err == nil || restore == nil {
+		t.Fatalf("launch: %v (restore %v)", err, restore != nil)
+	}
+	if err := restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.took("POST /wda/apps/terminate"); len(got) != 2 {
+		t.Fatalf("terminate calls %q: the app stays in Japanese", got)
 	}
 }
 

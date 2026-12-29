@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/DIYgod/pinky/internal/driver"
+	goios "github.com/danielpaulus/go-ios/ios"
 )
 
 // fakeStream is a stream fed by hand: what the receive loop would pass on.
@@ -16,6 +19,7 @@ type fakeStream struct {
 	t   *testing.T
 	m   *media
 	seq uint16
+	ts  uint32 // the RTP time of the last frame keyFrame fed
 }
 
 func newFakeStream(t *testing.T) *fakeStream {
@@ -177,6 +181,87 @@ func TestWireSummary(t *testing.T) {
 	}
 }
 
+func TestTunnelSummary(t *testing.T) {
+	d := TunnelStats{
+		InPackets: 412, InBytes: 61234, InUDP: 180, OutPackets: 377, UDPNoSocket: 178, UDPBadChecksum: 2,
+		IPWrongAddress: 1, TCPRetransmits: 3,
+	}
+	got := tunnelSummary("USB", "[fd7b:2e8c:1d3a::2]:52000", 3040*time.Millisecond, d)
+	want := "over USB, in the 3s after the start request: 412 packets in (61234 bytes), 180 of them UDP; " +
+		"0 datagrams to the video socket [fd7b:2e8c:1d3a::2]:52000; dropped: 178 to a port without a socket, " +
+		"2 bad UDP checksums, 0 bad UDP lengths, 1 to another address, 0 bad IPv6 headers"
+	if got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	full := tunnelSummary("Wi-Fi", "[fd7b:2e8c:1d3a::2]:52000", time.Second, TunnelStats{InPackets: 90, InBytes: 99000, InUDP: 90, UDPReceived: 90, UDPBufferDrops: 4})
+	if !strings.HasPrefix(full, "over Wi-Fi, in the 1s after") || !strings.HasSuffix(full, "0 bad IPv6 headers, 4 with the socket's buffer full") {
+		t.Errorf("buffer drops: %q", full)
+	}
+
+	// The checkup's detail tells it after what came over the wire; the
+	// error's message stays as it was.
+	nv := (*noVideoError)(nil).with(noVideoTry{
+		Display: 1, Answer: "payload 100, 1296x2800, 60 fps", Wire: "0 RTP packets (0 bytes), 0 RTCP", Tunnel: got,
+	}, context.DeadlineExceeded, nil)
+	if want := "no displays listed. Display 1: answer payload 100, 1296x2800, 60 fps; 0 RTP packets (0 bytes), 0 RTCP. Tunnel " + got + "."; nv.Detail() != want {
+		t.Errorf("detail\n got %q\nwant %q", nv.Detail(), want)
+	}
+	if got := nv.Error(); got != "no video from the device (display 1): context deadline exceeded" {
+		t.Errorf("error %q", got)
+	}
+}
+
+// A stream that gets no picture says what its tunnel took in from the
+// stream start request on, and over what.
+func TestNoVideoTunnel(t *testing.T) {
+	tn := newTestTunnel(t)
+	conn, err := tn.ListenUDP(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	local := conn.LocalAddr().(*net.UDPAddr)
+	tn.deliver(udpPacket(testTunnelDevice, testTunnelHost, 51000, 9, []byte("a packet from before")))
+
+	f := newFakeStream(t)
+	usb := goios.DeviceEntry{Properties: goios.DeviceProperties{SerialNumber: "duo", ConnectionType: "USB"}}
+	at := tn.Stats()
+	f.m.l, f.m.tunnelAt, f.m.local = &link{udid: "duo", base: usb, tunnel: tn}, &at, local
+	// Before anything came, a VPN on the phone may be why, but not to Pinky on
+	// the phone itself, which needs its own.
+	if try := f.m.noVideoTry(); !try.Silent {
+		t.Errorf("nothing came, and the try is not silent: %+v", try)
+	}
+	f.m.l.tunnelOnly = true
+	if try := f.m.noVideoTry(); try.Silent {
+		t.Errorf("Pinky on the phone blames a VPN: %+v", try)
+	}
+	f.m.l.tunnelOnly = false
+	video := udpPacket(testTunnelDevice, testTunnelHost, 51000, uint16(local.Port), []byte("rtp"))
+	stray := udpPacket(testTunnelDevice, testTunnelHost, 51000, 9, []byte("rtp"))
+	tn.deliver(video)
+	tn.deliver(stray)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	var nv *noVideoError
+	if err := f.m.waitReady(ctx); !errors.As(err, &nv) || len(nv.tries) != 1 {
+		t.Fatalf("waitReady: %v", err)
+	}
+	if nv.tries[0].Silent {
+		t.Error("UDP came, and the try is silent")
+	}
+	got := nv.tries[0].Tunnel
+	want := fmt.Sprintf("2 packets in (%d bytes), 2 of them UDP; 1 datagrams to the video socket %s; "+
+		"dropped: 1 to a port without a socket, 0 bad UDP checksums", len(video)+len(stray), local)
+	if !strings.HasPrefix(got, "over USB, in the ") || !strings.Contains(got, want) {
+		t.Errorf("got %q, want it to tell %q", got, want)
+	}
+	if !strings.Contains(nv.Detail(), ". Tunnel over USB, in the ") {
+		t.Errorf("detail %q", nv.Detail())
+	}
+}
+
 func TestAnswerSummary(t *testing.T) {
 	raw := map[string]any{"connection": map[string]any{"streamConfig": map[string]any{
 		"RxPayloadType": uint64(100),
@@ -231,5 +316,27 @@ func TestProviderOpenChecks(t *testing.T) {
 	p.noteOpen("duo", nil)
 	if p.OpenChecks("duo") != nil {
 		t.Fatal("kept after an open that worked")
+	}
+}
+
+// Nothing of the video, on any display, points at a VPN on the phone; a
+// stream that brought something, or a start the phone refused, does not.
+func TestNoVideoNamesAVPN(t *testing.T) {
+	silent := noVideoTry{Display: 1, Silent: true}
+	for _, c := range []struct {
+		name  string
+		tries []noVideoTry
+		want  bool
+	}{
+		{"nothing came", []noVideoTry{silent}, true},
+		{"nothing from two displays", []noVideoTry{silent, {Display: 2, Silent: true}}, true},
+		{"packets came", []noVideoTry{{Display: 1}}, false},
+		{"one display sent packets", []noVideoTry{silent, {Display: 2}}, false},
+		{"a refused start", []noVideoTry{silent, {Display: 2, Err: context.Canceled}}, false},
+	} {
+		err := &noVideoError{cause: context.DeadlineExceeded, tries: c.tries}
+		if got := strings.Contains(err.Error(), "VPN"); got != c.want {
+			t.Errorf("%s: %q", c.name, err)
+		}
 	}
 }

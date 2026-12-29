@@ -26,10 +26,14 @@ type droidState struct {
 	// this computer, to say what to try when no prompt shows.
 	waiting map[string]time.Time
 	// host is what the computer lacks for Android phones (the bundled
-	// adb's HostCheck), asked every 2 s while the steps show.
+	// adb's HostCheck), asked every 2 s while the steps show. hostSeq
+	// counts the adb server's restarts from Add phone
+	// (afterServerRestart), so that an answer asked for before one is
+	// dropped.
 	host     driver.HostCheck
 	hostAt   time.Time
 	hostBusy bool
+	hostSeq  int
 }
 
 // hostCheckLister is a gateway that says what the computer lacks for each
@@ -39,7 +43,9 @@ type hostCheckLister interface {
 }
 
 // androidHost returns what the computer lacks for Android phones, asking
-// the gateway off the UI thread every 2 s.
+// the gateway off the UI thread every 2 s. An answer to a question asked
+// before the adb server restarted from Add phone is dropped, and the next
+// frame asks again (afterServerRestart).
 func (a *app) androidHost(c *mg.Context) driver.HostCheck {
 	st := &a.droid
 	hc, ok := a.api.(hostCheckLister)
@@ -48,9 +54,15 @@ func (a *app) androidHost(c *mg.Context) driver.HostCheck {
 	}
 	if !st.hostBusy && time.Since(st.hostAt) >= 2*time.Second {
 		st.hostBusy = true
+		seq := st.hostSeq
 		go func() {
 			h := hc.HostChecks()[driver.Android]
-			a.post(func() { st.host, st.hostAt, st.hostBusy = h, time.Now(), false })
+			a.post(func() {
+				st.hostBusy = false
+				if st.hostSeq == seq {
+					st.host, st.hostAt = h, time.Now()
+				}
+			})
 		}()
 	}
 	c.After(2 * time.Second)
@@ -99,10 +111,15 @@ func (a *app) addAndroid(c *mg.Context) {
 		a.recognize(*d, run)
 	}
 	a.brandPicker(c, d)
-	// adb that does not work keeps any phone from showing up: say so first.
+	// adb that does not work keeps any phone from showing up: say so first,
+	// with Restart adb server… under an adb server that cannot reach the
+	// network (adbserver.go).
 	if h := a.androidHost(c); h.Missing != "" {
-		if words := hostWords(h.Missing); words != "" {
+		if words := hostWords(h.Missing, h.Detail); words != "" {
 			guideProblem(c, words, h.Detail)
+			if h.Missing == "adb_no_network" {
+				a.serverRestartAt(c, "host")
+			}
 		}
 	}
 	b := brandByID(nonEmpty(st.brand, "other"))
@@ -161,6 +178,13 @@ func (a *app) addAndroid(c *mg.Context) {
 			s.step = "qr"
 			s.snapshot(a)
 		}
+		// An Android 10 phone cannot pair over Wi-Fi: one switched to Wi-Fi
+		// elsewhere is reached by its address (addAddress).
+		if _, ok := a.api.(wifiConnector); ok && linkButton(c, locales.AddAndroidAddress()).Clicked() {
+			s.step = "address"
+			s.pair.formErr = ""
+			s.snapshot(a)
+		}
 		if _, ok := a.api.(tailnetter); ok && linkButton(c, locales.AddAndroidTailnet()).Clicked() {
 			s.step = "tailnet"
 			s.snapshot(a)
@@ -173,7 +197,7 @@ func (a *app) brandPicker(c *mg.Context, d *gateway.DeviceView) {
 	p := pal(c)
 	st := &a.droid
 	mg.Column(c).Gap(8).Children(func() {
-		mg.Text(c, locales.AddAndroidBrandQuestion()).FontSize(13).FontWeight(600)
+		mg.Text(c, locales.AddAndroidBrandQuestion()).FontSize(fsSmall).FontWeight(fwSemibold)
 		mg.Row(c).Gap(6).Wrap().Role(mg.RoleRadioGroup).Label(locales.AddAndroidBrandQuestion()).Children(func() {
 			for _, b := range brands() {
 				opt := mg.RadioBase(c.Key(b.id), &st.brand, b.id).Padding(5, 11).Radius(14).AlignItems(mg.Center).Label(b.name())
@@ -186,7 +210,7 @@ func (a *app) brandPicker(c *mg.Context, d *gateway.DeviceView) {
 					border = p.ink3
 				}
 				opt.Border(1, border).Background(bg).Children(func() {
-					mg.Text(c, b.name()).FontSize(13).FontWeight(500).TextColor(ink)
+					mg.Text(c, b.name()).FontSize(fsSmall).FontWeight(fwMedium).TextColor(ink)
 				})
 			}
 		})
@@ -197,12 +221,12 @@ func (a *app) brandPicker(c *mg.Context, d *gateway.DeviceView) {
 					msg = locales.AddAndroidRecognized(rd.Info.Name, run.view.System)
 				}
 				mg.Row(c).Gap(6).AlignItems(mg.Start).Children(func() {
-					mg.Icon(c, icCheck).FontSize(13).TextColor(p.green).Margin(2, 0, 0, 0)
-					mg.Text(c, msg).FontSize(12.5).TextColor(p.ink2).Grow(1).MinWidth(0)
+					mg.Icon(c, icCheck).FontSize(iconSmall).TextColor(p.green).Margin(2, 0, 0, 0)
+					mg.Text(c, msg).FontSize(fsSmall).TextColor(p.ink2).Grow(1).MinWidth(0)
 				})
 			}
 		}
-		mg.Text(c, locales.AddAndroidNamesDiffer()).FontSize(12.5).TextColor(p.ink3)
+		mg.Text(c, locales.AddAndroidNamesDiffer()).FontSize(fsCaption).TextColor(p.ink3)
 	})
 }
 
@@ -223,12 +247,12 @@ func switchList(c *mg.Context, sw []brandSwitch) {
 					if w.off {
 						name = locales.AddAndroidTurnOff(w.name)
 					}
-					mg.Text(c, name).FontSize(13.5).FontWeight(600)
+					mg.Text(c, name).FontSize(fsBody).FontWeight(fwSemibold)
 					if w.path != "" {
 						menuPath(c, w.path, "")
 					}
 					if w.why != "" {
-						mg.Text(c, w.why).FontSize(12.5).TextColor(p.ink2).LineHeight(1.4)
+						mg.Text(c, w.why).FontSize(fsSmall).TextColor(p.ink2).LineHeight(1.4)
 					}
 				})
 			})
@@ -259,6 +283,11 @@ func (a *app) plugStatus(c *mg.Context, d *gateway.DeviceView) {
 		} else {
 			c.After(time.Second)
 		}
+	case newPhone(*d):
+		// New, and adding new phones automatically is off: Use or
+		// Ignore (wifi.go).
+		guideWaiting(c, locales.AddAndroidFoundNew(d.Info.Name))
+		a.foundButtons(c, *d, false)
 	case d.Info.State == driver.StateNeedsSetup &&
 		(d.Info.Setup == driver.SetupUSBPermission || (d.Info.Setup == "" && runtime.GOOS == "linux")):
 		guideProblem(c, locales.CheckUSBPermission(), d.Info.Detail)
@@ -291,21 +320,21 @@ func allowSketch(c *mg.Context, always, allow string) {
 	p := pal(c)
 	mg.Column(c).Width(268).Padding(14, 16, 10, 16).Radius(16).Background(p.panel).Border(1, p.line2).Gap(8).Margin(2, 0, 2, 0).
 		Role(mg.RoleImage).Label(locales.AddAndroidSketchLabel()).Children(func() {
-		mg.Text(c, locales.AddAndroidSketchTitle()).FontSize(14).FontWeight(650)
+		mg.Text(c, locales.AddAndroidSketchTitle()).FontSize(fsBody).FontWeight(fwSemibold)
 		mg.Column(c).Gap(4).Children(func() {
 			mg.Box(c).Height(6).Width(212).Radius(3).Background(p.bg3)
 			mg.Box(c).Height(6).Width(150).Radius(3).Background(p.bg3)
 		})
 		mg.Row(c).Gap(8).AlignItems(mg.Center).Children(func() {
 			mg.Box(c).Size(15, 15).Radius(4).Background(p.accent).Center().Shrink(0).Children(func() {
-				mg.Icon(c, icCheck).FontSize(11).TextColor(p.white)
+				mg.Icon(c, icCheck).FontSize(iconMicro).TextColor(p.white)
 			})
-			mg.Text(c, always).FontSize(12.5).Grow(1).MinWidth(0)
+			mg.Text(c, always).FontSize(fsSmall).Grow(1).MinWidth(0)
 		})
 		mg.Row(c).Gap(18).Justify(mg.End).AlignItems(mg.Center).Children(func() {
-			mg.Text(c, locales.AddAndroidSketchCancel()).FontSize(13).TextColor(p.ink3)
+			mg.Text(c, locales.AddAndroidSketchCancel()).FontSize(fsSmall).TextColor(p.ink3)
 			mg.Box(c).Padding(3, 10).Radius(8).Border(2, p.brand).Children(func() {
-				mg.Text(c, allow).FontSize(13).FontWeight(700).TextColor(p.accentInk)
+				mg.Text(c, allow).FontSize(fsSmall).FontWeight(fwBold).TextColor(p.accentInk)
 			})
 		})
 	})

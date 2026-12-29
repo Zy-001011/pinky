@@ -2,6 +2,7 @@ package companion
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -175,6 +176,30 @@ func TestScreenCalculatorLabels(t *testing.T) {
 	}
 }
 
+// A slider reads as its name and then its value: Android 11+ gives a
+// SeekBar's value as its state description. Other views keep their state
+// out of the label.
+func TestScreenSliderValue(t *testing.T) {
+	root := &Node{Class: "android.widget.FrameLayout", Bounds: Bounds{0, 0, screenW, screenH}, Children: []*Node{
+		{Class: "android.widget.SeekBar", Desc: "Media volume", State: "33%", Focusable: true, Bounds: Bounds{100, 300, 980, 400}},
+		{Class: "android.widget.SeekBar", State: "50%", Focusable: true, Bounds: Bounds{100, 420, 980, 520}},
+		{Class: "android.widget.SeekBar", Desc: "Ring volume", Focusable: true, Bounds: Bounds{100, 540, 980, 640}},
+		{Class: "android.widget.TextView", Text: "Details", State: "Collapsed", Clickable: true, Bounds: Bounds{100, 660, 980, 760}},
+	}}
+	tr := &Tree{Display: Display{Width: screenW, Height: screenH}, Windows: []Window{appWindow("app", "App", root)}}
+	got := lines(tr.Screen(ScreenOptions{}))
+	want := []string{
+		"screen 1080x1920 · app: App (app) · portrait · keyboard hidden",
+		`[1] other "Media volume, 33%" @540,350`,
+		`[2] other "50%" @540,470`,
+		`[3] other "Ring volume" @540,590`,
+		`[4] button "Details" @540,710`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("screen:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
 func TestScreenInputsAndPasswords(t *testing.T) {
 	root := &Node{Class: "android.widget.FrameLayout", Bounds: Bounds{0, 0, screenW, screenH}, Children: []*Node{
 		{Class: "android.widget.EditText", ID: "app:id/name", Hint: "Name", Editable: true, Bounds: Bounds{0, 300, screenW, 400}},
@@ -199,6 +224,18 @@ func TestScreenInputsAndPasswords(t *testing.T) {
 	}
 	if strings.Contains(s.Render(), "hunter2") {
 		t.Fatal("password text leaked into the screen")
+	}
+	// Only typed text is content: not a hint, never a password.
+	for i, want := range []string{"", "你好，Pinky", "", ""} {
+		if c := s.Elements[i].Content; c != want {
+			t.Errorf("%q: content %q, want %q", s.Elements[i].Label, c, want)
+		}
+	}
+	// The hint stays the field's name once text stands in its place.
+	for i, want := range []string{"", "Note", "", ""} {
+		if h := s.Elements[i].Hint; h != want {
+			t.Errorf("%q: hint %q, want %q", s.Elements[i].Label, h, want)
+		}
 	}
 }
 
@@ -225,6 +262,39 @@ func TestScreenKeyboardOccludes(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("screen:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// keyboardPanel is a keyboard's own panel over an app that shows nothing
+// (Gboard's setup, a Unity game's text box), read with its nodes as the
+// driver reads it again (DumpOptions.IME).
+func keyboardPanel() *Tree {
+	panel := &Node{Class: "android.widget.FrameLayout", Bounds: Bounds{0, 1100, screenW, 1794}, Children: []*Node{
+		{Class: "android.widget.Button", Text: "Next", Clickable: true, Bounds: Bounds{600, 1600, 1000, 1700}},
+	}}
+	ime := Window{ID: 9, Type: WindowInputMethod, Layer: 30, Package: "com.google.android.inputmethod.latin", Bounds: Bounds{0, 1100, screenW, 1794}, Root: panel}
+	app := &Node{Class: "android.widget.FrameLayout", Bounds: Bounds{0, 0, screenW, screenH}}
+	return &Tree{Display: Display{Width: screenW, Height: screenH},
+		Windows: []Window{ime, navBar(), statusBar(), appWindow("com.example.game", "Game", app)}}
+}
+
+// The keyboard's frame is where it lies over the app (GitHub issue #71),
+// but not when its own nodes are listed: then the agent acts on it. The
+// system bars count either way.
+func TestScreenKeyboardFrame(t *testing.T) {
+	bars := []screen.Rect{{Y: 1794, W: screenW, H: screenH - 1794}, {W: screenW, H: 63}}
+	tr := keyboardPanel()
+	s := tr.Screen(ScreenOptions{Keyboard: true})
+	if !s.Keyboard || !s.KeyboardFrame.Empty() || !slices.Equal(s.Covered, bars) {
+		t.Fatalf("with its nodes: keyboard %v at %+v, covered %+v", s.Keyboard, s.KeyboardFrame, s.Covered)
+	}
+	if got := lines(s); len(got) != 2 || got[1] != `[1] button "Next" @800,1650` {
+		t.Fatalf("screen:\n%s", strings.Join(got, "\n"))
+	}
+	tr.Windows[0].Root = nil
+	s = tr.Screen(ScreenOptions{})
+	if want := (screen.Rect{Y: 1100, W: screenW, H: 694}); !s.Keyboard || s.KeyboardFrame != want || !slices.Equal(s.Covered, bars) {
+		t.Fatalf("over the app: keyboard %v at %+v, covered %+v", s.Keyboard, s.KeyboardFrame, s.Covered)
 	}
 }
 
@@ -349,6 +419,110 @@ func TestScreenNestedListsAndPartlyVisibleRows(t *testing.T) {
 	}
 }
 
+// coverTree is a window like CoverActivity of Pinky's input test app
+// (android/inputtest) on a 1080x2400 phone at 420 dpi, its list scrolled
+// down 400 pixels: the last rows run on under a bottom bar with Draft and
+// Post, and a floating Add button lies over two rows, as in the note editor
+// of GitHub issue #267. The bar's own view is not important for
+// accessibility, so Draft and Post hang from the root, unless the bar is
+// clickable. orders says the app sends drawing orders, as apps built before
+// 2026-12-04 do not; gap leaves the bar's middle third empty.
+func coverTree(orders, gap, clickableBar bool) *Tree {
+	o := func(n int) int {
+		if orders {
+			return n
+		}
+		return 0
+	}
+	list := &Node{Class: "android.widget.ScrollView", Scrollable: true, Bounds: Bounds{0, 254, 1080, 2337}, DrawingOrder: o(1)}
+	for i := 3; i <= 15; i++ {
+		top := 254 + (i-1)*168 - 400 // Android clips a row to the list
+		list.Children = append(list.Children, &Node{Class: "android.widget.TextView", Text: fmt.Sprintf("Row %d", i),
+			Clickable: true, Bounds: Bounds{0, max(top, 254), 1080, min(top+168, 2337)}, DrawingOrder: o(i)})
+	}
+	// Declared first in its layout, the floating button is drawn last for
+	// its elevation.
+	add := &Node{Class: "android.widget.Button", Text: "Add", Clickable: true, Bounds: Bounds{414, 1560, 666, 1812}, DrawingOrder: o(5)}
+	draft := &Node{Class: "android.widget.Button", Text: "Draft", Clickable: true, Bounds: Bounds{21, 2169, 367, 2316}, DrawingOrder: o(3)}
+	post := &Node{Class: "android.widget.Button", Text: "Post", Clickable: true, Bounds: Bounds{367, 2169, 1059, 2316}, DrawingOrder: o(4)}
+	if gap {
+		post.Bounds[0] = 713
+	}
+	bar := []*Node{draft, post}
+	if clickableBar {
+		add.DrawingOrder, draft.DrawingOrder, post.DrawingOrder = o(4), o(1), o(2)
+		bar = []*Node{{Class: "android.widget.LinearLayout", Clickable: true, Bounds: Bounds{0, 2148, 1080, 2337}, DrawingOrder: o(3), Children: bar}}
+	}
+	root := &Node{Class: "android.widget.FrameLayout", Bounds: Bounds{0, 0, 1080, 2400}, Children: append([]*Node{
+		{Class: "android.widget.TextView", Text: "last: none", Bounds: Bounds{0, 128, 1080, 254}, DrawingOrder: o(2)},
+		list,
+		add,
+	}, bar...)}
+	w := Window{ID: 1, Type: WindowApplication, Layer: 1, Bounds: Bounds{0, 0, 1080, 2400}, Active: true, Focused: true,
+		Package: "app.pinky.inputtest", App: "Pinky input test", Root: root}
+	return &Tree{Display: Display{Width: 1080, Height: 2400, DensityDPI: 420}, Windows: []Window{w}}
+}
+
+// TestScreenBarsOverLists: what an app draws over its own list is cut from
+// the rows under it (GitHub issue #267), so that a tap by ref lands on the
+// row and not on Post.
+func TestScreenBarsOverLists(t *testing.T) {
+	got := lines(coverTree(true, false, false).Screen(ScreenOptions{}))
+	want := []string{
+		"screen 1080x2400 · app: Pinky input test (app.pinky.inputtest) · portrait · keyboard hidden",
+		`[1] text "last: none" @540,191`,
+		`[2] list @540,1295 scrollable`,
+		`[3] button "Row 3" @540,306`,
+		`[4] button "Row 4" @540,442`,
+		`[5] button "Row 5" @540,610`,
+		`[6] button "Row 6" @540,778`,
+		`[7] button "Row 7" @540,946`,
+		`[8] button "Row 8" @540,1114`,
+		`[9] button "Row 9" @540,1282`,
+		`[10] button "Row 10" @540,1450`,
+		// Add lies on their middles: the part to its left is left of them.
+		`[11] button "Row 11" @207,1618`,
+		`[12] button "Row 12" @207,1786`,
+		`[13] button "Row 13" @540,1954`,
+		// Its lower part lies under the bar, its middle does not.
+		`[14] button "Row 14" @540,2122`,
+		// Row 15 lies under Draft and Post but for the bar's padding.
+		`[15] button "Add" @540,1686`,
+		`[16] button "Draft" @194,2242`,
+		`[17] button "Post" @713,2242`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("screen:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	for _, tt := range []struct {
+		name                      string
+		orders, gap, clickableBar bool
+		has, hasNot               []string
+	}{
+		// From an app that sends no drawing orders, every row keeps its
+		// whole bounds, as before.
+		{"without drawing orders", false, false, false,
+			[]string{`button "Row 11" @540,1618`, `button "Row 12" @540,1786`, `button "Row 15" @540,2271`}, nil},
+		// A tap between Draft and Post goes through the bar to the row.
+		{"a gap in the bar", true, true, false, []string{`button "Row 15" @540,2271`}, nil},
+		// A clickable bar takes it.
+		{"a clickable bar", true, true, true, []string{`button "Row 14" @540,2122`}, []string{`"Row 15"`}},
+	} {
+		s := strings.Join(lines(coverTree(tt.orders, tt.gap, tt.clickableBar).Screen(ScreenOptions{})), "\n")
+		for _, h := range tt.has {
+			if !strings.Contains(s, h) {
+				t.Errorf("%s: no %s in\n%s", tt.name, h, s)
+			}
+		}
+		for _, h := range tt.hasNot {
+			if strings.Contains(s, h) {
+				t.Errorf("%s: %s in\n%s", tt.name, h, s)
+			}
+		}
+	}
+}
+
 func TestRoleOf(t *testing.T) {
 	tests := []struct {
 		n    Node
@@ -433,8 +607,8 @@ const sampleTree = `{"display":{"id":0,"width":1080,"height":1920,"density_dpi":
 "windows":[{"id":44,"type":"system","layer":3,"title":"Navigation bar","bounds":[0,1794,1080,1920],"root_ms":0,"walk_ms":0,"nodes":0},
 {"id":41,"type":"application","layer":1,"title":"Pinky Companion","bounds":[0,0,1080,1920],"active":true,"focused":true,
 "package":"app.pinky.companion","app":"Pinky Companion","root":{"class":"android.widget.FrameLayout","bounds":[0,0,1080,1920],"node":101,
-"children":[{"class":"android.widget.EditText","text":"你好 🎉","hint":"Text input","id":"app.pinky.companion:id/debug_input","bounds":[63,1252,1017,1340],"clickable":true,"long_clickable":true,"editable":true,"focusable":true,"node":4242},
-{"class":"android.widget.EditText","hint":"Password field","id":"app.pinky.companion:id/debug_password","bounds":[63,1465,1017,1552],"editable":true,"focusable":true,"password":true,"node":4243}]},
+"children":[{"class":"android.widget.EditText","text":"你好 🎉","hint":"Text input","id":"app.pinky.companion:id/debug_input","bounds":[63,1252,1017,1340],"drawing_order":1,"clickable":true,"long_clickable":true,"editable":true,"focusable":true,"node":4242},
+{"class":"android.widget.EditText","hint":"Password field","id":"app.pinky.companion:id/debug_password","bounds":[63,1465,1017,1552],"drawing_order":2,"editable":true,"focusable":true,"password":true,"node":4243}]},
 "root_ms":12,"walk_ms":3,"nodes":3}],"windows_ms":1,"nodes":3,"time":1793985948420,"took_ms":20}`
 
 func TestDecodeWireTree(t *testing.T) {
@@ -442,7 +616,7 @@ func TestDecodeWireTree(t *testing.T) {
 	if err := json.Unmarshal([]byte(sampleTree), &tr); err != nil {
 		t.Fatal(err)
 	}
-	if tr.Windows[1].Root.Children[0].Handle != 4242 || tr.Windows[1].RootMS != 12 || tr.TookMS != 20 {
+	if c := tr.Windows[1].Root.Children; c[0].Handle != 4242 || c[1].DrawingOrder != 2 || tr.Windows[1].RootMS != 12 || tr.TookMS != 20 {
 		t.Fatalf("decoded: %+v", tr.Windows[1])
 	}
 	got := lines(tr.Screen(ScreenOptions{}))

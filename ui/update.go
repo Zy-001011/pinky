@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"os"
 	"slices"
@@ -27,8 +26,8 @@ import (
 // footer offers a newer version with its notes, Update now and Later.
 // With Settings › Advanced › Update automatically on, Pinky also installs
 // it by itself once nobody has used Pinky for a while and no agent works
-// (update.Idle), and updates Pinky Companion on Android phones that are
-// free. After an update a card offers What's new: the changelog entries
+// (update.Idle), and updates Pinky's app on phones that are free.
+// After an update a card offers What's new: the changelog entries
 // newer than the version that ran before, and the companion updates.
 
 // companionUpdater updates a phone's companion app without asking
@@ -63,10 +62,16 @@ type updateState struct {
 	prepared    *update.Prepared
 	file        string // a release downloaded for the person to install
 
-	notesOpen bool // the release notes of rel
-	newsOpen  bool // What's new
-	newsAll   bool // What's new shows this version's notes, from Settings
-	confirm   bool // restart while something runs?
+	notesOpen    bool                    // the release notes of rel
+	notesOpenGen uint64                  // generation of the release notes dialog session
+	notesSeq     uint64                  // generation of the active or cached changelog fetch
+	notesVer     string                  // version notesEntries belongs to
+	notesEntries []update.ChangelogEntry // from rel.Changelog, cached per version
+	notesLoading bool
+	notesFailed  string // version whose changelog fetch failed during this open
+	newsOpen     bool   // What's new
+	newsAll      bool   // What's new shows this version's notes, from Settings
+	confirm      bool   // restart while something runs?
 
 	lastInput time.Time // the person's last input in Pinky's windows
 	comp      map[string]*compAuto
@@ -92,8 +97,8 @@ type compAuto struct {
 var retryDelays = []time.Duration{time.Hour, 4 * time.Hour, 24 * time.Hour}
 
 var (
-	icUpdate  = icon(`<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/>`)
-	icSparkle = icon(`<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 17v4"/><path d="M17 19h4"/>`)
+	icUpdate  = mingcute("download_2_line")
+	icSparkle = mingcute("sparkles_line")
 )
 
 // startUpdates begins checking for updates once the main window exists.
@@ -173,7 +178,7 @@ func (a *app) checked(r *update.Release, err error) {
 			s.checkErr = locales.UpdateDevBuild()
 		}
 	case err != nil:
-		log.Printf("pinky: update check: %v", err)
+		a.logWarn("pinky: update check failed", "err", err)
 		if asked {
 			s.checkErr = locales.UpdateCheckFailed(updateError(err))
 		}
@@ -186,6 +191,10 @@ func (a *app) checked(r *update.Release, err error) {
 			s.prepared, s.phase = nil, updIdle
 		}
 		if s.phase == updIdle || s.phase == updFailed {
+			if r == nil || s.rel == nil || s.rel.Version != r.Version || !sameAsset(s.rel.Changelog, r.Changelog) {
+				s.notesSeq++
+				s.notesVer, s.notesEntries, s.notesLoading, s.notesFailed = "", nil, false, ""
+			}
 			if r != nil && (s.rel == nil || s.rel.Version != r.Version) {
 				s.failures, s.retryAt = 0, time.Time{} // a new release starts afresh
 			}
@@ -260,6 +269,11 @@ func (a *app) activity(now time.Time) update.Activity {
 		if d.Status == gateway.DeviceInControl {
 			act.Busy = append(act.Busy, locales.UpdateBusyControl(d.Info.Name))
 		}
+		// Unlock without asking ends when Pinky quits: the person chose
+		// how long it lasts, so an automatic update waits for its end.
+		if d.UnlockUntil.After(now) {
+			act.Busy = append(act.Busy, locales.UpdateBusyUnlockWindow(d.Info.Name))
+		}
 	}
 	if a.add.pair.cancel != nil {
 		act.Busy = append(act.Busy, locales.UpdateBusyPairing())
@@ -292,7 +306,7 @@ func (a *app) installUpdate(auto bool) {
 	r := *s.rel
 	ctx, cancel := context.WithCancel(a.ctx)
 	s.phase, s.auto, s.done, s.total, s.err, s.cancel, s.file = updDownloading, auto, 0, r.Asset.Size, "", cancel, ""
-	log.Printf("pinky: updating to %s (automatic: %v)", r.Version, auto)
+	a.logInfo("pinky: updating", "version", r.Version, "automatic", auto)
 	go func() {
 		p, err := u.Prepare(ctx, r, func(done, total int64) {
 			a.post(func() { s.done, s.total = done, total })
@@ -309,7 +323,7 @@ func (a *app) prepared(p *update.Prepared, err error) {
 			s.phase = updIdle
 			return
 		}
-		log.Printf("pinky: update: %v", err)
+		a.logWarn("pinky: update failed", "automatic", s.auto, "err", err)
 		if s.auto {
 			// Quietly, and again later: an hour, four, then once a day.
 			s.failures++
@@ -336,11 +350,13 @@ func (a *app) prepared(p *update.Prepared, err error) {
 	case update.MethodInstaller:
 		// The installer replaces Pinky; it must not be running then.
 		if err := mygo.Shell.OpenPath(p.File); err != nil {
+			a.logWarn("pinky: could not open the update's installer", "version", p.Release.Version, "err", err)
 			s.phase, s.err = updFailed, locales.UpdateOpenInstallerFailed(err.Error())
 			return
 		}
 		a.opt.Updates.MarkRestart()
 		s.phase = updRestarting
+		a.logInfo("pinky: quitting for the update's installer", "version", p.Release.Version)
 		s.quit()
 	default:
 		s.phase, s.file = updIdle, p.File
@@ -363,7 +379,7 @@ func (a *app) restartForUpdate() {
 		Env:        relaunchEnv(os.Environ()),
 	}
 	if err := s.prepared.Staged.Swap(opt); err != nil {
-		log.Printf("pinky: update: %v", err)
+		a.logWarn("pinky: could not restart for the update", "version", s.prepared.Release.Version, "err", err)
 		s.prepared.Staged.Discard()
 		s.prepared, s.phase, s.err = nil, updFailed, updateError(err)
 		return
@@ -371,7 +387,7 @@ func (a *app) restartForUpdate() {
 	// Agents connected through `pinky mcp` wait for the new version.
 	a.opt.Updates.MarkRestart()
 	s.phase = updRestarting
-	log.Printf("pinky: restarting for version %s", s.prepared.Release.Version)
+	a.logInfo("pinky: restarting for the update", "version", s.prepared.Release.Version, "automatic", s.auto)
 	s.quit()
 }
 
@@ -426,7 +442,7 @@ func updateError(err error) string {
 	}
 	msg := err.Error()
 	if len(msg) > 200 {
-		msg = msg[:200] + "…"
+		msg = strings.ToValidUTF8(msg[:200], "") + "…"
 	}
 	return msg
 }
@@ -474,7 +490,7 @@ func cardClose(c *mg.Context, label string) bool {
 	if x.Hovered() {
 		x.Background(p.bg3)
 	}
-	x.TextColor(p.ink3).Children(func() { mg.Icon(c, icX).FontSize(12) })
+	x.TextColor(p.ink3).Children(func() { mg.Icon(c, icX).FontSize(iconMicro) })
 	return x.Clicked()
 }
 
@@ -494,13 +510,13 @@ func (a *app) companionByHandCards(c *mg.Context) {
 		title := locales.UpdateCompanionByHandTitle()
 		sideCard(c, "companion-by-hand-"+id, title, func() {
 			mg.Row(c).Gap(7).AlignItems(mg.Center).Children(func() {
-				mg.Icon(c, icAndroid).FontSize(15).TextColor(p.accentInk)
-				mg.Text(c, title).FontSize(13.5).FontWeight(650).Grow(1).MinWidth(0)
+				mg.Icon(c, icAndroid).FontSize(iconBody).TextColor(p.accentInk)
+				mg.Text(c, title).FontSize(fsBody).FontWeight(fwSemibold).Grow(1).MinWidth(0)
 				if cardClose(c, locales.UpdateCompanionByHandDismissLabel()) {
 					a.seenRefusal(id)
 				}
 			})
-			mg.Text(c, locales.UpdateCompanionByHandCard(a.comp.byHand[id].Phone)).FontSize(12.5).TextColor(p.ink2)
+			mg.Text(c, locales.UpdateCompanionByHandCard(a.comp.byHand[id].Phone)).FontSize(fsSmall).TextColor(p.ink2)
 			a.companionByHandLinks(c)
 		})
 	}
@@ -508,7 +524,7 @@ func (a *app) companionByHandCards(c *mg.Context) {
 
 func sideCard(c *mg.Context, key, label string, fn func()) {
 	p := pal(c)
-	mg.Column(c.Key(key)).Padding(12).Radius(10).Background(p.panel).Border(1, p.line).Gap(6).Margin(0, 0, 8, 0).
+	raised(c, mg.Column(c.Key(key)).Padding(sp3).Radius(rCard).Background(p.card).Border(1, p.line).Gap(6).Margin(0, 0, sp2, 0)).
 		Label(label).Children(fn)
 }
 
@@ -529,8 +545,8 @@ func (a *app) updateCard(c *mg.Context) {
 	sideCard(c, "update", locales.UpdateCardLabel(), func() {
 		head := func(title string) {
 			mg.Row(c).Gap(7).AlignItems(mg.Center).Children(func() {
-				mg.Icon(c, icUpdate).FontSize(15).TextColor(p.accentInk)
-				mg.Text(c, title).FontSize(13.5).FontWeight(650).Grow(1).MinWidth(0)
+				mg.Icon(c, icUpdate).FontSize(iconBody).TextColor(p.accentInk)
+				mg.Text(c, title).FontSize(fsBody).FontWeight(fwSemibold).Grow(1).MinWidth(0)
 			})
 		}
 		switch s.phase {
@@ -542,7 +558,7 @@ func (a *app) updateCard(c *mg.Context) {
 			}
 			mg.Progress(c, frac).FillWidth().Label(locales.UpdateDownloadLabel())
 			mg.Row(c).AlignItems(mg.Center).Children(func() {
-				mg.Text(c, locales.UpdateProgress(mb(s.done), mb(s.total))).FontSize(12).TextColor(p.ink2).Grow(1)
+				mg.Text(c, locales.UpdateProgress(mb(s.done), mb(s.total))).FontSize(fsCaption).TextColor(p.ink2).Grow(1)
 				if quietButton(c, locales.UpdateCancel()).Clicked() && s.cancel != nil {
 					s.cancel()
 				}
@@ -550,7 +566,7 @@ func (a *app) updateCard(c *mg.Context) {
 			c.After(250 * time.Millisecond)
 		case updReady:
 			head(locales.UpdateReady(v))
-			mg.Text(c, locales.UpdateReadyDetail()).FontSize(12.5).TextColor(p.ink2)
+			mg.Text(c, locales.UpdateReadyDetail()).FontSize(fsSmall).TextColor(p.ink2)
 			mg.Row(c).Gap(10).AlignItems(mg.Center).Children(func() {
 				if button(c, locales.UpdateRestartNow(), btnOpt{kind: btnPrimary, small: true}).Clicked() {
 					a.upd.auto = false
@@ -562,7 +578,7 @@ func (a *app) updateCard(c *mg.Context) {
 			mg.Progress(c, -1).FillWidth().Label(locales.UpdateRestartingLabel())
 		case updFailed:
 			head(locales.UpdateFailedTitle())
-			mg.Text(c, s.err).FontSize(12.5).TextColor(p.red).Role(mg.RoleStatus)
+			mg.Text(c, s.err).FontSize(fsSmall).TextColor(p.red).Role(mg.RoleStatus)
 			mg.Row(c).Gap(10).AlignItems(mg.Center).Children(func() {
 				if button(c, locales.UpdateTryAgain(), btnOpt{small: true}).Clicked() {
 					s.phase, s.err = updIdle, ""
@@ -573,10 +589,14 @@ func (a *app) updateCard(c *mg.Context) {
 				}
 			})
 		default:
-			head(locales.UpdateAvailable(v))
-			if s.rel.NotesIn(i18n.Locale()) != "" {
+			head(locales.UpdateAvailableTitle())
+			// The version on a line of its own, under the title, which
+			// would otherwise break inside it in the narrow sidebar.
+			mg.Text(c, locales.UpdateAvailableVersion(v)).FontSize(fsSmall).TextColor(p.ink2).Margin(-2, 0, 0, 22)
+			if s.rel.NotesIn(i18n.Locale()) != "" || s.rel.Changelog != nil {
 				if linkButton(c, locales.UpdateWhatsNew()).AlignSelf(mg.Start).Label(locales.UpdateWhatsNewIn(v)).Clicked() {
 					s.notesOpen = true
+					a.loadReleaseNotes()
 				}
 			}
 			a.updateActions(c)
@@ -593,7 +613,7 @@ func (a *app) updateActions(c *mg.Context) {
 	m := a.opt.Updates.MethodFor(*s.rel)
 	switch m {
 	case update.MethodManager:
-		mg.Text(c, locales.UpdateManagerInstalled(loc.Manager)).FontSize(12.5).TextColor(p.ink2)
+		mg.Text(c, locales.UpdateManagerInstalled(loc.Manager)).FontSize(fsSmall).TextColor(p.ink2)
 		mg.Row(c).Gap(6).AlignItems(mg.Center).Children(func() {
 			mg.Text(c, loc.Command).FontSize(12).Font("monospace").Grow(1).MinWidth(0).Selectable()
 			b := mg.ButtonBase(c).Size(24, 24).Radius(6).Center().Label(locales.UpdateCopyCommandLabel()).Tooltip(locales.UpdateCopy())
@@ -604,7 +624,7 @@ func (a *app) updateActions(c *mg.Context) {
 				mygo.Clipboard.WriteText(loc.Command)
 				a.toasts = append(a.toasts, locales.UpdateCopiedCommand(loc.Command))
 			}
-			b.TextColor(p.ink2).Children(func() { mg.Icon(c, icCopy).FontSize(13) })
+			b.TextColor(p.ink2).Children(func() { mg.Icon(c, icCopy).FontSize(iconSmall) })
 		})
 		if quietButton(c, locales.UpdateLater()).Clicked() {
 			a.laterUpdate()
@@ -612,10 +632,10 @@ func (a *app) updateActions(c *mg.Context) {
 		return
 	case update.MethodDownload:
 		if loc.Problem != "" {
-			mg.Text(c, whereProblem(loc.Problem)).FontSize(12).TextColor(p.ink2)
+			mg.Text(c, whereProblem(loc.Problem)).FontSize(fsCaption).TextColor(p.ink2)
 		}
 		if s.file != "" {
-			mg.Text(c, locales.UpdateDownloadedHint()).FontSize(12).TextColor(p.ink2)
+			mg.Text(c, locales.UpdateDownloadedHint()).FontSize(fsCaption).TextColor(p.ink2)
 		}
 	}
 	label := locales.UpdateNowButton()
@@ -673,9 +693,11 @@ func (a *app) news(all bool) (title, line, md string, show bool) {
 	appUpdated := update.IsRelease(st.NotesFrom)
 	if len(st.Changes) > 0 && !all || len(st.Changes) > 0 && appUpdated {
 		var b strings.Builder
-		b.WriteString("### Pinky Companion\n")
+		b.WriteString("### " + locales.UpdateNewsCompanionHeading() + "\n")
 		for _, ch := range st.Changes {
 			line := locales.UpdateNewsCompanionLine(ch.Device, ch.To)
+			// Until 2026-12-06 an update replaced a build signed with
+			// another key by itself, which update.json may still list.
 			if ch.Kind == "companion-replaced" {
 				line = locales.UpdateNewsCompanionReplaced(ch.Device, ch.To)
 			}
@@ -723,14 +745,14 @@ func (a *app) newsCard(c *mg.Context) {
 	}
 	sideCard(c, "news", locales.UpdateWhatsNew(), func() {
 		mg.Row(c).Gap(7).AlignItems(mg.Center).Children(func() {
-			mg.Icon(c, icSparkle).FontSize(15).TextColor(p.accentInk)
-			mg.Text(c, card).FontSize(13.5).FontWeight(650).Grow(1).MinWidth(0)
+			mg.Icon(c, icSparkle).FontSize(iconBody).TextColor(p.accentInk)
+			mg.Text(c, card).FontSize(fsBody).FontWeight(fwSemibold).Grow(1).MinWidth(0)
 			if cardClose(c, locales.UpdateNewsDismissLabel()) {
 				a.dismissNews()
 			}
 		})
 		if line != "" {
-			mg.Text(c, line).FontSize(12.5).TextColor(p.ink2)
+			mg.Text(c, line).FontSize(fsSmall).TextColor(p.ink2)
 		}
 		if linkButton(c, locales.UpdateNewsSee()).AlignSelf(mg.Start).Clicked() {
 			a.upd.newsOpen, a.upd.newsAll = true, false
@@ -750,16 +772,20 @@ func (a *app) updateDialogs(c *mg.Context) {
 	}
 	if s.notesOpen && s.rel != nil {
 		r := s.rel
-		mg.Modal(c.Key("release-notes"), &s.notesOpen, func() {
-			a.notesDialog(c, "Pinky "+r.Version, r.Date, r.NotesIn(i18n.Locale()), func() {
+		a.loadReleaseNotes()
+		title, day, md, loading := a.releaseNotes(r)
+		if sheet(c.Key("release-notes"), &s.notesOpen, func() {
+			a.notesDialog(c, title, day, md, loading, func() {
 				if s.phase == updIdle || s.phase == updFailed {
 					if button(c, locales.UpdateNowButton(), btnOpt{kind: btnPrimary}).Clicked() {
-						s.notesOpen = false
+						a.closeReleaseNotes()
 						a.updateNow()
 					}
 				}
-			}, func() { s.notesOpen = false })
-		})
+			}, a.closeReleaseNotes)
+		}).Dismissed() {
+			a.closeReleaseNotes()
+		}
 	}
 	if s.newsOpen {
 		title, _, md, show := a.news(s.newsAll)
@@ -767,8 +793,8 @@ func (a *app) updateDialogs(c *mg.Context) {
 			s.newsOpen = false
 		} else {
 			all := s.newsAll
-			if mg.Modal(c.Key("whats-new"), &s.newsOpen, func() {
-				a.notesDialog(c, title, time.Time{}, md, nil, func() {
+			if sheet(c.Key("whats-new"), &s.newsOpen, func() {
+				a.notesDialog(c, title, time.Time{}, md, false, nil, func() {
 					s.newsOpen = false
 					if !all {
 						a.dismissNews()
@@ -792,22 +818,129 @@ func (a *app) updateDialogs(c *mg.Context) {
 	}
 }
 
-func (a *app) notesDialog(c *mg.Context, title string, date time.Time, md string, extra func(), done func()) {
+// releaseDay is the day a release came out as its version says it,
+// YEAR.MDD.N, the day in Asia/Shanghai (docs/RELEASING.md): the day the
+// changelog's heading gives it, which What's new shows. It is that day's
+// midnight in UTC, as the changelog's dates are, so it reads the same by
+// every clock. The feed's time does not: by a clock far enough west of
+// Shanghai's, a release made early in the Shanghai day came out the day
+// before. A version that says no day falls back to the feed's time by the
+// local clock.
+func releaseDay(version string, date time.Time) time.Time {
+	if v, ok := update.Parse(version); ok && len(v) == 3 && v[0] >= 2000 {
+		y, m, d := v[0], time.Month(v[1]/100), v[1]%100
+		day := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		if ty, tm, td := day.Date(); ty == y && tm == m && td == d {
+			return day
+		}
+	}
+	if date.IsZero() {
+		return date
+	}
+	return date.Local()
+}
+
+// loadReleaseNotes fetches the release's changelog.json once per target
+// version so the update card's What's new dialog can show every release
+// since the running version. Failures fall back to the feed's own notes.
+func (a *app) loadReleaseNotes() {
+	u, s := a.opt.Updates, &a.upd
+	if u == nil || s.rel == nil || s.rel.Changelog == nil {
+		return
+	}
+	ver := s.rel.Version
+	if s.notesVer == ver || s.notesLoading || s.notesFailed == ver {
+		return
+	}
+	r := *s.rel
+	s.notesSeq++
+	seq, openGen := s.notesSeq, s.notesOpenGen
+	s.notesLoading = true
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+		defer cancel()
+		entries, err := u.Changelog(ctx, r)
+		a.post(func() {
+			if s.notesSeq != seq || s.rel == nil || s.rel.Version != ver {
+				return
+			}
+			s.notesLoading = false
+			if err != nil {
+				a.logWarn("pinky: release notes changelog failed", "version", ver)
+				if s.notesOpen && s.notesOpenGen == openGen {
+					s.notesFailed = ver
+				} else if s.notesOpen {
+					a.loadReleaseNotes()
+				}
+				return
+			}
+			s.notesVer, s.notesEntries, s.notesFailed = ver, entries, ""
+		})
+	}()
+}
+
+func (a *app) closeReleaseNotes() {
+	a.upd.notesOpen = false
+	a.upd.notesOpenGen++
+	a.upd.notesFailed = ""
+}
+
+func sameAsset(a, b *update.Asset) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// releaseNotes returns the title, date, Markdown and loading state for the
+// update card's What's new dialog: every release since the running version
+// when changelog.json has more than one, else the target release's notes.
+func (a *app) releaseNotes(r *update.Release) (title string, date time.Time, md string, loading bool) {
+	s := &a.upd
+	if s.notesLoading && s.notesVer != r.Version {
+		return "Pinky " + r.Version, releaseDay(r.Version, r.Date), "", true
+	}
+	if s.notesVer == r.Version && len(s.notesEntries) > 0 {
+		from := nonEmpty(a.opt.Version, a.opt.Updates.Version)
+		entries := update.Since(update.ChangelogEntriesIn(s.notesEntries, i18n.Locale()), from, r.Version)
+		if len(entries) > 1 {
+			return locales.UpdateWhatsNewIn(r.Version), time.Time{}, update.Markdown(entries, locales.DayOtherYear), false
+		}
+		if len(entries) == 1 && entries[0].Body != "" {
+			day := entries[0].Date
+			if day.IsZero() {
+				day = releaseDay(r.Version, r.Date)
+			}
+			return "Pinky " + r.Version, day, entries[0].Body, false
+		}
+	}
+	return "Pinky " + r.Version, releaseDay(r.Version, r.Date), r.NotesIn(i18n.Locale()), false
+}
+
+// notesDialog shows release notes: a title, the day (none when date is
+// zero), which it writes as the day date falls on in its own location
+// (releaseDay), the Markdown (or a progress bar while loading), and Close
+// with extra's buttons beside it.
+func (a *app) notesDialog(c *mg.Context, title string, date time.Time, md string, loading bool, extra func(), done func()) {
 	p := pal(c)
-	mg.Column(c).Width(520).MaxWidth(640).Gap(14).Children(func() {
+	mg.Column(c).Width(520).MaxWidth(640).Gap(sp4).Children(func() {
 		mg.Column(c).Gap(2).Children(func() {
-			mg.Text(c, title).FontSize(18).FontWeight(650).Role(mg.RoleHeading)
+			mg.Text(c, title).FontSize(fsTitle3).FontWeight(fwSemibold).Role(mg.RoleHeading)
 			if !date.IsZero() {
-				mg.Text(c, locales.DayOtherYear(date.Local())).FontSize(13).TextColor(p.ink2)
+				mg.Text(c, locales.DayOtherYear(date)).FontSize(fsSmall).TextColor(p.ink2)
 			}
 		})
-		mg.Scroll(c).MaxHeight(420).Children(func() { markdown.View(c, md, nil) })
-		mg.Row(c).Gap(10).Justify(mg.End).AlignItems(mg.Center).Children(func() {
-			if extra != nil {
-				extra()
-			}
+		if loading {
+			mg.Progress(c, -1).FillWidth().Label(locales.UpdateWhatsNew())
+		} else {
+			mg.Scroll(c).MaxHeight(420).Children(func() { markdown.View(c, md, nil) })
+		}
+		mg.Row(c).Gap(sp2).Justify(mg.End).AlignItems(mg.Center).Children(func() {
 			if button(c, locales.UpdateClose(), btnOpt{}).Clicked() {
 				done()
+			}
+			if extra != nil {
+				extra()
 			}
 		})
 	})
@@ -820,7 +953,10 @@ func mb(n int64) string {
 	case n >= 1<<20:
 		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
 	}
-	return fmt.Sprintf("%d KB", (n+1023)>>10)
+	if kb := (n + 1023) >> 10; kb < 1024 {
+		return fmt.Sprintf("%d KB", kb)
+	}
+	return "1.0 MB"
 }
 
 // --- Settings › Advanced ---
@@ -830,27 +966,29 @@ func (a *app) settingsUpdates(c *mg.Context) {
 	u := a.opt.Updates
 	if u == nil {
 		if a.opt.Version != "" {
-			mg.Text(c, "Pinky "+a.opt.Version).FontSize(12.5).TextColor(p.ink3)
+			mg.Text(c, "Pinky "+a.opt.Version).FontSize(fsCaption).TextColor(p.ink3)
 		}
 		return
 	}
 	s := &a.upd
-	mg.Column(c).Label(locales.UpdateSettingsTitle()).Children(func() {
-		mg.Text(c, locales.UpdateSettingsTitle()).FontSize(15).FontWeight(650).Margin(0, 0, 4, 0)
-		a.toggleRow(c, "auto-update", locales.UpdateSettingsAuto(),
-			locales.UpdateSettingsAutoDesc(), false, &a.settings.AutoUpdate)
-		settingRow(c, "Pinky "+nonEmpty(a.opt.Version, update.DevVersion), a.updateLine(), false, func() {
-			b := button(c, locales.UpdateCheckNow(), btnOpt{})
-			if s.checking {
-				b.Disabled(true)
-			} else if b.Clicked() {
-				a.checkUpdate(true)
-			}
-		})
-		settingRow(c, locales.UpdateWhatsNew(), locales.UpdateSettingsNewsDesc(), true, func() {
-			if button(c, locales.UpdateShow(), btnOpt{}).Label(locales.UpdateShowLabel()).Clicked() {
-				s.newsOpen, s.newsAll = true, true
-			}
+	mg.Column(c).Gap(10).Label(locales.UpdateSettingsTitle()).Children(func() {
+		settingsHeading(c, locales.UpdateSettingsTitle(), "")
+		group(c).Children(func() {
+			a.toggleRow(c, "auto-update", locales.UpdateSettingsAuto(),
+				locales.UpdateSettingsAutoDesc(), false, &a.settings.AutoUpdate)
+			settingRow(c, "Pinky "+nonEmpty(a.opt.Version, update.DevVersion), a.updateLine(), false, func() {
+				b := button(c, locales.UpdateCheckNow(), btnOpt{})
+				if s.checking {
+					b.Disabled(true)
+				} else if b.Clicked() {
+					a.checkUpdate(true)
+				}
+			})
+			settingRow(c, locales.UpdateWhatsNew(), locales.UpdateSettingsNewsDesc(), true, func() {
+				if button(c, locales.UpdateShow(), btnOpt{}).Label(locales.UpdateShowLabel()).Clicked() {
+					s.newsOpen, s.newsAll = true, true
+				}
+			})
 		})
 	})
 }
@@ -942,7 +1080,10 @@ func (a *app) companionTick(now time.Time) {
 		if a.refusedUSB(id) {
 			continue
 		}
-		if cs := a.comp.state[id]; cs != driver.CompanionOutdated && cs != driver.CompanionPublicKey || !a.phoneFree(d, now) {
+		// Only an older build: one signed with another key only a
+		// reinstall replaces, which deletes the app's data, so the person
+		// decides on the phone's card (companionCard).
+		if a.comp.state[id] != driver.CompanionOutdated || !a.phoneFree(d, now) {
 			continue
 		}
 		a.updateCompanion(cu, d, ca)
@@ -987,30 +1128,28 @@ func (a *app) updateCompanion(cu companionUpdater, d gateway.DeviceView, ca *com
 			if serr == nil {
 				a.setCompanionState(id, cs)
 			}
+			// pinky.log already says what each update did, also when it did
+			// nothing or failed: the driver logs each one it runs, and the
+			// gateway each one that never reached it.
 			switch {
 			case errors.Is(err, driver.ErrNeedsPerson):
-				log.Printf("pinky: companion on %s: %v", name, err)
 				ca.needsYou = true
 			case refusedOverUSB(err):
 				// Trying this build again would not help: the sidebar tells
 				// the person once how to install it by hand, and the phone's
 				// card offers their Update too.
-				log.Printf("pinky: update the companion on %s to %s: %v; leaving it to the person", name, res.To, err)
 				a.noteRefused(id, name, false, apk, build)
+			case errors.Is(err, driver.ErrNeedsReplace):
+				// Signed with another key, though Android did not show it
+				// before: the phone's card now asks the person to reinstall
+				// it (signed_elsewhere), which Pinky never does by itself.
+				ca.failedAt = time.Now()
 			case err != nil:
-				log.Printf("pinky: update the companion on %s: %v", name, err)
 				ca.failedAt = time.Now()
 			case res.Updated:
-				log.Printf("pinky: updated the companion on %s: %s -> %s (replaced: %v)", name, res.From, res.To, res.Replaced)
-				kind, toast := "companion", locales.UpdateCompanionToast(name)
-				if res.Replaced {
-					// It was signed with another key: the person should know
-					// why their phone's app was reinstalled.
-					kind, toast = "companion-replaced", locales.UpdateCompanionReplacedToast(name)
-				}
-				a.toasts = append(a.toasts, toast)
+				a.toasts = append(a.toasts, locales.UpdateCompanionToast(name))
 				a.opt.Updates.Change(func(st *update.State) {
-					st.Changes = append(st.Changes, update.Change{Kind: kind, Device: name, From: res.From, To: res.To, At: time.Now()})
+					st.Changes = append(st.Changes, update.Change{Kind: "companion", Device: name, From: res.From, To: res.To, At: time.Now()})
 				})
 			}
 		})

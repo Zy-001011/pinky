@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/DIYgod/pinky/internal/driver/android/companion"
+	"github.com/DIYgod/pinky/internal/driver/android/webview"
 	"github.com/DIYgod/pinky/internal/screen"
 )
 
@@ -130,7 +131,7 @@ func scanWindow(win textWindow, clip screen.Rect, screenArea float64, above []sc
 		case vis.Empty():
 			// Off screen; its children may still show (a scrolled list's
 			// container can report odd bounds), so go on.
-		case isWebClass(n.class):
+		case webview.IsClass(n.class):
 			if rectArea(vis) >= webMinArea*screenArea && sparse(n, vis, labelled) {
 				out = append(out, textArea{rect: vis, above: above, kind: "web", path: self, id: n.id})
 			}
@@ -231,20 +232,6 @@ func visibleKids(n *textNode, clip screen.Rect) []*textNode {
 	return out
 }
 
-// isWebClass reports whether a class is a web view: Android's, Chromium's,
-// or a super-app's own engine (Tencent's X5 and XWeb, UC's U4 in Alipay).
-func isWebClass(cls string) bool {
-	if strings.Contains(shortName(cls), "WebView") {
-		return true
-	}
-	for _, p := range []string{"org.chromium.", "com.uc.webview.", "com.uc.webkit.", "com.tencent.smtt.", "com.tencent.xweb."} {
-		if strings.HasPrefix(cls, p) {
-			return true
-		}
-	}
-	return false
-}
-
 // isImageClass reports whether a class draws an image: pixels, but no text
 // worth reading on every read.
 func isImageClass(cls string) bool {
@@ -317,6 +304,47 @@ func scanCompanion(t *companion.Tree) textScan {
 	sc := scanWindows(windows, t.Display.Width, t.Display.Height)
 	sc.keyboard = keyboard
 	return sc
+}
+
+// scanRead scans the companion tree a screen was read from. Where the
+// phone gave the tree no window of the app in front (screen.Screen.
+// AppHidden), the whole screen is an area whose text the tree misses,
+// but for what the windows the tree has (a system sidebar, Pinky's pill)
+// cover of it, as a screen read without a tree is (observeRestless).
+func scanRead(s *screen.Screen, t *companion.Tree) textScan {
+	sc := scanCompanion(t)
+	if !s.AppHidden || t == nil {
+		return sc
+	}
+	w, h := t.Display.Width, t.Display.Height
+	if w <= 0 || h <= 0 {
+		w, h = s.Width, s.Height
+	}
+	full := screen.Rect{W: w, H: h}
+	var above []screen.Rect
+	for _, win := range t.Windows {
+		for _, r := range win.Region {
+			above = append(above, hiddenCover(companionRect(r), full)...)
+		}
+		if len(win.Region) == 0 {
+			above = append(above, hiddenCover(companionRect(win.Bounds), full)...)
+		}
+	}
+	sc.areas = []textArea{{rect: full, above: above, kind: "window", path: "hidden:" + s.App.ID}}
+	return sc
+}
+
+// hiddenCover returns r clipped to the screen, for what a window over a
+// hidden app covers of it; nothing when r spans half the screen or more.
+// The window manager has the app in front, so a window that claims most
+// of the screen is a see-through overlay, and leaving out all it spans
+// would leave out the app's text with it.
+func hiddenCover(r, full screen.Rect) []screen.Rect {
+	r = intersect(r, full)
+	if r.Empty() || rectArea(r) >= rectArea(full)/2 {
+		return nil
+	}
+	return []screen.Rect{r}
 }
 
 func companionNode(n *companion.Node) *textNode {

@@ -19,7 +19,8 @@ import (
 // The test binary is also a fake adb, for StartServer: with
 // PINKY_FAKE_ADB=1 it answers `adb version` with PINKY_FAKE_ADB_VERSION,
 // and `adb -L tcp:<port> fork-server server --reply-fd N` listens on that
-// port, replies OK on N and answers host:version and host:kill.
+// port, replies OK on N and answers host:version, host:kill and
+// host:devices-l.
 func TestMain(m *testing.M) {
 	if os.Getenv("PINKY_FAKE_ADB") == "1" {
 		fakeADBMain(os.Args[1:])
@@ -30,6 +31,18 @@ func TestMain(m *testing.M) {
 
 func fakeADBMain(args []string) {
 	switch {
+	case len(args) == 2 && args[0] == "pinky-hold":
+		// Another program connected to the server, as Android Studio
+		// stays (TestStopPinkyADB): it holds a connection until the
+		// server or the test ends it.
+		c, err := net.Dial("tcp", args[1])
+		if err != nil {
+			os.Exit(1)
+		}
+		fmt.Println("connected")
+		go func() { time.Sleep(time.Minute); os.Exit(0) }()
+		io.Copy(io.Discard, c)
+		os.Exit(0)
 	case len(args) == 1 && args[0] == "version":
 		fmt.Println("Android Debug Bridge version 1.0.41")
 		fmt.Println("Version " + os.Getenv("PINKY_FAKE_ADB_VERSION"))
@@ -72,6 +85,13 @@ func fakeADBMain(args []string) {
 				case "host:kill":
 					io.WriteString(c, "OKAY")
 					os.Exit(0)
+				case "host:devices-l":
+					// The phones in the file PINKY_FAKE_ADB_DEVICES
+					// names, as the test wrote it last
+					// (TestStopIdleServer); none without.
+					b, _ := os.ReadFile(os.Getenv("PINKY_FAKE_ADB_DEVICES"))
+					io.WriteString(c, "OKAY")
+					writeStr(c, string(b))
 				case "host:pinky-autoconnect":
 					// The server's ADB_MDNS_AUTO_CONNECT, for
 					// TestStartServerNoAutoConnect.

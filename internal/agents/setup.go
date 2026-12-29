@@ -91,6 +91,11 @@ type Result struct {
 	// Opened is Pinky's MCP bundle, opened in the agent's app, which asks
 	// the person to install it there.
 	Opened string
+	// ByHand is Pinky's MCP bundle, which Pinky did not open, for the
+	// person to drag into the agent's app: on Windows, when Windows would
+	// open it with another app or none, as with Claude Desktop from the
+	// Microsoft Store, which does not register bundles.
+	ByHand string
 }
 
 // Setup finds agents and changes their settings. Its methods may block
@@ -255,7 +260,7 @@ func (s *Setup) Connect(ctx context.Context, id string) (Result, error) {
 	if err != nil {
 		return res, s.said(err)
 	}
-	if a.skills != nil && s.Skill != "" && res.Opened == "" {
+	if a.skills != nil && s.Skill != "" && res.Opened == "" && res.ByHand == "" {
 		if dir := a.skills(s.Env); dir != "" {
 			if err := installSkill(dir, s.Skill); err != nil {
 				return res, s.said(fmt.Errorf("Pinky was added, but its guide was not: %w", err))
@@ -335,4 +340,45 @@ func (s *Setup) said(err error) error {
 		return nil
 	}
 	return &shownError{msg: s.tilde(err.Error()), err: err}
+}
+
+// RefreshSkills rewrites every copy of Pinky's skill that an older Pinky
+// installed with this Pinky's text, so agents read the guide of the Pinky
+// they start without the person connecting them again. It changes only
+// Pinky's own copies: a folder without one, or with someone else's
+// SKILL.md, stays as it is, and a folder several agents read is written
+// once. It returns the files it rewrote, and what went wrong with others.
+func (s *Setup) RefreshSkills(ctx context.Context) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Skill == "" {
+		return nil, nil
+	}
+	var done []string
+	var errs []error
+	seen := map[string]bool{}
+	for _, a := range catalog {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		if a.skills == nil {
+			continue
+		}
+		dir := a.skills(s.Env)
+		if dir == "" || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		if readSkill(dir, s.Skill) != skillOld {
+			continue
+		}
+		file := skillFile(dir)
+		if err := writeFile(file, []byte(s.Skill)); err != nil {
+			errs = append(errs, s.said(err))
+			continue
+		}
+		done = append(done, file)
+	}
+	return done, errors.Join(errs...)
 }

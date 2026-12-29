@@ -30,17 +30,41 @@ var StallTimeout = time.Minute
 // reporting progress (bytes so far, total) at most ten times a second. It
 // returns the file's path; nothing is left in dir when it fails.
 func Download(ctx context.Context, client *http.Client, a Asset, dir, version string, progress func(done, total int64)) (string, error) {
+	return download(ctx, client, a, dir, version, progress, nil)
+}
+
+// opener starts a download, through one route.
+type opener func(ctx context.Context) (*http.Response, error)
+
+// download is Download that tries alt when the asset's URL fails in a way
+// another route may not (retryable); alt may be nil.
+func download(ctx context.Context, client *http.Client, a Asset, dir, version string, progress func(done, total int64), alt opener) (string, error) {
 	if err := checkAsset(a); err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
+	file, err := downloadFrom(ctx, a, dir, progress, func(ctx context.Context) (*http.Response, error) {
+		return get(ctx, client, a.URL, version)
+	})
+	if err == nil || alt == nil || !retryable(ctx, err) {
+		return file, err
+	}
+	file, err2 := downloadFrom(ctx, a, dir, progress, alt)
+	if err2 != nil {
+		return "", fmt.Errorf("%w (through GitHub's API, after the link failed: %v)", err2, err)
+	}
+	return file, nil
+}
+
+// downloadFrom is one try of download, through open.
+func downloadFrom(ctx context.Context, a Asset, dir string, progress func(done, total int64), open opener) (string, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stall := time.AfterFunc(StallTimeout, func() { cancel(ErrStalled) })
 	defer stall.Stop()
-	resp, err := get(ctx, client, a.URL, version)
+	resp, err := open(ctx)
 	if err != nil {
 		return "", stalled(ctx, err)
 	}
@@ -80,6 +104,58 @@ func Download(ctx context.Context, client *http.Client, a Asset, dir, version st
 	}
 	tmp = nil
 	return dst, nil
+}
+
+// fetchAsset downloads a small asset into memory and checks its size and
+// SHA-256, trying alt when the asset's URL fails with a retryable error.
+func fetchAsset(ctx context.Context, client *http.Client, a Asset, version string, maxSize int64, alt opener) ([]byte, error) {
+	if err := checkAsset(a); err != nil {
+		return nil, err
+	}
+	if a.Size > maxSize {
+		return nil, fmt.Errorf("asset is %d bytes, larger than %d", a.Size, maxSize)
+	}
+	data, err := fetchAssetFrom(ctx, a, func(ctx context.Context) (*http.Response, error) {
+		return get(ctx, client, a.URL, version)
+	})
+	if err == nil || alt == nil || !retryable(ctx, err) {
+		return data, err
+	}
+	data, err2 := fetchAssetFrom(ctx, a, alt)
+	if err2 != nil {
+		return nil, fmt.Errorf("%w (through GitHub's API, after the link failed: %v)", err2, err)
+	}
+	return data, nil
+}
+
+// fetchAssetFrom is one try of fetchAsset, through open.
+func fetchAssetFrom(ctx context.Context, a Asset, open opener) ([]byte, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stall := time.AfterFunc(StallTimeout, func() { cancel(ErrStalled) })
+	defer stall.Stop()
+	resp, err := open(ctx)
+	if err != nil {
+		return nil, stalled(ctx, err)
+	}
+	defer resp.Body.Close()
+	if resp.ContentLength > 0 && resp.ContentLength != a.Size {
+		return nil, fmt.Errorf("the server offers %d bytes, the release says %d", resp.ContentLength, a.Size)
+	}
+	pr := &progressReader{r: io.LimitReader(resp.Body, a.Size+1), total: a.Size,
+		got: func() { stall.Reset(StallTimeout) }}
+	data, err := io.ReadAll(pr)
+	if err != nil {
+		return nil, fmt.Errorf("download: %w", stalled(ctx, err))
+	}
+	if int64(len(data)) != a.Size {
+		return nil, fmt.Errorf("download: got %d bytes, the release says %d", len(data), a.Size)
+	}
+	sum := sha256.Sum256(data)
+	if got := hex.EncodeToString(sum[:]); got != a.SHA256 {
+		return nil, fmt.Errorf("%w (sha256 %s, want %s)", ErrChecksum, got, a.SHA256)
+	}
+	return data, nil
 }
 
 // assetName is the file name a download gets: the last part of its URL's

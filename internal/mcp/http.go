@@ -8,13 +8,21 @@ import (
 	"net/netip"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/DIYgod/pinky/internal/webmirror"
 )
 
 // HTTPPath is where the Streamable HTTP endpoint is served.
 const HTTPPath = "/mcp"
+
+// MirrorWSPath is the live screen WebSocket on the same server as /mcp,
+// behind the agent token. It is the official web-mirror viewer, not a
+// second protocol, and is off unless SetMirror has been called.
+const MirrorWSPath = "/mirror" + webmirror.WebSocketPath
 
 // httpSessionTimeout ends HTTP sessions that sent nothing for this long,
 // and with them their leases; stdio sessions end when the agent exits.
@@ -36,13 +44,14 @@ type HTTP struct {
 	s       *Server
 	srv     *sdk.Server
 	handler http.Handler
-	token   string
-	sl      *sessionless // clients that send no session id (sessionless.go)
+	token   atomic.Pointer[string] // the agent token requests present
+	sl      *sessionless           // clients that send no session id (sessionless.go)
+	mirror  *webmirror.Server
 
 	// OwnNames, when set, returns this computer's own DNS names that a
 	// tunnel on this computer may forward requests under: its tailnet
-	// name, such as "mac.tail1234.ts.net", for `tailscale serve` in front
-	// of Pinky. Set it before serving.
+	// name, such as "mac.tail1234.ts.net", for `tailscale serve` or
+	// `tailscale funnel` in front of Pinky. Set it before serving.
 	OwnNames func(ctx context.Context) []string
 }
 
@@ -58,7 +67,27 @@ func (s *Server) HTTP(token string) *HTTP {
 	mux.Handle(HTTPPath, http.NewCrossOriginProtection().Handler(h))
 	mux.Handle(UploadPath, http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.serveUpload)))
 	mux.Handle(DownloadPath, http.HandlerFunc(s.serveDownload))
-	return &HTTP{s: s, srv: srv, handler: mux, token: token, sl: newSessionless()}
+	web := &HTTP{s: s, srv: srv, handler: mux, sl: newSessionless()}
+	web.token.Store(&token)
+	return web
+}
+
+// SetToken makes every request present tok from now on, as after the
+// person made a new agent token, and ends the sessions agents started with
+// the old one (CloseSessions): an agent needs the new token to go on.
+func (h *HTTP) SetToken(tok string) {
+	h.token.Store(&tok)
+	h.CloseSessions()
+}
+
+// SetMirror attaches the official web mirror so GET /mirror/ws can stream
+// a phone after the agent token has been checked. The mirror may stay off
+// on 127.0.0.1:7466; this path does not turn that listener on.
+func (h *HTTP) SetMirror(m *webmirror.Server) {
+	h.mirror = m
+	if m != nil {
+		m.SetAgentToken(*h.token.Load())
+	}
 }
 
 // ServeHTTP checks the bearer token, then serves MCP. Upload and download
@@ -70,7 +99,35 @@ func (h *HTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.authorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="pinky"`)
-		http.Error(w, "Pinky needs the agent token: send Authorization: Bearer <token>.", http.StatusUnauthorized)
+		http.Error(w, "Pinky needs the agent token: send Authorization: Bearer <token>. If this is another computer on the network, open Pinky there, open Settings › Agents, and pair again; a 401 means this token is missing or no longer accepted.", http.StatusUnauthorized)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == PhonesPath || p == PhonesPath+"/" {
+		h.servePhones(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == CapturePath || p == CapturePath+"/" {
+		h.serveLogCapture(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == FilePath || p == FilePath+"/" {
+		h.serveLogFile(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == LogsPath || p == LogsPath+"/" {
+		h.serveLogs(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == AppsPath || p == AppsPath+"/" {
+		h.serveApps(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); p == PersonPath || p == PersonPath+"/" {
+		h.servePerson(w, r)
+		return
+	}
+	if p := path.Clean(r.URL.Path); h.mirror != nil && (p == MirrorWSPath || p == MirrorWSPath+"/") {
+		h.mirror.ServeWS(w, r)
 		return
 	}
 	if r.Method == http.MethodGet && r.Header.Get(sessionIDHeader) == "" {
@@ -108,7 +165,10 @@ func (h *HTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Taking that one name keeps the protection: a page can make a browser
 // send a Host only for a name whose DNS its author controls, and this
 // computer's tailnet name is Tailscale's (ts.net), which resolves to this
-// computer's own Tailscale address only, on the tailnet only. Every other
+// computer's own Tailscale address only, on the tailnet only. Tailscale
+// Funnel is the exception the person makes: the name then resolves on the
+// internet too, to Tailscale's relays, and anyone there can send requests
+// under it, which Settings shows by marking the URL as public. Every other
 // name is still refused, and the request still needs the agent token.
 // Links in answers use the name, from linkBase, worked out before.
 func (h *HTTP) ownHost(r *http.Request) {
@@ -155,10 +215,11 @@ func loopbackHost(hostport string) bool {
 func (h *HTTP) authorized(r *http.Request) bool {
 	auth := r.Header.Get("Authorization")
 	scheme, tok, ok := strings.Cut(auth, " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") || h.token == "" {
+	want := *h.token.Load()
+	if !ok || !strings.EqualFold(scheme, "Bearer") || want == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(tok)), []byte(h.token)) == 1
+	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(tok)), []byte(want)) == 1
 }
 
 // CloseSessions ends every HTTP session, with their leases and approvals,

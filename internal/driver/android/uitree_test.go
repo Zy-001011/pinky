@@ -137,7 +137,20 @@ func TestConvertInputsAndRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := strings.Join(lines(convertTree(tree, 1080, 1920)), "\n")
+	els := convertTree(tree, 1080, 1920)
+	got := strings.Join(lines(els), "\n")
+	// Only typed text is content: not a hint, never a password.
+	for i, want := range []string{"", "hello world", ""} {
+		if els[i].Content != want {
+			t.Errorf("%q: content %q, want %q", els[i].Label, els[i].Content, want)
+		}
+	}
+	// The hint stays the field's name once text stands in its place.
+	for i, want := range []string{"", "Title", ""} {
+		if els[i].Hint != want {
+			t.Errorf("%q: hint %q, want %q", els[i].Label, els[i].Hint, want)
+		}
+	}
 	want := strings.Join([]string{
 		`[0] input "Search" @540,150 focused editable`,    // empty field: its hint
 		`[0] input "hello world" @540,270 editable`,       // content, whitespace collapsed
@@ -151,6 +164,40 @@ func TestConvertInputsAndRoles(t *testing.T) {
 	}, "\n")
 	if got != want {
 		t.Errorf("elements:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestConvertInputsWithoutHints: a dump of Android 15 or earlier has no hint
+// attribute, and an empty field's text is its hint. Nothing there counts as
+// typed text, or the policy would take the hint of an empty one-time-code
+// field for something the person wrote and let an agent type into it.
+func TestConvertInputsWithoutHints(t *testing.T) {
+	const dump = `<hierarchy rotation="0">
+<node text="" class="android.widget.FrameLayout" package="org.example.shop" content-desc="" clickable="false" enabled="true" bounds="[0,0][1080,1920]">
+ <node text="Verification code" resource-id="org.example.shop:id/input_1" class="android.widget.EditText" package="org.example.shop" content-desc="" clickable="true" focusable="true" focused="true" enabled="true" bounds="[40,100][1040,200]" />
+ <node text="hello  world" resource-id="org.example.shop:id/note" class="android.widget.EditText" package="org.example.shop" content-desc="" clickable="true" focusable="true" enabled="true" bounds="[40,220][1040,320]" />
+ <node text="Verification code" hint="Verification code" resource-id="org.example.shop:id/input_2" class="android.widget.EditText" package="org.example.shop" content-desc="" clickable="true" focusable="true" enabled="true" bounds="[40,340][1040,440]" />
+ <node text="12" hint="Verification code" resource-id="org.example.shop:id/input_3" class="android.widget.EditText" package="org.example.shop" content-desc="" clickable="true" focusable="true" enabled="true" bounds="[40,460][1040,560]" />
+</node>
+</hierarchy>`
+	tree, err := parseUIDump([]byte(dump))
+	if err != nil {
+		t.Fatal(err)
+	}
+	els := convertTree(tree, 1080, 1920)
+	want := []struct{ label, content string }{
+		{"Verification code", ""}, // no hint attribute: maybe the hint
+		{"hello world", ""},       // no hint attribute: maybe typed, not known
+		{"Verification code", ""}, // the hint, and the dump says so
+		{"12", "12"},              // typed, and the dump says so
+	}
+	if len(els) != len(want) {
+		t.Fatalf("%d elements, want %d: %q", len(els), len(want), lines(els))
+	}
+	for i, w := range want {
+		if els[i].Label != w.label || els[i].Content != w.content {
+			t.Errorf("field %d: label %q, content %q, want %q, %q", i, els[i].Label, els[i].Content, w.label, w.content)
+		}
 	}
 }
 
@@ -184,6 +231,72 @@ func TestConvertMergeLimits(t *testing.T) {
 	}
 }
 
+// coverFixture is like a dump of CoverActivity in Pinky's input test app
+// (android/inputtest) on Android 17, its list scrolled down 400 pixels: rows
+// 11 and 12 lie under the floating Add button, and row 15 under the bottom
+// bar with Draft and Post (GitHub issue #267). Unlike the companion's tree,
+// the dump holds the views that are not important for accessibility, such
+// as the bar's own, and from Android 16 on each node's drawing-order.
+const coverFixture = `<hierarchy rotation="0">
+<node class="android.widget.FrameLayout" package="app.pinky.inputtest" bounds="[0,0][1080,2400]" drawing-order="0">
+ <node class="android.widget.FrameLayout" package="app.pinky.inputtest" bounds="[0,128][1080,2337]" drawing-order="1">
+  <node text="Add" resource-id="app.pinky.inputtest:id/fab" class="android.widget.Button" package="app.pinky.inputtest" clickable="true" focusable="true" bounds="[414,1560][666,1812]" drawing-order="4" />
+  <node resource-id="app.pinky.inputtest:id/list" class="android.widget.ScrollView" package="app.pinky.inputtest" focusable="true" scrollable="true" bounds="[0,254][1080,2337]" drawing-order="1">
+   <node resource-id="app.pinky.inputtest:id/rows" class="android.widget.LinearLayout" package="app.pinky.inputtest" bounds="[0,254][1080,2337]" drawing-order="1">
+    <node text="Row 10" class="android.widget.TextView" package="app.pinky.inputtest" clickable="true" bounds="[0,1366][1080,1534]" drawing-order="10" />
+    <node text="Row 11" class="android.widget.TextView" package="app.pinky.inputtest" clickable="true" bounds="[0,1534][1080,1702]" drawing-order="11" />
+    <node text="Row 12" class="android.widget.TextView" package="app.pinky.inputtest" clickable="true" bounds="[0,1702][1080,1870]" drawing-order="12" />
+    <node text="Row 13" class="android.widget.TextView" package="app.pinky.inputtest" clickable="true" bounds="[0,1870][1080,2038]" drawing-order="13" />
+    <node text="Row 14" class="android.widget.TextView" package="app.pinky.inputtest" clickable="true" bounds="[0,2038][1080,2206]" drawing-order="14" />
+    <node text="Row 15" class="android.widget.TextView" package="app.pinky.inputtest" clickable="true" bounds="[0,2206][1080,2337]" drawing-order="15" />
+   </node>
+  </node>
+  <node text="last: none" resource-id="app.pinky.inputtest:id/last" class="android.widget.TextView" package="app.pinky.inputtest" bounds="[0,128][1080,254]" drawing-order="2" />
+  <node resource-id="app.pinky.inputtest:id/bar" class="android.widget.LinearLayout" package="app.pinky.inputtest" bounds="[0,2148][1080,2337]" drawing-order="3">
+   <node text="Draft" resource-id="app.pinky.inputtest:id/draft" class="android.widget.Button" package="app.pinky.inputtest" clickable="true" focusable="true" bounds="[21,2169][367,2316]" drawing-order="1" />
+   <node text="Post" resource-id="app.pinky.inputtest:id/post" class="android.widget.Button" package="app.pinky.inputtest" clickable="true" focusable="true" bounds="[367,2169][1059,2316]" drawing-order="3" />
+  </node>
+ </node>
+</node>
+</hierarchy>`
+
+func TestConvertBarsOverLists(t *testing.T) {
+	tree, err := parseUIDump([]byte(coverFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fab := tree.Roots[0].Children[0].Children[0]; fab.DrawingOrder != 4 {
+		t.Fatalf("drawing order %d, want 4", fab.DrawingOrder)
+	}
+	got := strings.Join(lines(convertTree(tree, 1080, 2400)), "\n")
+	want := strings.Join([]string{
+		`[0] button "Add" @540,1686`,
+		`[0] list "list" @540,1295 scrollable`,
+		`[0] button "Row 10" @540,1450`,
+		`[0] button "Row 11" @207,1618`, // left of Add
+		`[0] button "Row 12" @207,1786`,
+		`[0] button "Row 13" @540,1954`,
+		`[0] button "Row 14" @540,2122`, // its middle lies above the bar
+		// Row 15 lies under the bar.
+		`[0] text "last: none" @540,191`,
+		`[0] button "Draft" @194,2242`,
+		`[0] button "Post" @713,2242`,
+	}, "\n")
+	if got != want {
+		t.Errorf("elements:\n%s\nwant:\n%s", got, want)
+	}
+
+	// A dump without drawing-order, as before Android 16, says nothing of
+	// what lies on top: every row keeps its whole bounds.
+	tree, _ = parseUIDump([]byte(strings.NewReplacer(` drawing-order="`, ` index="`).Replace(coverFixture)))
+	got = strings.Join(lines(convertTree(tree, 1080, 2400)), "\n")
+	for _, w := range []string{`"Row 11" @540,1618`, `"Row 12" @540,1786`, `"Row 15" @540,2271`} {
+		if !strings.Contains(got, w) {
+			t.Errorf("no %s in\n%s", w, got)
+		}
+	}
+}
+
 func TestRefsStayStable(t *testing.T) {
 	// The same screen observed twice gets the same refs, since paths carry
 	// no sibling indices.
@@ -197,5 +310,27 @@ func TestRefsStayStable(t *testing.T) {
 		if a.Elements[i].Ref != b.Elements[i].Ref || a.Elements[i].Ref == 0 {
 			t.Errorf("element %d: refs %d and %d", i, a.Elements[i].Ref, b.Elements[i].Ref)
 		}
+	}
+}
+
+// uiautomator reports the focus a web page keeps too, next to the focus of
+// the app's own Pay button, which is the one that takes keys.
+func TestParseUIDumpDropsAWebPagesOldFocus(t *testing.T) {
+	tree, err := parseUIDump([]byte(`<hierarchy rotation="0">
+<node class="android.widget.LinearLayout" package="com.example.shop" bounds="[0,0][1080,2400]">
+ <node class="android.webkit.WebView" bounds="[0,820][1080,1320]">
+  <node class="android.webkit.WebView" focusable="true" scrollable="true" bounds="[0,820][1080,1320]">
+   <node text="Read more" class="android.widget.Button" clickable="true" focusable="true" focused="true" bounds="[21,946][341,1037]" />
+  </node>
+ </node>
+ <node text="Pay $7.50" class="android.widget.Button" clickable="true" focusable="true" focused="true" bounds="[0,1320][1080,1580]" />
+</node>
+</hierarchy>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &screen.Screen{Elements: convertTree(tree, 1080, 2400)}
+	if f, _ := s.Focused(); f.Label != "Pay $7.50" {
+		t.Errorf("focused = %q, want Pay\n%s", f.Label, strings.Join(lines(s.Elements), "\n"))
 	}
 }

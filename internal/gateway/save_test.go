@@ -76,6 +76,11 @@ func TestObserveSave(t *testing.T) {
 	if fi, err := os.Stat(want); err != nil || fi.Size() != res.Saved[0].Size {
 		t.Fatalf("size %d, %v", res.Saved[0].Size, err)
 	}
+	// Marked as sRGB right after its header, as the phones mark their own
+	// screenshots (#261).
+	if b, err := os.ReadFile(want); err != nil || len(b) < 42 || string(b[37:41]) != "sRGB" || b[41] != 0 {
+		t.Fatalf("the saved PNG has no sRGB chunk after its header (%v)", err)
+	}
 
 	// Again under the same name, with the image too: the file is replaced.
 	dev.Show("settings")
@@ -167,6 +172,9 @@ func TestObserveSaveWithoutDataDir(t *testing.T) {
 		t.Fatalf("%+v", res)
 	}
 	if res := s.Release(context.Background(), ReleaseRequest{Export: true}); res.Error != ErrUnsupported {
+		t.Fatalf("%+v", res)
+	}
+	if res := g.ExportTask(context.Background(), "pixel", "any"); res.Error != ErrUnsupported {
 		t.Fatalf("%+v", res)
 	}
 }
@@ -412,5 +420,55 @@ func TestObserveSaveAllowedFinanceApp(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(g.FilesDir("pixel"), "wallet.png")); !os.IsNotExist(err) {
 		t.Fatalf("written: %v", err)
+	}
+}
+
+// ExportTask saves the report of a task that ended, without the phone and
+// without asking: its screen recording stays with the person.
+func TestExportTask(t *testing.T) {
+	ctx := context.Background()
+	g, s, id := recordedTask(t, false)
+	if res := g.ExportTask(ctx, "pixel", id); res.Error != ErrInvalidArgument || len(res.Saved) != 0 {
+		t.Fatalf("while it runs: %+v", res)
+	}
+	mustStatus(t, s.Release(ctx, ReleaseRequest{Summary: "Done."}), StatusSettled)
+	res := g.ExportTask(ctx, "pixel", id)
+	mustStatus(t, res, StatusSettled)
+	if len(res.Saved) != 2 || res.DeviceName != "Pixel 9" || filepath.Dir(res.Saved[0].Path) != g.FilesDir("pixel") ||
+		!strings.Contains(res.Message, "A screen recording of the task is not included") {
+		t.Fatalf("%+v", res)
+	}
+	page, task := readExport(t, res)
+	for _, want := range []string{"Reorder lunch", "Opened Dinely", "data:image/jpeg;base64,", "Finished: done"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the report lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "<video") || task.ID != id || task.Recording != nil {
+		t.Errorf("json %+v", task)
+	}
+	g.Flush()
+	if _, err := g.Recording(ctx, id); err != nil {
+		t.Errorf("the person's recording: %v", err)
+	}
+	if n := g.Needs(); len(n) != 0 {
+		t.Errorf("it asked: %+v", n)
+	}
+	// The person sees in Activity that the agent took it.
+	steps := taskSteps(g, s)
+	if st := steps[len(steps)-1]; st.Text != exportStepText {
+		t.Errorf("last step %+v", st)
+	}
+
+	// Deleted in Activity, it is gone, and an export does not bring it back.
+	if err := g.DeleteTasks(ctx, []string{id}); err != nil {
+		t.Fatal(err)
+	}
+	if res := g.ExportTask(ctx, "pixel", id); res.Error != ErrNotFound || len(res.Saved) != 0 {
+		t.Fatalf("after it was deleted: %+v", res)
+	}
+	g.Flush()
+	if _, ok, err := g.store.Task(ctx, id); ok || err != nil {
+		t.Fatalf("the deleted task is back: %v, %v", ok, err)
 	}
 }

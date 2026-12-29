@@ -179,3 +179,71 @@ func TestProviderWaitsForPasscode(t *testing.T) {
 		t.Fatal("the runner of a phone that is gone is still kept")
 	}
 }
+
+// readyAskingStart is a runner whose automation wait is still marked as
+// asking, but whose WebDriverAgent already answers (passcode entered;
+// completion log line missed).
+func readyAskingStart(t *testing.T, base goios.DeviceEntry) *wdaStart {
+	t.Helper()
+	f := &fakeWDA{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/status" {
+			fmt.Fprint(w, `{"value":{"ready":true,"os":{"version":"27.0.1"}},"sessionId":null}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/wda/screen") {
+			fmt.Fprint(w, `{"value":{"scale":3,"screenSize":{"width":390,"height":844}}}`)
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	done := make(chan struct{})
+	run := &wdaRun{done: done, log: &runnerLog{}}
+	run.cancel = func() { select { case <-done: default: close(done) } }
+	run.log.read("<XCTWaiter: 0x1403a4b70> entering wait loop for 60.00s with expectations: `enabling automation mode`", time.Now().Add(-time.Minute))
+	return &wdaStart{base: base, c: newWDAURL(srv.URL, ""), run: run}
+}
+
+// After the passcode is entered, WDA answers but a missed completion log
+// line can leave asking() true. open must still succeed; canceling for
+// that leftover flag used to loop Connecting until Pinky restarted.
+func TestWDAStartOpensAfterPasscodeWithStaleAsking(t *testing.T) {
+	s := readyAskingStart(t, goios.DeviceEntry{})
+	if !s.run.asking() {
+		t.Fatal("precondition: asking should still be set")
+	}
+	d, err := s.open(context.Background(), driver.Info{ID: "x", Platform: driver.IOS})
+	if err != nil {
+		t.Fatalf("open after passcode with stale asking: %v", err)
+	}
+	defer d.Close()
+	if s.run.asking() {
+		t.Fatal("asking flag was not cleared after a successful open")
+	}
+}
+
+// openWDA on the provider takes over a waiting runner once WDA is ready,
+// even when asking is still set from a missed log line.
+func TestProviderOpenAfterPasscodeWithStaleAsking(t *testing.T) {
+	p := NewProvider()
+	p.inspectFn = func(_ context.Context, e goios.DeviceEntry) driver.Info {
+		return driver.Info{ID: e.Properties.SerialNumber, Platform: driver.IOS, State: driver.StateOnline, Backend: backendWDA}
+	}
+	ctx := context.Background()
+	e := entry("p", 1, "USB")
+	s := readyAskingStart(t, e)
+	p.wdaWaits = map[string]*wdaStart{"p": s}
+
+	if got := p.info(ctx, e); got.State != driver.StateOnline {
+		t.Fatalf("after passcode: %+v", got)
+	}
+	d, err := p.openWDA(ctx, driver.Info{ID: "p", Platform: driver.IOS, State: driver.StateOnline, Backend: backendWDA})
+	if err != nil {
+		t.Fatalf("openWDA: %v", err)
+	}
+	defer d.Close()
+	if _, ok := p.wdaWaits["p"]; ok {
+		t.Fatal("waiting runner was not taken over")
+	}
+}

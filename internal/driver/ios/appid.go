@@ -3,6 +3,7 @@ package ios
 import (
 	"context"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,37 +33,60 @@ import (
 const appListWait = time.Second
 
 // screenApp names the app on screen from a read's elements, the first of
-// which is the frontmost application's. note records what it decided, for
-// ObserveStats.Trace. On a locked phone the lock screen is SpringBoard's,
-// and nothing is beneath it.
-func (d *Device) screenApp(ctx context.Context, els []raxElement, locked bool, note func(string, ...any)) screen.App {
+// which is the frontmost application's. named says the elements settled it:
+// the frontmost process is a home screen app, or SpringBoard on the home
+// screen or the lock screen; a read that cannot tell otherwise may name it
+// for a while (knownfront.go). note records what it decided, for
+// ObserveStats.Trace, naming apps as traceApp does, and what the read asked
+// the phone for so far, with how long it took (appLookups). On a locked
+// phone the lock screen is SpringBoard's, and nothing is beneath it.
+func (d *Device) screenApp(ctx context.Context, els []raxElement, locked bool, note func(string, ...any)) (app screen.App, named bool) {
+	defer func() {
+		if s := lookupsOf(ctx).String(); s != "" {
+			note("%s", s)
+		}
+	}()
 	front := els[0]
-	app, ok := d.appForPID(ctx, uint64(front.Object.PID))
+	found, ok := d.appForPID(ctx, uint64(front.Object.PID))
 	if !ok && strings.TrimSpace(front.Label) != "" {
-		if app, ok = d.appByName(ctx, front.Label); ok {
-			note("app %q found by its name", app.ID)
+		if found, ok = d.appByName(ctx, front.Label); ok {
+			note("the app found by its name")
 		}
 	}
-	if ok && app.ID != springBoard && d.homeScreenApp(ctx, app.ID) {
-		d.sawFront(screen.App{Name: app.Name, ID: app.ID})
-		return screen.App{Name: app.Name, ID: app.ID}
+	if ok && found.ID != springBoard && d.homeScreenApp(ctx, found.ID) {
+		d.sawFront(screen.App{Name: found.Name, ID: found.ID})
+		return screen.App{Name: found.Name, ID: found.ID}, true
 	}
 	// The home screen itself: its icons are on screen. The app that was in
 	// front may still be listed in the foreground for a moment after Home.
-	if ok && app.ID == springBoard && (locked || homeIcons(els)) {
+	if ok && found.ID == springBoard && (locked || homeIcons(els)) {
 		d.sawFront(screen.App{})
-		return screen.App{Name: app.Name, ID: app.ID}
+		return screen.App{Name: found.Name, ID: found.ID}, true
 	}
 	if !locked {
-		if fg, found := d.foregroundApp(ctx); found {
-			note("pid %d (%q) is in front of %s", front.Object.PID, app.ID, fg.ID)
-			return fg
+		if fg, in := d.foregroundApp(ctx); in {
+			note("pid %d (%s) is in front of the foreground app", front.Object.PID, traceApp(found.ID))
+			return fg, false
 		}
 	}
 	if ok {
-		return screen.App{Name: app.Name, ID: app.ID}
+		return screen.App{Name: found.Name, ID: found.ID}, false
 	}
-	return screen.App{Name: front.Label}
+	return screen.App{Name: front.Label}, false
+}
+
+// traceApp is how a read's trace names an app. The trace goes into the log,
+// and the log into feedback, which takes the apps a person uses out of its
+// app= fields (telemetry.Redactor) but cannot find them in a trace's text: so
+// SpringBoard, the system's own, is named, and any other app is "an app".
+func traceApp(id string) string {
+	switch id {
+	case "":
+		return "unknown"
+	case springBoard:
+		return "SpringBoard"
+	}
+	return "an app"
 }
 
 // sawFront records the home screen app a read found in front, or none.
@@ -145,9 +169,10 @@ func (d *Device) homeScreenApp(ctx context.Context, id string) bool {
 	return ok
 }
 
-// listedApp returns the home screen app with bundle id id.
+// listedApp returns the home screen app with bundle id id, from the app
+// list as it is (catalogNow): reads use it.
 func (d *Device) listedApp(ctx context.Context, id string) (driver.App, bool) {
-	c, err := d.catalog(ctx)
+	c, err := d.catalogNow(ctx)
 	if err != nil {
 		return driver.App{}, false
 	}
@@ -162,17 +187,17 @@ func (d *Device) listedApp(ctx context.Context, id string) (driver.App, bool) {
 }
 
 // appByName returns the one home screen app named name, as the frontmost
-// application's element labels it.
+// application's element labels it, from the app list as it is (catalogNow).
 func (d *Device) appByName(ctx context.Context, name string) (driver.App, bool) {
-	c, err := d.catalog(ctx)
+	c, err := d.catalogNow(ctx)
 	if err != nil {
 		return driver.App{}, false
 	}
 	return c.byName(name)
 }
 
-// byName returns the one listed app with this display name; none when two
-// share it.
+// byName returns the one listed app with this name or alias (the home
+// screen's name, or the bundle's own); none when two share it.
 func (c *appCatalog) byName(name string) (driver.App, bool) {
 	name = strings.TrimSpace(name)
 	c.mu.Lock()
@@ -180,7 +205,7 @@ func (c *appCatalog) byName(name string) (driver.App, bool) {
 	var found driver.App
 	n := 0
 	for _, a := range c.apps {
-		if a.Name == name {
+		if a.Name == name || slices.Contains(a.Aliases, name) {
 			found = a
 			n++
 		}

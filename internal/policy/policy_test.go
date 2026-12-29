@@ -22,6 +22,7 @@ func private(st os.FileInfo) bool {
 var (
 	dinely   = screen.App{Name: "Dinely", ID: "com.dinely.app"}
 	whatsapp = screen.App{Name: "WhatsApp", ID: "com.whatsapp"}
+	slack    = screen.App{Name: "Slack", ID: "com.Slack"}
 	chase    = screen.App{Name: "Chase", ID: "com.chase.sig.android"}
 	play     = screen.App{Name: "Play Store", ID: "com.android.vending"}
 	settings = screen.App{Name: "Settings", ID: "com.android.settings"}
@@ -34,6 +35,15 @@ func button(label string) *screen.Element {
 
 func tap(app screen.App, label string) Input {
 	return Input{Op: OpTap, App: app, Target: button(label), Screen: &screen.Screen{App: app}}
+}
+
+// findAJob is Slack's compose field in the channel #find-a-job: empty, it
+// reads as its placeholder; holding text, the placeholder is its hint.
+func findAJob(text string) *screen.Element {
+	if text == "" {
+		return &screen.Element{Role: screen.RoleInput, Label: "Message #find-a-job"}
+	}
+	return &screen.Element{Role: screen.RoleInput, Label: text, Content: text, Hint: "Message #find-a-job"}
 }
 
 // commitsEngine is the bundled policy with "Ask before payments, messages
@@ -106,6 +116,19 @@ func TestDefaultRules(t *testing.T) {
 		{"type in chat", Input{Op: OpType, App: whatsapp, Text: "hi", Target: &screen.Element{Role: screen.RoleInput, Label: "Message"}}, Allow, "", ""},
 		{"newline in chat", Input{Op: OpType, App: whatsapp, Text: "hi\n", Target: &screen.Element{Role: screen.RoleInput, Label: "Message"}}, Ask, "Messages", SendMessage},
 		{"search submit in chat", Input{Op: OpType, App: whatsapp, Text: "sam", Submit: true, Target: &screen.Element{Role: screen.RoleInput, Label: "Search"}}, Allow, "", ""},
+		// The text in a field says nothing about it (GitHub issue #269): a
+		// compose field that holds "Did you find it?" still sends, and a
+		// search box that only its hint names still searches.
+		{"enter after a message that names search", Input{Op: OpKey, Key: "enter", App: whatsapp, Target: &screen.Element{Role: screen.RoleInput, Label: "Did you find it?", Content: "Did you find it?", Hint: "Message"}}, Ask, "Messages", SendMessage},
+		{"newline after a message that names search", Input{Op: OpType, App: whatsapp, Text: " Yes\n", Target: &screen.Element{Role: screen.RoleInput, Label: "Did you find it?", Content: "Did you find it?", Hint: "Message"}}, Ask, "Messages", SendMessage},
+		{"search submit after typing", Input{Op: OpType, App: whatsapp, Text: "m", Submit: true, Target: &screen.Element{Role: screen.RoleInput, Label: "sa", Content: "sa", Hint: "Search"}}, Allow, "", ""},
+		// Nor does a search word in the channel a compose field names, empty
+		// or holding text.
+		{"enter in a channel that names search", Input{Op: OpKey, Key: "enter", App: slack, Target: findAJob("")}, Ask, "Messages", SendMessage},
+		{"submit in a channel that names search", Input{Op: OpType, App: slack, Text: "Any leads?", Submit: true, Target: findAJob("")}, Ask, "Messages", SendMessage},
+		{"enter after typing in a channel that names search", Input{Op: OpKey, Key: "enter", App: slack, Target: findAJob("Any leads?")}, Ask, "Messages", SendMessage},
+		{"submit after typing in a channel that names search", Input{Op: OpType, App: slack, Text: " Thanks!", Submit: true, Target: findAJob("Any leads?")}, Ask, "Messages", SendMessage},
+		{"search submit in a channel", Input{Op: OpType, App: slack, Text: "remote", Submit: true, Target: &screen.Element{Role: screen.RoleInput, Label: "Search in #find-a-job"}}, Allow, "", ""},
 		{"password", Input{Op: OpType, App: dinely, Text: "x", Target: &screen.Element{Role: screen.RoleInput, Label: "", States: []string{screen.StatePassword}}}, Deny, RuleCredentials, ""},
 		{"otp", Input{Op: OpType, App: dinely, Text: "1", Target: &screen.Element{Role: screen.RoleInput, Label: "Verification code"}}, Deny, RuleCredentials, ""},
 		{"otp zh", Input{Op: OpType, App: dinely, Text: "1", Target: &screen.Element{Role: screen.RoleInput, Label: "请输入验证码"}}, Deny, RuleCredentials, ""},
@@ -143,6 +166,45 @@ func TestBlockedApps(t *testing.T) {
 	}
 	if _, ok := e.Blocked(dinely); ok {
 		t.Fatal("Dinely blocked")
+	}
+}
+
+// Android presses the focused button when Enter or the space bar is pressed,
+// so a key and typed text that press it are judged as a tap on it.
+func TestKeysThatPressAButton(t *testing.T) {
+	e := commitsEngine(t)
+	shop := screen.App{Name: "Example Shop", ID: "com.example.shop"}
+	button := func(label string) *screen.Element {
+		return &screen.Element{Role: screen.RoleButton, Label: label, States: []string{screen.StateFocused}}
+	}
+	field := &screen.Element{Role: screen.RoleInput, Label: "Pay to", States: []string{screen.StateFocused}}
+	for _, c := range []struct {
+		name string
+		in   Input
+		rule string // "" for no question
+	}{
+		{"enter on Pay", Input{Op: OpKey, Key: "enter", App: shop, Target: button("Pay $12.80")}, "Payments"},
+		{"submit on Pay", Input{Op: OpType, Submit: true, App: shop, Target: button("Pay $12.80")}, "Payments"},
+		{"a space on Pay", Input{Op: OpType, Text: "a b", App: shop, Target: button("Pay $12.80")}, "Payments"},
+		{"a line break on Pay", Input{Op: OpType, Text: "a\n", App: shop, Target: button("Pay $12.80")}, "Payments"},
+		{"enter on Call", Input{Op: OpKey, Key: "enter", App: shop, Target: button("Call")}, "Calls"},
+		{"enter on Install", Input{Op: OpKey, Key: "enter", App: play, Target: button("Install")}, "Installs and links"},
+		{"tab on Pay", Input{Op: OpKey, Key: "tab", App: shop, Target: button("Pay $12.80")}, ""},
+		{"letters on Pay", Input{Op: OpType, Text: "abc", App: shop, Target: button("Pay $12.80")}, ""},
+		{"enter on Next", Input{Op: OpKey, Key: "enter", App: shop, Target: button("Next")}, ""},
+		{"enter in a field", Input{Op: OpKey, Key: "enter", App: shop, Target: field}, ""},
+		{"a space in a field", Input{Op: OpType, Text: "Sam Lee", App: shop, Target: field}, ""},
+	} {
+		if v := e.Evaluate(c.in); v.Rule != c.rule || (c.rule == "") != (v.Decision == Allow) {
+			t.Errorf("%s: %v %q (kinds %v), want rule %q", c.name, v.Decision, v.Rule, v.Kinds, c.rule)
+		}
+	}
+	// A rule of the person's about taps holds for them too.
+	if err := e.SetFileRules(e.FileRules(), []Rule{{Name: "No likes", Match: Match{Action: StringList{"tap"}, Label: StringList{"Like"}}, Decision: Deny}}); err != nil {
+		t.Fatal(err)
+	}
+	if v := e.Evaluate(Input{Op: OpKey, Key: "enter", App: shop, Target: button("Like")}); v.Decision != Deny {
+		t.Errorf("enter on Like: %+v", v)
 	}
 }
 
@@ -193,6 +255,31 @@ func TestTaskAppsAndScope(t *testing.T) {
 	v = e.Evaluate(Input{Op: OpTap, App: whatsapp, ScopeApps: apps, Target: button("Chats")})
 	if v.Decision != Deny || !v.Scope || v.Rule != RuleAgentScope {
 		t.Fatalf("agent scope: %+v", v)
+	}
+}
+
+// An agent limited to the apps the person chooses, with none chosen, can
+// use no app. The home screen and the home key stay in reach, as with a
+// list that names apps.
+func TestAgentScopeWithNoApps(t *testing.T) {
+	e := Default()
+	for name, in := range map[string]Input{
+		"launch": {Op: OpLaunch, Launch: dinely, Scoped: true},
+		"tap":    {Op: OpTap, App: whatsapp, Scoped: true, Target: button("Chats")},
+		"stop":   {Op: OpStop, Launch: dinely, Device: "pixel", Scoped: true},
+	} {
+		if v := e.Evaluate(in); v.Decision != Deny || !v.Scope || v.Rule != RuleAgentScope {
+			t.Errorf("%s with no app in the scope: %+v", name, v)
+		}
+	}
+	for name, in := range map[string]Input{
+		"home key":    {Op: OpKey, Key: "home", App: whatsapp, Scoped: true},
+		"home screen": {Op: OpTap, App: launcher, Scoped: true, Target: button("Dinely")},
+		"no scope":    {Op: OpLaunch, Launch: dinely},
+	} {
+		if v := e.Evaluate(in); v.Decision != Allow {
+			t.Errorf("%s: %+v", name, v)
+		}
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -63,6 +64,11 @@ func (e *RunningError) Error() string {
 // Listener is the gateway's socket, held together with its lock.
 type Listener struct {
 	net.Listener
+	data net.Listener // the socket in the data folder, or nil
+	// DataErr is why the data folder holds no second socket, nil when it
+	// does or needs none: clients with another runtime folder then do not
+	// reach the gateway, which runs all the same.
+	DataErr error
 	lock    *os.File
 	cleanup func()
 	once    sync.Once
@@ -90,7 +96,8 @@ func Listen(d Dirs) (*Listener, error) {
 		lk.Close()
 		return nil, err
 	}
-	return &Listener{Listener: ln, lock: lk, cleanup: cleanup}, nil
+	data, err := listenDataSocket(d)
+	return &Listener{Listener: ln, data: data, DataErr: err, lock: lk, cleanup: cleanup}, nil
 }
 
 // Close stops listening, removes the socket and releases the lock.
@@ -98,6 +105,9 @@ func (l *Listener) Close() error {
 	var err error
 	l.once.Do(func() {
 		err = l.Listener.Close()
+		if l.data != nil {
+			l.data.Close()
+		}
 		l.cleanup()
 		l.lock.Close()
 	})
@@ -108,7 +118,8 @@ func (l *Listener) Close() error {
 type Server struct {
 	Gateway *gateway.Gateway
 	MCP     *mcp.Server
-	// Token is the agent token MCP connections must present.
+	// Token is the agent token MCP connections must present, until
+	// SetToken replaces it.
 	Token string
 	// Trusted lets control clients approve, hand back and unlock. Set it only
 	// when every device is fake: a process on the socket cannot prove that a
@@ -127,7 +138,22 @@ type Server struct {
 	// calls it when the person opens Pinky while it already runs.
 	Show func()
 
-	wg sync.WaitGroup
+	wg    sync.WaitGroup
+	token atomic.Pointer[string] // SetToken's, once set
+}
+
+// SetToken makes MCP connections present tok from now on, as after the
+// person made a new agent token. Connections already open stay open: only
+// this user's processes reach the socket, and they can read the new token
+// anyway, so closing them would only cut off agents' running tasks.
+func (s *Server) SetToken(tok string) { s.token.Store(&tok) }
+
+// agentToken is the agent token MCP connections must present now.
+func (s *Server) agentToken() string {
+	if t := s.token.Load(); t != nil {
+		return *t
+	}
+	return s.Token
 }
 
 // Serve accepts connections until ctx ends, then waits for them to finish.
@@ -146,13 +172,30 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		<-ctx.Done()
 		ln.Close()
 	}()
-	var err error
+	if l, ok := ln.(*Listener); ok && l.data != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.accept(ctx, l.data)
+		}()
+	}
+	s.accept(ctx, ln)
+	cancel()
+	// Accept fails as soon as the listener starts closing, before Close has
+	// removed the socket and released the lock.
+	<-closed
+	s.wg.Wait()
+	return nil
+}
+
+// accept answers the connections on ln until it closes or ctx ends.
+func (s *Server) accept(ctx context.Context, ln net.Listener) {
 	backoff := 5 * time.Millisecond
 	for {
 		c, aerr := ln.Accept()
 		if aerr != nil {
 			if ctx.Err() != nil || errors.Is(aerr, net.ErrClosed) {
-				break
+				return
 			}
 			// Out of file descriptors and the like: wait and keep serving.
 			s.Log.Warn("accept failed", "err", aerr)
@@ -172,12 +215,6 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			s.handle(ctx, c)
 		}()
 	}
-	cancel()
-	// Accept fails as soon as the listener starts closing, before Close has
-	// removed the socket and released the lock.
-	<-closed
-	s.wg.Wait()
-	return err
 }
 
 func (s *Server) handle(ctx context.Context, c net.Conn) {
@@ -206,7 +243,7 @@ func (s *Server) handle(ctx context.Context, c net.Conn) {
 	}
 	switch h.Role {
 	case RoleMCP:
-		if s.Token == "" || subtle.ConstantTimeCompare([]byte(h.Token), []byte(s.Token)) != 1 {
+		if tok := s.agentToken(); tok == "" || subtle.ConstantTimeCompare([]byte(h.Token), []byte(tok)) != 1 {
 			writeJSON(c, HelloReply{Error: "bad agent token"})
 			return
 		}

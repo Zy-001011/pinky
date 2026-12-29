@@ -186,13 +186,38 @@ func (e *Engine) Evaluate(in Input) Verdict {
 	if in.Op == OpLaunch {
 		app = in.Launch
 	}
+	if IsPinkyScreen(app) && !(in.Op == OpKey && in.Key == "home") {
+		return Verdict{Decision: Deny, Rule: RulePinkyApps,
+			Reason: "Agents cannot open or act on Pinky's own screen: it holds the person's approvals and Stop."}
+	}
 	cats := e.apps.Categories(app)
 	kinds := detect(in, cats)
+	press, presses := in.keyPress()
+	if presses {
+		for _, k := range detect(press, cats) {
+			if !hasKind(kinds, k) {
+				kinds = append(kinds, k)
+			}
+		}
+	}
 	system := contains(cats, CatSystem)
 
-	if in.Op == OpType && IsCredentialField(in.Target) {
-		return Verdict{Decision: Deny, Rule: RuleCredentials, Kinds: kinds,
-			Reason: "Pinky never types into password or one-time-code fields; call phone_handoff so the person can fill it."}
+	credAsk := false
+	if sign := credentialSignOf(in); sign != "" && !(in.Virtual && e.file.VirtualCredentials) {
+		switch {
+		case in.Virtual:
+			return Verdict{Decision: Deny, Rule: RuleCredentials, Kinds: kinds,
+				Reason: "Pinky does not type into password or one-time-code fields unless the person allows it; call phone_handoff so the person can fill it. On a virtual phone the person may allow it in Pinky's Settings › Safety." + credentialWhy(sign)}
+		case !e.file.PhoneCredentials:
+			return Verdict{Decision: Deny, Rule: RuleCredentials, Kinds: kinds,
+				Reason: "Pinky does not type into password or one-time-code fields unless the person allows it; call phone_handoff so the person can fill it. The person may allow it on phones in Pinky's Settings › Safety, and then approves it in each app." + credentialWhy(sign)}
+		case PhoneLockScreen(in, cats):
+			return Verdict{Decision: Deny, Rule: RuleCredentials, Kinds: kinds,
+				Reason: "This field may take the phone's own passcode, which Pinky never types, whatever its settings; call phone_handoff so the person can enter it." + credentialWhy(sign)}
+		}
+		// A phone where the person allows it: the person approves, or
+		// always allows it in this app.
+		credAsk = true
 	}
 	if in.Op == OpLaunch && in.LaunchURL {
 		if why, refused := LinkRefused(in.Link); refused {
@@ -202,7 +227,7 @@ func (e *Engine) Evaluate(in Input) Verdict {
 			return Verdict{Decision: Deny, Rule: RuleUnsafeLinks, Kinds: kinds, Reason: why}
 		}
 	}
-	if len(in.ScopeApps) > 0 && !system && !appIn(app, in.ScopeApps) && !(in.Op == OpKey && in.Key == "home") {
+	if scoped(in) && !system && !appIn(app, in.ScopeApps) && !(in.Op == OpKey && in.Key == "home") {
 		return Verdict{Decision: Deny, Rule: RuleAgentScope, Kinds: kinds, Scope: true,
 			Reason: fmt.Sprintf("%s is outside this agent's scope.", appName(app))}
 	}
@@ -221,7 +246,7 @@ func (e *Engine) Evaluate(in Input) Verdict {
 	var asks []string
 	lift := in.AllowBlocked && !contains(cats, CatPasswords)
 	for _, r := range e.rulesLocked() {
-		if !r.matches(app, cats, kinds, in) {
+		if !r.matches(app, cats, kinds, in) && !(presses && r.matches(app, cats, kinds, press)) {
 			continue
 		}
 		if lift && r.Decision == Deny && r.Match.appLevel() {
@@ -244,22 +269,29 @@ func (e *Engine) Evaluate(in Input) Verdict {
 			v.Reason = askReason(v, app)
 		}
 	}
+	if credAsk && v.Decision <= Ask {
+		// The credentials rule asks first, so the approval names it.
+		asks = append([]string{RuleCredentials}, asks...)
+		v.Decision, v.Rule = Ask, RuleCredentials
+		v.Reason = askReason(v, app)
+	}
 	if v.Decision == Ask {
 		v.Asks = asks
 	}
 
-	if in.ReadOnly || e.readOnlyLocked(in.Device) {
+	if global := e.readOnlyLocked(in.Device); in.ReadOnly || global {
+		why, fix := readOnlyWhy(in, global)
 		switch {
 		case v.Decision == Ask && onlyEvery(v.Asks):
 			// Read-only still lets the agent look around; with "every
 			// action asks" those steps keep asking.
 		case v.Decision == Ask:
 			v.Decision = Deny
-			v.Reason = fmt.Sprintf("Read-only mode is on, and this would need approval (%s).", v.Rule)
+			v.Reason = fmt.Sprintf("%s, and this would need approval (%s). %s", why, v.Rule, fix)
 			v.Rule = RuleReadOnly
-		case v.Decision == Allow && in.Op == OpType && !IsSearchField(in.Target):
+		case v.Decision == Allow && in.Op == OpType && !IsSearchBox(in.Target, in.Screen):
 			v.Decision, v.Rule = Deny, RuleReadOnly
-			v.Reason = "Read-only mode is on: the agent may type only into search fields."
+			v.Reason = why + ": the agent may type only into search fields. " + fix
 		}
 	}
 	// The person's "Always allow" answers come last: they lift asks, never
@@ -267,10 +299,36 @@ func (e *Engine) Evaluate(in Input) Verdict {
 	return e.liftLocked(v, app)
 }
 
+// readOnlyWhy says why an action runs read-only, for a refusal: Read-only
+// mode in Settings › Safety (global), the read-only access the person
+// gave the agent (Input.ReadOnlyAccess), or the agent's own request for a
+// read-only task; and what changes it. phone_request_approval changes
+// none of them (GitHub issue #156).
+func readOnlyWhy(in Input, global bool) (why, fix string) {
+	var whys, fixes []string
+	if in.ReadOnly && in.ReadOnlyAccess {
+		whys = append(whys, "this agent has read-only access, which the person gave it when it first connected")
+		fixes = append(fixes, "The person can change what it may do in Pinky's Settings › Agents (Change).")
+	} else if in.ReadOnly {
+		whys = append(whys, "this task is read-only, as the agent asked in phone_connect")
+		fixes = append(fixes, "To do more, connect again for a new task without read_only.")
+	}
+	if global {
+		whys = append(whys, "Read-only mode is on in Pinky's Settings › Safety, for every agent")
+		fixes = append(fixes, "The person can turn it off there.")
+	}
+	fixes = append(fixes, "Asking with phone_request_approval does not lift it.")
+	why = strings.Join(whys, ", and ")
+	return strings.ToUpper(why[:1]) + why[1:], strings.Join(fixes, " ")
+}
+
 // askReason explains an Ask verdict.
 func askReason(v Verdict, app screen.App) string {
-	if v.Rule == RuleTaskApps {
+	switch v.Rule {
+	case RuleTaskApps:
 		return fmt.Sprintf("Typing into %s, which is not in this task's app list.", appName(app))
+	case RuleCredentials:
+		return fmt.Sprintf("Typing into a password or one-time-code field in %s asks the person, who allows it on phones in Pinky's Settings › Safety. Type only what the task gives you.", appName(app))
 	}
 	return reason(v, app)
 }
@@ -328,7 +386,7 @@ func (r Rule) matches(app screen.App, cats []string, kinds []Kind, in Input) boo
 	if len(m.Action) > 0 {
 		ok := false
 		for _, a := range m.Action {
-			if Op(a) == in.Op || hasKind(kinds, Kind(a)) {
+			if Op(a) == in.Op || (Op(a) == OpTap && in.mayTap()) || hasKind(kinds, Kind(a)) {
 				ok = true
 				break
 			}
@@ -355,6 +413,9 @@ func (r Rule) matches(app screen.App, cats []string, kinds []Kind, in Input) boo
 	}
 	return true
 }
+
+// scoped reports whether the agent may use only the apps in in.ScopeApps.
+func scoped(in Input) bool { return in.Scoped || len(in.ScopeApps) > 0 }
 
 // appIn reports whether the app matches any entry, by id or by name.
 func appIn(app screen.App, list []string) bool {
@@ -460,4 +521,28 @@ func clonePackage(id string) string {
 		return id
 	}
 	return pkg
+}
+
+// credentialSignOf returns what makes the field a typing goes into a
+// credential field (CredentialSign), or "" for anything else.
+func credentialSignOf(in Input) string {
+	if in.Op != OpType {
+		return ""
+	}
+	return CredentialSign(in.Target)
+}
+
+// credentialWhy tells a refusal of the credentials rule what made the field
+// one, without its text, so that a person can tell a wrong guess apart in
+// a report (GitHub issue #67).
+func credentialWhy(sign string) string {
+	switch sign {
+	case SignSecure:
+		return " The phone marks this field as a secure one."
+	case SignName:
+		return " Pinky took it for one by its name."
+	case SignID:
+		return " Pinky took it for one by its identifier, which you do not see."
+	}
+	return ""
 }

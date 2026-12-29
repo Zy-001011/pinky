@@ -46,7 +46,7 @@ func (d *Decoder) ConvertYUV(dst *YUV) error {
 		return errors.New("video: no picture to convert")
 	}
 	l := d.l
-	src, err := d.onCPU()
+	src, err := d.onCPU(d.frame)
 	if err != nil {
 		return err
 	}
@@ -64,20 +64,34 @@ func (d *Decoder) ConvertYUV(dst *YUV) error {
 	return d.toI420(dst, src)
 }
 
-// matrixOf is the matrix swscale reads a picture's samples with in Convert,
-// from its AVColorSpace: BT.601 for a stream that names none, and BT.709
-// for one whose matrix swscale cannot convert, as Convert falls back to.
+// matrixOf is the matrix a picture's samples are read with, in Convert as
+// in the planes ConvertYUV hands over, from its AVColorSpace: BT.601 for
+// a stream that names none, as Android's encoders make their pictures, and
+// for one whose matrix swscale cannot convert (retag).
 func matrixOf(colorspace int32) Matrix {
 	switch colorspace {
 	case 1, 7: // AVCOL_SPC_BT709, AVCOL_SPC_SMPTE240M
 		return BT709
 	case 9, 10: // AVCOL_SPC_BT2020_NCL, AVCOL_SPC_BT2020_CL
 		return BT2020
-	case 0, 2, 3, 4, 5, 6: // RGB, unspecified, reserved, FCC, BT470BG, SMPTE170M
-		return BT601
 	}
-	// YCgCo, as the Mi 10 Pro's encoder tags its stream, and the others.
-	return BT709
+	// RGB, unspecified, reserved, FCC, BT470BG and SMPTE170M are BT.601,
+	// and so are the matrices swscale cannot convert: the Mi 10 Pro's
+	// encoder tags its pictures YCgCo, but a color known on its screen
+	// measured BT.601 (2026-12-02). Read as BT.709, as Pinky did before,
+	// their saturated colors were off (#261).
+	return BT601
+}
+
+// colorspaceOf is the AVColorSpace of a matrix, one swscale converts.
+func colorspaceOf(m Matrix) int32 {
+	switch m {
+	case BT709:
+		return 1 // AVCOL_SPC_BT709
+	case BT2020:
+		return 9 // AVCOL_SPC_BT2020_NCL
+	}
+	return 6 // AVCOL_SPC_SMPTE170M
 }
 
 // layout sizes the planes for a w×h picture, in rows as long as their
@@ -135,6 +149,36 @@ func (y *YUV) copyFrom(frame unsafe.Pointer) error {
 // toI420 converts a picture in another layout to dst's I420, at its size
 // and in its colors.
 func (d *Decoder) toI420(dst *YUV, src unsafe.Pointer) error {
+	return d.scaleInto(dst, src, d.l.pixYUV420P, -1)
+}
+
+// ScaleNV12 writes the last picture Receive returned into dst as NV12 of
+// w×h, reusing dst's planes, in BT.601 video range: what H.264 encoders
+// take, and how a stream without a color description is read back. It is
+// for encoding the picture again, smaller (internal/recording).
+func (d *Decoder) ScaleNV12(dst *YUV, w, h int) error {
+	if !d.have {
+		return errors.New("video: no picture to convert")
+	}
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("video: scale to %dx%d", w, h)
+	}
+	src, err := d.onCPU(d.frame)
+	if err != nil {
+		return err
+	}
+	if src == d.sw {
+		defer d.l.av_frame_unref(d.sw)
+	}
+	dst.layout(true, w, h)
+	dst.Matrix, dst.FullRange = BT601, false
+	return d.scaleInto(dst, src, d.l.pixNV12, colorspaceOf(BT601))
+}
+
+// scaleInto converts and scales a picture into dst, whose layout is set, in
+// pixel format format and in dst's range. colorspace is the matrix of the
+// result, or -1 for the picture's own.
+func (d *Decoder) scaleInto(dst *YUV, src unsafe.Pointer, format, colorspace int32) error {
 	l := d.l
 	out := d.dst
 	colors := [...]uintptr{frameColorRange, frameColorPrim, frameColorTRC, frameColorspace, frameChromaLoc}
@@ -142,18 +186,25 @@ func (d *Decoder) toI420(dst *YUV, src unsafe.Pointer) error {
 	for i, off := range colors {
 		kept[i] = getInt32(out, off)
 	}
-	if d.asBT709 {
-		tagBT709(src)
+	if d.retagged {
+		retag(src)
 	}
-	for i := range 3 {
+	planes := 3
+	if dst.NV12 {
+		planes = 2
+	}
+	for i := range planes {
 		putPtr(out, frameData+uintptr(8*i), unsafe.Pointer(&dst.Planes[i][0]))
 		putInt32(out, frameLinesize+uintptr(4*i), int32(dst.Strides[i]))
 	}
 	putInt32(out, frameWidth, int32(dst.Width))
 	putInt32(out, frameHeight, int32(dst.Height))
-	putInt32(out, frameFormat, l.pixYUV420P)
+	putInt32(out, frameFormat, format)
 	for _, off := range []uintptr{frameColorPrim, frameColorTRC, frameColorspace, frameChromaLoc} {
 		putInt32(out, off, getInt32(src, off))
+	}
+	if colorspace >= 0 {
+		putInt32(out, frameColorspace, colorspace)
 	}
 	rng := int32(avColorRangeMPEG)
 	if dst.FullRange {
@@ -161,12 +212,12 @@ func (d *Decoder) toI420(dst *YUV, src unsafe.Pointer) error {
 	}
 	putInt32(out, frameColorRange, rng)
 	r := l.sws_scale_frame(d.sws, out, src)
-	if r < 0 && !d.asBT709 {
-		// A matrix swscale cannot convert, as in Convert: read the
-		// pictures as BT.709 from now on, which only relabels them here.
-		d.asBT709 = true
-		tagBT709(src)
-		tagBT709(out)
+	if r < 0 && !d.retagged {
+		// A matrix swscale cannot convert, as in Convert. out took the
+		// picture's description, or keeps the matrix it was given.
+		d.retagged = true
+		retag(src)
+		retag(out)
 		r = l.sws_scale_frame(d.sws, out, src)
 	}
 	// out describes dst only during the call. Its colors go back to what
@@ -181,6 +232,9 @@ func (d *Decoder) toI420(dst *YUV, src unsafe.Pointer) error {
 	}
 	runtime.KeepAlive(dst)
 	if r < 0 {
+		if dst.NV12 {
+			return l.averror("convert picture to NV12", r)
+		}
 		return l.averror("convert picture to I420", r)
 	}
 	return nil

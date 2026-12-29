@@ -3,6 +3,7 @@ package ios
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,12 +15,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/ocr"
 	"github.com/DIYgod/pinky/internal/screen"
 	goios "github.com/danielpaulus/go-ios/ios"
 	"github.com/danielpaulus/go-ios/ios/installationproxy"
@@ -72,7 +76,10 @@ func settingsTree(t *testing.T) *wdaNode {
 }
 
 func TestWDAScreenElements(t *testing.T) {
-	els, kb := wdaScreenElements(settingsTree(t), 3, 1179, 2556, "com.apple.Preferences")
+	els, kb, kbFrame := wdaScreenElements(settingsTree(t), 3, 1179, 2556, "com.apple.Preferences")
+	if want := (screen.Rect{Y: 1749, W: 1179, H: 699}); kbFrame != want {
+		t.Errorf("keyboard frame %+v, want %+v", kbFrame, want)
+	}
 	if !kb {
 		t.Error("keyboard not seen")
 	}
@@ -204,6 +211,33 @@ func TestWDAGone(t *testing.T) {
 	}
 }
 
+// TestWDAGoneSimulator: a Simulator's WDA is reached at a URL and its test
+// run is not a wdaRun, so a refused connection is all that says it ended.
+// Any call must then report the phone gone, and so must the lock state,
+// which the gateway polls while no agent uses the phone.
+func TestWDAGoneSimulator(t *testing.T) {
+	srv := httptest.NewServer(&fakeWDA{})
+	c := newWDAURL(srv.URL, "")
+	d := &WDADevice{c: c}
+	c.gone = d.gone
+	if _, err := c.status(context.Background()); err != nil {
+		t.Fatalf("while it runs: %v", err)
+	}
+	// A call that ran out of time says nothing about WDA.
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.status(ended); err == nil || errors.Is(err, driver.ErrOffline) {
+		t.Fatalf("canceled: %v, want an error that is not ErrOffline", err)
+	}
+	srv.Close()
+	if _, err := c.status(context.Background()); !errors.Is(err, driver.ErrOffline) {
+		t.Fatalf("nothing listens any more: %v, want ErrOffline", err)
+	}
+	if _, err := d.Locked(context.Background()); !errors.Is(err, driver.ErrOffline) {
+		t.Fatalf("lock state, nothing listens any more: %v, want ErrOffline", err)
+	}
+}
+
 func TestPickWDARunner(t *testing.T) {
 	app := func(id, name string) installationproxy.AppInfo {
 		return installationproxy.AppInfo{"CFBundleIdentifier": id, "CFBundleName": name, "CFBundleExecutable": name}
@@ -220,6 +254,42 @@ func TestPickWDARunner(t *testing.T) {
 	}
 	if got := pickWDARunner([]installationproxy.AppInfo{app("com.facebook.WebDriverAgentRunner.xctrunner", "WebDriverAgentRunner-Runner")}); got != "com.facebook.WebDriverAgentRunner.xctrunner" {
 		t.Errorf("picked %q", got)
+	}
+	// Pinky's app hosting WDA wins over the helper the phone keeps.
+	host := installationproxy.AppInfo{"CFBundleIdentifier": "pinky.abcde12345", "CFBundleName": "Pinky",
+		"CFBundleExecutable": "Pinky", wdaHostKey: true}
+	plain := installationproxy.AppInfo{"CFBundleIdentifier": "pinky.abcde12345", "CFBundleName": "Pinky", "CFBundleExecutable": "Pinky"}
+	helper := app("pinky.abcde12345.WebDriverAgentRunner.xctrunner", "WebDriverAgentRunner-Runner")
+	for _, apps := range [][]installationproxy.AppInfo{{helper, host}, {host, helper}} {
+		if got := pickWDARunner(apps); got != "pinky.abcde12345" {
+			t.Errorf("picked %q, want Pinky's app hosting WDA", got)
+		}
+	}
+	if got := pickWDARunner([]installationproxy.AppInfo{plain, helper}); got != "pinky.abcde12345.WebDriverAgentRunner.xctrunner" {
+		t.Errorf("picked %q, want the helper: the app holds no WDA", got)
+	}
+}
+
+// TestPickHelperApp: an install replaces the helper, never Pinky's app
+// hosting WDA, which pickRunnerApp prefers; with only the app there it
+// keeps the app's team.
+func TestPickHelperApp(t *testing.T) {
+	host := installationproxy.AppInfo{"CFBundleIdentifier": "pinky.abcde12345.lite", "CFBundleName": "Pinky",
+		"CFBundleExecutable": "Pinky", wdaHostKey: true,
+		"Entitlements": map[string]any{"application-identifier": "ABCDE12345.pinky.abcde12345.lite"}}
+	helper := installationproxy.AppInfo{"CFBundleIdentifier": "com.example.wda.xctrunner",
+		"CFBundleName": "WebDriverAgentRunner-Runner", "CFBundleExecutable": "WebDriverAgentRunner-Runner"}
+	for _, apps := range [][]installationproxy.AppInfo{{host, helper}, {helper, host}} {
+		if got := pickHelperApp(apps); got.BundleID != "com.example.wda.xctrunner" {
+			t.Errorf("picked %q, want the helper", got.BundleID)
+		}
+	}
+	got := pickHelperApp([]installationproxy.AppInfo{host})
+	if got.BundleID != "" || appIDTeam(got.AppID) != "ABCDE12345" {
+		t.Errorf("only the app: got %+v, want no bundle id and the app's team", got)
+	}
+	if got := pickHelperApp(nil); got != (wdaRunner{}) {
+		t.Errorf("no apps: got %+v", got)
 	}
 }
 
@@ -318,23 +388,9 @@ func TestMJPEGReader(t *testing.T) {
 	}
 }
 
-func TestAVCCToAnnexB(t *testing.T) {
-	avcc := []byte{0, 0, 0, 2, 0x65, 0xAA, 0, 0, 0, 3, 0x41, 0xBB, 0xCC}
-	got := avccToAnnexB(avcc, 4)
-	want := []byte{0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x41, 0xBB, 0xCC}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("annex b % x", got)
-	}
-	if !hasIDR(got) || hasIDR(want[6:]) {
-		t.Fatal("IDR detection")
-	}
-	if len(avccToAnnexB([]byte{0, 0, 0, 9, 1}, 4)) != 0 {
-		t.Fatal("a truncated unit must be dropped")
-	}
-}
-
 func TestToNV12(t *testing.T) {
-	// JPEG's 4:2:0 pictures copy straight; odd sizes are cropped to even.
+	// JPEG's 4:2:0 samples are full range and are scaled to video range as
+	// they are copied; odd sizes are cropped to even.
 	img, err := jpeg.Decode(bytes.NewReader(jpegBytes(t, 33, 65, color.RGBA{200, 30, 60, 255})))
 	if err != nil {
 		t.Fatal(err)
@@ -344,8 +400,19 @@ func TestToNV12(t *testing.T) {
 		t.Fatalf("size %dx%d, planes %d %d", w, h, len(y), len(uv))
 	}
 	yc := img.(*image.YCbCr)
-	if y[0] != yc.Y[0] || uv[0] != yc.Cb[0] || uv[1] != yc.Cr[0] {
-		t.Fatalf("planes not copied: %d %d %d", y[0], uv[0], uv[1])
+	if y[0] != fullToVideoY[yc.Y[0]] || uv[0] != fullToVideoC[yc.Cb[0]] || uv[1] != fullToVideoC[yc.Cr[0]] {
+		t.Fatalf("planes not scaled to video range: %d %d %d", y[0], uv[0], uv[1])
+	}
+	// Both planes must stay inside the video range, whatever the picture is.
+	for _, v := range y {
+		if v < 16 || v > 235 {
+			t.Fatalf("luma %d outside video range", v)
+		}
+	}
+	for _, v := range uv {
+		if v < 16 || v > 240 {
+			t.Fatalf("chroma %d outside video range", v)
+		}
 	}
 	// RGBA goes through BT.601: white is Y 235, gray chroma.
 	rgba := image.NewRGBA(image.Rect(0, 0, 4, 4))
@@ -358,27 +425,95 @@ func TestToNV12(t *testing.T) {
 	}
 }
 
+// TestToNV12RoundTrip checks the property that makes the scaling safe to
+// apply to every picture rather than to one: a decoder that reads NV12 the
+// standard way gets back the sample the JPEG carried, for every value from
+// black to white. No picture is brightened or darkened by the conversion, so
+// none is treated specially.
+func TestToNV12RoundTrip(t *testing.T) {
+	for v := 0; v < 256; v++ {
+		if got := (int(fullToVideoY[v]) - 16) * 255 / 219; got < v-2 || got > v+2 {
+			t.Fatalf("luma %d came back as %d", v, got)
+		}
+		c := fullToVideoC[v]
+		if c < 16 || c > 240 {
+			t.Fatalf("chroma %d outside video range: %d", v, c)
+		}
+		if got := 128 + (int(c)-128)*255/224; got < v-2 || got > v+2 {
+			t.Fatalf("chroma %d came back as %d", v, got)
+		}
+	}
+}
+
 // fakeWDA is a WebDriverAgent that answers from a handler per path and
 // records what it was sent.
 type fakeWDA struct {
 	mu       sync.Mutex
 	sessions int
 	bodies   map[string][]string
-	expire   bool // the next session request fails as WDA does after a restart
+	expire       bool // the next session request fails as WDA does after a restart
+	actionsStall bool // the next /actions hits the caller's deadline once
 
 	// For reads.
 	app         string        // /wda/activeAppInfo's value
 	locked      bool          // /wda/locked
+	homeRefused string        // /wda/homescreen fails with this message; "" answers OK
 	sourceDelay time.Duration // before /source answers; set before the first request
-	shots       int           // /screenshot requests
-	shotAt      time.Time     // the last one
-	sourceAt    time.Time     // when /source last answered
-	version     string        // /status's build version: "" is 16.17.6, "none" none
+	// sourceHold, when set before the request, holds /source until it is
+	// closed or the request ends: a tree the phone takes forever to build.
+	sourceHold chan struct{}
+	sourcesIn  int       // /source requests received, counted before they are held
+	source     string    // /source's tree; "" is an app with a button labelled Pay
+	png        []byte    // /screenshot's picture; nil fails it
+	shots      int       // /screenshot requests
+	shotAt     time.Time // the last one
+	sourceAt   time.Time // when /source last answered
+	version    string    // /status's build version: "" is 16.17.6, "none" none
+
+	// An iPad with windows (wda_window_test.go).
+	turn                  string            // /rotation's z; "" does not know the request
+	windowSize            string            // /window/size's value; "" does not know the request
+	cards                 string            // SpringBoard's tree, /source's while the session takes it for the active app
+	autoDelay             time.Duration     // before that setting is back
+	appAnswers            int               // how many times /wda/activeAppInfo answers before it fails; 0: always
+	appThen               string            // its answers after the first, when set
+	notInFront            bool              // the session answers for the app in front, whatever app it has for the active one
+	depth                 int               // the session's snapshotMaxDepth
+	cardDepths            []int             // it, at each tree of SpringBoard
+	cardDelay, wholeDelay time.Duration     // before SpringBoard's short tree, and before a whole one of an app the session has for the active one
+	trees                 map[string]string // other apps' trees, by bundle id, as cards
+	focusIn               []string          // the active app of each search for the focused field
+	activeApp             string            // the session's defaultActiveApplication
+	autoFails             int               // how many requests to set that back to "auto" fail
+	onCards               func()            // called while SpringBoard's tree is read
+	keptOnBoard           int               // trees asked for with SpringBoard still the active app, but for the cards
 }
 
 func (f *fakeWDA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasSuffix(r.URL.Path, "/source") && f.sourceDelay > 0 {
-		time.Sleep(f.sourceDelay) // a phone's tree takes long; other requests go on
+	if strings.HasSuffix(r.URL.Path, "/source") {
+		f.mu.Lock()
+		f.sourcesIn++
+		hold := f.sourceHold
+		f.mu.Unlock()
+		if hold != nil {
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+			}
+		}
+		if f.sourceDelay > 0 {
+			time.Sleep(f.sourceDelay) // a phone's tree takes long; other requests go on
+		}
+		f.mu.Lock()
+		short, pinned := strings.Contains(r.URL.RawQuery, "excluded_attributes"), f.activeApp != "" && f.activeApp != "auto"
+		wait := time.Duration(0)
+		if short {
+			wait = f.cardDelay
+		} else if pinned {
+			wait = f.wholeDelay
+		}
+		f.mu.Unlock()
+		time.Sleep(wait)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -387,6 +522,7 @@ func (f *fakeWDA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.bodies = map[string][]string{}
 	}
 	path := r.URL.Path
+	inSession := strings.HasPrefix(path, "/session/")
 	if i := strings.Index(path, "/session/"); i == 0 {
 		rest := strings.TrimPrefix(path, "/session/")
 		if j := strings.IndexByte(rest, '/'); j > 0 {
@@ -414,22 +550,114 @@ func (f *fakeWDA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST /session":
 		f.sessions++
 		fmt.Fprintf(w, `{"value":{"sessionId":"s%d","capabilities":{}},"sessionId":"s%d"}`, f.sessions, f.sessions)
-	case "POST /appium/settings", "POST /actions", "POST /wda/keys", "POST /element/E1/clear", "POST /url":
+	case "POST /appium/settings":
+		var set struct {
+			Settings struct {
+				App   string `json:"defaultActiveApplication"`
+				Depth int    `json:"snapshotMaxDepth"`
+			} `json:"settings"`
+		}
+		json.Unmarshal(b, &set)
+		if n := set.Settings.Depth; n > 0 {
+			f.depth = n
+		}
+		if app := set.Settings.App; app != "" {
+			if app == "auto" {
+				time.Sleep(f.autoDelay)
+			}
+			if app == "auto" && f.autoFails > 0 {
+				f.autoFails--
+				w.WriteHeader(500)
+				fmt.Fprint(w, `{"value":{"error":"unknown error","message":"no settings now"}}`)
+				return
+			}
+			f.activeApp = app
+		}
+		fmt.Fprint(w, `{"value":null}`)
+	case "GET /rotation":
+		if f.turn == "" {
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"value":{"error":"unknown command","message":"/rotation"}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"value":{"x":0,"y":0,"z":%s}}`, f.turn)
+	case "GET /window/size":
+		if f.windowSize == "" {
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"value":{"error":"unknown command","message":"/window/size"}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"value":%s}`, f.windowSize)
+	case "POST /actions":
+		// ServeHTTP already holds f.mu.
+		if f.actionsStall {
+			f.actionsStall = false
+			f.mu.Unlock()
+			<-r.Context().Done()
+			f.mu.Lock()
+			return
+		}
+		fmt.Fprint(w, `{"value":null}`)
+	case "POST /wda/keys", "POST /wda/performIoHidEvent", "POST /element/E1/clear", "POST /url":
 		fmt.Fprint(w, `{"value":null}`)
 	case "GET /wda/activeAppInfo":
-		fmt.Fprintf(w, `{"value":%s}`, f.app)
+		if f.appAnswers > 0 && len(f.bodies["GET /wda/activeAppInfo"]) > f.appAnswers {
+			w.WriteHeader(500)
+			fmt.Fprint(w, `{"value":{"error":"unknown error","message":"no app now"}}`)
+			return
+		}
+		if inSession && f.activeApp != "" && f.activeApp != "auto" && !f.notInFront {
+			fmt.Fprintf(w, `{"value":{"bundleId":%q,"name":"","pid":7}}`, f.activeApp)
+			return
+		}
+		app := f.app
+		if f.appThen != "" && len(f.bodies["GET /wda/activeAppInfo"]) > 1 {
+			app = f.appThen
+		}
+		fmt.Fprintf(w, `{"value":%s}`, app)
 	case "GET /wda/locked":
 		fmt.Fprintf(w, `{"value":%v}`, f.locked)
+	case "POST /wda/homescreen":
+		if f.homeRefused != "" {
+			w.WriteHeader(500)
+			fmt.Fprintf(w, `{"value":{"error":"unknown error","message":%q}}`, f.homeRefused)
+			return
+		}
+		fmt.Fprint(w, `{"value":null}`)
 	case "GET /source":
 		f.sourceAt = time.Now()
+		if f.activeApp == springBoard {
+			f.cardDepths = append(f.cardDepths, f.depth)
+			if !strings.Contains(r.URL.RawQuery, "excluded_attributes") {
+				f.keptOnBoard++
+			}
+			if f.onCards != nil {
+				f.onCards()
+			}
+			fmt.Fprintf(w, `{"value":%s}`, f.cards)
+			return
+		}
+		if tree := f.trees[f.activeApp]; tree != "" {
+			fmt.Fprintf(w, `{"value":%s}`, tree)
+			return
+		}
+		if f.source != "" {
+			fmt.Fprintf(w, `{"value":%s}`, f.source)
+			return
+		}
 		fmt.Fprint(w, `{"value":{"type":"XCUIElementTypeApplication","label":"App","rect":{"x":0,"y":0,"width":100,"height":200},"isVisible":"1",`+
 			`"children":[{"type":"XCUIElementTypeButton","label":"Pay","rect":{"x":10,"y":10,"width":50,"height":20},"isVisible":"1","isAccessible":"1"}]}}`)
 	case "GET /screenshot":
 		f.shots++
 		f.shotAt = time.Now()
+		if f.png != nil {
+			fmt.Fprintf(w, `{"value":%q}`, base64.StdEncoding.EncodeToString(f.png))
+			return
+		}
 		w.WriteHeader(500) // the read goes on without OCR's text
 		fmt.Fprint(w, `{"value":{"error":"unknown error","message":"no picture in tests"}}`)
 	case "GET /element/active":
+		f.focusIn = append(f.focusIn, f.activeApp)
 		if strings.Contains(r.URL.RawQuery, "none") {
 			w.WriteHeader(404)
 			fmt.Fprint(w, `{"value":{"error":"no such element","message":"No element is focused"}}`)
@@ -437,6 +665,10 @@ func (f *fakeWDA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprint(w, `{"value":{"ELEMENT":"E1"}}`)
 	default:
+		if r.Method == http.MethodDelete && strings.HasPrefix(path, "/session/") {
+			fmt.Fprint(w, `{"value":null}`)
+			return
+		}
 		w.WriteHeader(404)
 		fmt.Fprintf(w, `{"value":{"error":"unknown command","message":"%s"}}`, path)
 	}
@@ -457,6 +689,15 @@ func TestWDAClient(t *testing.T) {
 	}
 	if f.sessions != 1 || len(f.bodies["POST /appium/settings"]) != 1 {
 		t.Fatalf("sessions %d, settings %v", f.sessions, f.bodies["POST /appium/settings"])
+	}
+	// Typing goes at Pinky's speed, not XCTest's default of 60 keys a
+	// second (GitHub issue #101).
+	var set struct {
+		Settings map[string]any `json:"settings"`
+	}
+	json.Unmarshal([]byte(f.bodies["POST /appium/settings"][0]), &set)
+	if set.Settings["maxTypingFrequency"] != float64(wdaTypingFrequency) {
+		t.Fatalf("maxTypingFrequency %v, want %d", set.Settings["maxTypingFrequency"], wdaTypingFrequency)
 	}
 	var acts struct {
 		Actions []struct {
@@ -494,6 +735,96 @@ func TestWDAClient(t *testing.T) {
 	}
 	if err := c.do(ctx, c.hc, http.MethodGet, "/element/active?none", nil, nil); !errors.As(err, &we) || we.Code != "no such element" {
 		t.Fatalf("no such element: %v", err)
+	}
+}
+
+func TestWDAClientRecoversActionsDeadline(t *testing.T) {
+	f := &fakeWDA{}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	c := newWDAURL(srv.URL, "")
+	ctx := context.Background()
+	if _, err := c.waitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// First gesture creates the session.
+	if err := c.gesture(ctx, []wdaPoint{{1, 2}}, 0, 10*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if f.sessions != 1 {
+		t.Fatalf("sessions %d after first tap", f.sessions)
+	}
+	f.mu.Lock()
+	f.actionsStall = true
+	f.mu.Unlock()
+	// A short deadline, as the gateway uses for mirror touches: WDA never
+	// answers, then do() must drop the session and succeed on a new one.
+	sctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	err := c.gesture(sctx, []wdaPoint{{3, 4}}, 0, 10*time.Millisecond)
+	cancel()
+	if err != nil {
+		t.Fatalf("recover from actions deadline: %v", err)
+	}
+	if f.sessions != 2 {
+		t.Fatalf("sessions %d, want 2 after deadline recovery", f.sessions)
+	}
+}
+
+func TestWDAKeyUsesHIDForNavKeys(t *testing.T) {
+	f := &fakeWDA{}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	d := &WDADevice{c: newWDAURL(srv.URL, ""), scale: 1}
+	ctx := context.Background()
+	// An arrow key has no character, so it goes as a HID usage on the
+	// keyboard page, the way the iOS 27 path presses it.
+	if err := d.Key(ctx, driver.KeyDpadLeft); err != nil {
+		t.Fatal(err)
+	}
+	body := f.bodies["POST /wda/performIoHidEvent"]
+	if len(body) != 1 {
+		t.Fatalf("hid events %v", body)
+	}
+	var ev struct {
+		Page     int     `json:"page"`
+		Usage    int     `json:"usage"`
+		Duration float64 `json:"duration"`
+	}
+	if err := json.Unmarshal([]byte(body[0]), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Page != keyboardPage || ev.Usage != keyLeft || ev.Duration != wdaKeyHold.Seconds() {
+		t.Fatalf("event %+v", ev)
+	}
+	// Keys a character names still go as text, not as usages.
+	if err := d.Key(ctx, driver.KeyTab); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.bodies["POST /wda/keys"]) != 1 || len(f.bodies["POST /wda/performIoHidEvent"]) != 1 {
+		t.Fatalf("keys %v, hid events %v", f.bodies["POST /wda/keys"], f.bodies["POST /wda/performIoHidEvent"])
+	}
+	if err := d.Key(ctx, driver.Key("nothing")); !errors.Is(err, driver.ErrUnsupported) {
+		t.Fatalf("unknown key: %v", err)
+	}
+}
+
+// A locked phone refuses to open SpringBoard, which is the wake rather than
+// a failure: the Home key must not surface it.
+func TestWDAHomeKeyOnLockedPhone(t *testing.T) {
+	f := &fakeWDA{homeRefused: `Error Domain=FBSOpenApplicationServiceErrorDomain Code=1 "The request to open "com.apple.springboard" failed." UserInfo={BSErrorCodeDescription=Locked, NSLocalizedFailureReason=Unable to launch (null) because the device was not, or could not be, unlocked.}`}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	d := &WDADevice{c: newWDAURL(srv.URL, ""), scale: 1}
+	ctx := context.Background()
+	if err := d.Key(ctx, driver.KeyHome); err != nil {
+		t.Fatalf("locked: %v", err)
+	}
+	// A failure to open SpringBoard for any other reason is still a failure.
+	f.mu.Lock()
+	f.homeRefused = `Error Domain=FBSOpenApplicationServiceErrorDomain Code=1 "The request to open "com.apple.springboard" failed."`
+	f.mu.Unlock()
+	if err := d.Key(ctx, driver.KeyHome); err == nil {
+		t.Fatal("not locked: no error")
 	}
 }
 
@@ -556,7 +887,7 @@ func TestFrameSettle(t *testing.T) {
 				n++
 			}
 			return n, nil
-		})
+		}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -596,5 +927,72 @@ func TestBackButtonSplitView(t *testing.T) {
 	root.Children[1].Children[0].Name, root.Children[1].Children[0].Identifier = nil, nil
 	if p, ok = backButton(&root, 2); ok {
 		t.Fatalf("leading button %v", p)
+	}
+}
+
+// Opening an iPhone reads its language and loads the OCR models for it in
+// the background: an agent's first read comes with OCR, and would
+// otherwise wait while macOS compiles them for a program that has not used
+// them yet. Reads then go in the phone's languages, and an agent that
+// starts working has the language read again.
+func TestWDAOpenWarmsOCR(t *testing.T) {
+	warmed := make(chan []string, 4)
+	old := ocrWarm
+	ocrWarm = func(langs []string) { warmed <- langs }
+	defer func() { ocrWarm = old }()
+	warm := func(first string) {
+		t.Helper()
+		select {
+		case langs := <-warmed:
+			if langs[0] != first {
+				t.Fatalf("warmed %v, want %s first", langs, first)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("OCR not warmed")
+		}
+	}
+	f := &fakeWDA{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/wda/screen") {
+			fmt.Fprint(w, `{"value":{"scale":3,"screenSize":{"width":390,"height":844}}}`)
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	open := func(lang func(context.Context) (string, error)) *WDADevice {
+		t.Helper()
+		d, err := openWDA(context.Background(), driver.Info{ID: "sim"}, newWDAURL(srv.URL, ""), goios.DeviceEntry{}, nil, lang)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { d.Close() })
+		return d
+	}
+
+	// No way to know the language: Pinky's languages.
+	d := open(nil)
+	warm(ocr.Languages[0])
+	if d.Language() != "" || !slices.Equal(d.lang.Languages(), ocr.Languages) {
+		t.Fatalf("without a language: %q %v", d.Language(), d.lang.Languages())
+	}
+
+	var lang atomic.Value
+	lang.Store("ja-JP")
+	d = open(func(context.Context) (string, error) { return lang.Load().(string), nil })
+	warm("ja-JP")
+	if d.Language() != "ja-JP" || !slices.Equal(d.lang.Languages(), ocr.LanguagesFor("ja-JP")) {
+		t.Fatalf("in Japanese: %q %v", d.Language(), d.lang.Languages())
+	}
+	lang.Store("ko-KR")
+	d.AgentWorking(true)
+	warm("ko-KR")
+	if d.Language() != "ko-KR" {
+		t.Fatalf("after the language changed: %q", d.Language())
+	}
+	select {
+	case langs := <-warmed:
+		t.Fatalf("warmed again: %v", langs)
+	default:
 	}
 }

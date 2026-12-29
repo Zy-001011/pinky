@@ -4,7 +4,6 @@ import (
 	"errors"
 	"reflect"
 	"testing"
-	"time"
 
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/screen"
@@ -227,36 +226,18 @@ func TestKeyboardFromOCR(t *testing.T) {
 	}
 }
 
-func TestQuietSince(t *testing.T) {
-	now := time.Now()
-	frames := func(sizes ...int) *media {
-		m := &media{started: now}
-		m.lastRTCP.Store(now.UnixNano())
-		for i, sz := range sizes {
-			m.frameLog = append(m.frameLog, frameMark{at: now.Add(time.Duration(i-len(sizes)) * 16 * time.Millisecond), size: sz})
-		}
-		return m
+// A keyboard OCR found lies from a little above its top row of keys, where
+// the suggestions bar is, to the bottom of the screen; a frame the tree
+// gave stays.
+func TestNoteOCRKeyboard(t *testing.T) {
+	s := &screen.Screen{Width: 1125, Height: 2436}
+	noteOCRKeyboard(s, 0.66)
+	if want := (screen.Rect{Y: 1461, W: 1125, H: 975}); !s.Keyboard || s.KeyboardFrame != want {
+		t.Fatalf("keyboard %v at %+v, want %+v", s.Keyboard, s.KeyboardFrame, want)
 	}
-	d := &Device{}
-	since := now.Add(-time.Second)
-	cases := []struct {
-		name  string
-		m     *media
-		quiet bool
-	}{
-		{"idle skip frames", frames(1372, 1372, 1373, 1372, 1373), true},
-		{"padded still frames after motion", frames(10315, 10316, 10315, 10318, 10315), true},
-		{"scrolling", frames(9061, 1856, 951, 1283, 9504, 2163), false},
-		{"too few frames to tell", frames(1372, 1372), false},
-		{"no frames from a live stream", frames(), true},
-	}
-	for _, c := range cases {
-		if got := d.quietSince(c.m, since); got != c.quiet {
-			t.Errorf("%s: quiet=%v, want %v", c.name, got, c.quiet)
-		}
-	}
-	dead := &media{started: now.Add(-time.Minute)}
-	if d.quietSince(dead, since) {
-		t.Error("a stream that sends nothing is not quiet")
+	tree := screen.Rect{Y: 1500, W: 1125, H: 936}
+	s = &screen.Screen{Width: 1125, Height: 2436, KeyboardFrame: tree}
+	if noteOCRKeyboard(s, 0.66); s.KeyboardFrame != tree {
+		t.Fatalf("frame %+v, want the tree's %+v", s.KeyboardFrame, tree)
 	}
 }

@@ -18,6 +18,10 @@ import (
 // build (0.0.0-dev) or one without a release version.
 var ErrDevelopment = errors.New("development builds don't update themselves")
 
+// FeedTimeout bounds the feed's link in Check, whose callers allow a minute,
+// so that a link that hangs leaves time for GitHub's API.
+var FeedTimeout = 20 * time.Second
+
 // Updater checks the feed for the running Pinky and gets what it offers.
 // Its methods may be called from any goroutine.
 type Updater struct {
@@ -29,6 +33,11 @@ type Updater struct {
 	Platform string
 	// Client fetches the feed and downloads; nil is NewClient().
 	Client *http.Client
+	// API is GitHub's REST API, which the feed and the package are fetched
+	// through when their links fail (a 5xx, a timeout, no connection). ""
+	// is GitHubAPI for the default feed, and no fallback for another Feed
+	// or $PINKY_UPDATE_FEED.
+	API string
 	// Cache keeps a download while it is unpacked and checked.
 	Cache string
 	// Downloads is where a release the person installs by hand goes, such
@@ -118,6 +127,16 @@ func (u *Updater) client() *http.Client {
 	return NewClient()
 }
 
+func (u *Updater) api() string {
+	if u.API != "" {
+		return u.API
+	}
+	if u.Feed == "" && strings.TrimSpace(os.Getenv(FeedEnv)) == "" {
+		return GitHubAPI
+	}
+	return ""
+}
+
 func (u *Updater) platform() string {
 	if u.Platform != "" {
 		return u.Platform
@@ -136,7 +155,17 @@ func (u *Updater) Check(ctx context.Context) (*Release, error) {
 	if feedURL == "" {
 		feedURL = FeedURL()
 	}
-	f, err := FetchFeed(ctx, u.client(), feedURL, u.Version)
+	fctx, cancel := context.WithTimeout(ctx, FeedTimeout)
+	f, err := FetchFeed(fctx, u.client(), feedURL, u.Version)
+	cancel()
+	if api := u.api(); api != "" && retryable(ctx, err) {
+		u.logger().Warn("update: the feed failed, trying GitHub's API", "err", err)
+		f2, err2 := fetchFeedAPI(ctx, u.client(), api, u.Version)
+		if err2 != nil {
+			return nil, fmt.Errorf("%w (through GitHub's API: %v)", err, err2)
+		}
+		f, err = f2, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +227,14 @@ func (u *Updater) Prepare(ctx context.Context, r Release, progress func(done, to
 	}
 	log := u.logger()
 	log.Info("update: downloading", "version", r.Version, "url", r.Asset.URL, "size", r.Asset.Size)
-	file, err := Download(ctx, u.client(), r.Asset, dir, u.Version, progress)
+	var alt opener
+	if api := u.api(); api != "" {
+		alt = func(ctx context.Context) (*http.Response, error) {
+			log.Warn("update: the download failed, trying GitHub's API", "version", r.Version)
+			return openAssetAPI(ctx, u.client(), api, u.Version, r.Feed, assetName(r.Asset.URL))
+		}
+	}
+	file, err := download(ctx, u.client(), r.Asset, dir, u.Version, progress, alt)
 	if err != nil {
 		return nil, err
 	}
@@ -221,6 +257,29 @@ func (u *Updater) Prepare(ctx context.Context, r Release, progress func(done, to
 	p.Staged = staged
 	log.Info("update: ready to install", "version", r.Version)
 	return p, nil
+}
+
+// Changelog downloads and verifies the release's changelog.json asset,
+// trying GitHub's API on a retryable failure as Prepare does. It returns
+// (nil, nil) when the release carries no changelog asset.
+func (u *Updater) Changelog(ctx context.Context, r Release) ([]ChangelogEntry, error) {
+	if r.Changelog == nil {
+		return nil, nil
+	}
+	log := u.logger()
+	var alt opener
+	if api := u.api(); api != "" {
+		name := assetName(r.Changelog.URL)
+		alt = func(ctx context.Context) (*http.Response, error) {
+			log.Warn("update: the changelog failed, trying GitHub's API", "version", r.Version)
+			return openAssetAPI(ctx, u.client(), api, u.Version, r.Feed, name)
+		}
+	}
+	data, err := fetchAsset(ctx, u.client(), *r.Changelog, u.Version, maxChangelogSize, alt)
+	if err != nil {
+		return nil, err
+	}
+	return ParseChangelogFeed(data)
 }
 
 // Failed records that a version could not be installed, so Pinky does not

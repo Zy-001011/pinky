@@ -3,10 +3,13 @@ package ios
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/screen"
 )
 
@@ -53,15 +56,21 @@ const sbRecheck = 30 * time.Second
 // sbOverlay is one thing SpringBoard shows over the app: the subtree of one
 // of its application element's children.
 type sbOverlay struct {
-	key [2]uint64 // the child's process and ID
-	els []raxElement
+	key    [2]uint64 // the child's process and ID
+	els    []raxElement
+	cached bool // status bar details reused from an earlier look
 }
 
 // sbProbe is what one look at SpringBoard found.
 type sbProbe struct {
 	overlays []sbOverlay
-	front    bool // SpringBoard was the frontmost application: nothing applies
-	at       time.Time
+	// status is the status bar's items, as the look that first found each
+	// read it. They are not overlays, but one holds the breadcrumb back to
+	// the app that opened this one, at the top left, which takes a tap
+	// there (GitHub issue #330): NewOverlays logs them.
+	status []sbOverlay
+	front  bool // SpringBoard was the frontmost application: nothing applies
+	at     time.Time
 }
 
 // springBoardWatch keeps track of SpringBoard's overlays for a Device.
@@ -69,7 +78,7 @@ type springBoardWatch struct {
 	mu       sync.Mutex
 	pid      int
 	app      *axpObject
-	status   map[uint64]bool // children found to be status bar items
+	status   map[uint64]sbOverlay // children found to be status bar items, as first read
 	failedAt time.Time
 	running  chan struct{} // closed when the probe in flight ends
 	last     *sbProbe
@@ -77,20 +86,45 @@ type springBoardWatch struct {
 	// posted is the bundle id of the app that posted each notification
 	// overlay still shown ("" when not found), found when it came.
 	posted map[[2]uint64]string
+	// scale, turn, width and height are the last read's pixels per point,
+	// turn for SpringBoard's frames (sbTurn) and screen size, and read what
+	// it made of the overlays it showed: what NewOverlays places overlays
+	// with, and compares them to.
+	scale         float64
+	turn          quarter
+	width, height int
+	read          map[[2]uint64]readOverlay
 }
+
+// readOverlay is what a read made of one of SpringBoard's overlays: its
+// kind, and the place it left the app's elements out of, empty for a
+// status banner, which leaves none out (overlayEvents), and for an overlay
+// without a place of its own.
+type readOverlay struct {
+	kind screen.EventKind
+	rect screen.Rect
+}
+
+// sbWait bounds a read's wait for the look at SpringBoard it started, once
+// it has the app's tree: a banner that came since the last look lies over
+// the app now, and a tap aimed at what it covers would open it (GitHub
+// issue #330).
+const sbWait = time.Second
 
 // kickSpringBoard starts a look at SpringBoard's overlays, unless one is
 // under way, and returns a channel closed when the look in flight ends.
 // The look runs on its own deadline: a request cut short would spoil the
-// session.
-func (d *Device) kickSpringBoard(rax *raxSession) <-chan struct{} {
+// session. Within sbRecheck of a failed look it starts none, unless force
+// is set: a tap's check (NewOverlays) looks again, as it has nothing else
+// to go by (GitHub issue #330).
+func (d *Device) kickSpringBoard(rax *raxSession, force bool) <-chan struct{} {
 	w := &d.sb
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.running != nil {
 		return w.running
 	}
-	if !w.failedAt.IsZero() && time.Since(w.failedAt) < sbRecheck {
+	if !force && !w.failedAt.IsZero() && time.Since(w.failedAt) < sbRecheck {
 		done := make(chan struct{})
 		close(done)
 		return done
@@ -105,7 +139,7 @@ func (d *Device) kickSpringBoard(rax *raxSession) <-chan struct{} {
 		if err != nil {
 			w.failedAt = time.Now()
 		} else {
-			w.last = p
+			w.last, w.failedAt = p, time.Time{}
 		}
 		w.running = nil
 		w.mu.Unlock()
@@ -115,13 +149,15 @@ func (d *Device) kickSpringBoard(rax *raxSession) <-chan struct{} {
 }
 
 // springBoardOverlays returns what SpringBoard shows over the app in
-// front: the result of the look started for this read when it has ended,
-// else of the last one if it is recent.
-func (d *Device) springBoardOverlays(done <-chan struct{}) ([]sbOverlay, bool) {
+// front: the result of the look started for this read when it ends within
+// wait, else of the last one if it is recent.
+func (d *Device) springBoardOverlays(done <-chan struct{}, wait time.Duration) ([]sbOverlay, bool) {
+	t := time.NewTimer(wait)
 	select {
 	case <-done:
-	default:
+	case <-t.C:
 	}
+	t.Stop()
 	w := &d.sb
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -131,8 +167,161 @@ func (d *Device) springBoardOverlays(done <-chan struct{}) ([]sbOverlay, bool) {
 	return w.last.overlays, true
 }
 
+// noteReadOverlays keeps a read's pixels per point, turn for SpringBoard's
+// frames and screen size, and what it made of the overlays it showed
+// (over, with frames as SpringBoard gave them), for NewOverlays.
+func (d *Device) noteReadOverlays(scale float64, q quarter, w, h int, over []sbOverlay) {
+	read := make(map[[2]uint64]readOverlay, len(over))
+	for _, o := range over {
+		ro := readOverlay{kind: overlayKind(o.els)}
+		if ro.kind != screen.EventToast {
+			ro.rect = overlayRect(turnOverlay(o, q, scale, w, h), scale, w, h)
+		}
+		read[o.key] = ro
+	}
+	d.sb.mu.Lock()
+	d.sb.scale, d.sb.turn, d.sb.width, d.sb.height, d.sb.read = scale, q, w, h, read
+	d.sb.mu.Unlock()
+}
+
+// errOverlayLookFailed says that NewOverlays's looks at SpringBoard
+// failed: it could not tell, though it had a way to look.
+var errOverlayLookFailed = errors.New("the look at SpringBoard's overlays failed")
+
+// NewOverlays returns where SpringBoard's overlays lie over the app in
+// front now that the last read did not leave the app's elements out under,
+// from a look begun after the call (driver.OverlayChecker): a tap's last
+// check before it touches. The look runs on its own deadline
+// (kickSpringBoard); the call waits for it until ctx ends. What the look
+// found is logged, the status bar's items too, so that a report shows what
+// the tap met.
+func (d *Device) NewOverlays(ctx context.Context) ([]screen.Rect, error) {
+	rax, err, ok := d.raxHeld(d.tunnelOnly())
+	if !ok || err != nil || rax == nil {
+		return nil, driver.ErrNoOverlayLook // no session to look with: dialing one takes too long
+	}
+	w := &d.sb
+	w.mu.Lock()
+	scale, q, sw, sh, read := w.scale, w.turn, w.width, w.height, w.read
+	w.mu.Unlock()
+	if scale <= 0 || sw <= 0 || sh <= 0 {
+		return nil, driver.ErrNoOverlayLook // no read yet to place overlays with
+	}
+	begun := time.Now()
+	// A look in flight may have begun before the banner came: wait for it
+	// to end, then begin one.
+	for range 2 {
+		select {
+		case <-d.kickSpringBoard(rax, true):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		w.mu.Lock()
+		p := w.last
+		w.mu.Unlock()
+		if p == nil || p.at.Before(begun) {
+			continue
+		}
+		out, seen := newOverlayRects(p, read, scale, q, sw, sh)
+		if d.log != nil {
+			d.log.Info("iphone: overlays before a tap", "device", d.info.ID, "springboard_front", p.front,
+				"overlays", strings.Join(seen, "; "), "status_bar", strings.Join(statusLines(p, scale, q, sw, sh), "; "))
+		}
+		return out, nil
+	}
+	return nil, errOverlayLookFailed
+}
+
+// newOverlayRects returns the places, their frames turned q as turnOverlay
+// says, where the overlays p found would take a tap that the read (read)
+// aimed at the app: an overlay the read did not show, status banners too
+// (a banner sliding in may have no button yet, GitHub issue #330); one
+// whose kind changed since (a banner the read took for a status banner,
+// whose elements under it it kept); and one that now reaches beyond where
+// the read left the app's elements out. A status banner the read showed
+// counts no more. It also returns a line on each overlay p found, for the
+// log.
+func newOverlayRects(p *sbProbe, read map[[2]uint64]readOverlay, scale float64, q quarter, w, h int) ([]screen.Rect, []string) {
+	if p.front {
+		return nil, nil
+	}
+	var out []screen.Rect
+	var seen []string
+	for _, o := range p.overlays {
+		kind := overlayKind(o.els)
+		r := overlayRect(turnOverlay(o, q, scale, w, h), scale, w, h)
+		prev, shown := read[o.key]
+		var why string
+		switch {
+		case r.Empty():
+			why = "no place"
+		case !shown:
+			why = "new"
+		case prev.kind != kind:
+			why = "was " + string(prev.kind)
+		case kind == screen.EventToast:
+			why = "" // the read showed it, and it takes no touch the read left to the app
+		case !rectWithin(r, prev.rect):
+			why = "moved"
+		}
+		counts := why != "" && why != "no place"
+		if counts {
+			out = append(out, r)
+		}
+		state := "read"
+		switch {
+		case counts:
+			state = "covers (" + why + ")"
+		case why == "no place":
+			state = why
+		}
+		seen = append(seen, fmt.Sprintf("%d %s %d,%d %dx%d %s", o.key[1], kind, r.X, r.Y, r.W, r.H, state))
+	}
+	return out, seen
+}
+
+// statusLines describes the status bar's items p found, each as
+// "<id> x,y wxh traits=<hex>", with " button" when it or an element in it
+// is a button and then its label (a breadcrumb names the app it goes back
+// to). A cached item was present by ID, but its frame, traits and label
+// are from the first look that found it. Frames are turned q as turnOverlay says.
+func statusLines(p *sbProbe, scale float64, q quarter, w, h int) []string {
+	var out []string
+	for _, o := range p.status {
+		if len(o.els) == 0 {
+			continue
+		}
+		r := overlayRect(turnOverlay(o, q, scale, w, h), scale, w, h)
+		line := fmt.Sprintf("%d %d,%d %dx%d traits=%#x", o.key[1], r.X, r.Y, r.W, r.H, o.els[0].Traits)
+		for _, e := range o.els {
+			if e.Traits&traitButton != 0 {
+				line += " button " + strconv.Quote(shortLabel(e.Label))
+				break
+			}
+		}
+		if o.cached {
+			line += " (cached)"
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// shortLabel cuts a label for the log.
+func shortLabel(s string) string {
+	if r := []rune(s); len(r) > 40 {
+		return string(r[:40]) + "…"
+	}
+	return s
+}
+
+// rectWithin reports whether r lies inside outer.
+func rectWithin(r, outer screen.Rect) bool {
+	return !outer.Empty() && r.X >= outer.X && r.Y >= outer.Y && r.X+r.W <= outer.X+outer.W && r.Y+r.H <= outer.Y+outer.H
+}
+
 // probeSpringBoard reads SpringBoard's children that are not the status
-// bar's, each with what lies below it.
+// bar's, each with what lies below it, and lists the status bar's.
 func (d *Device) probeSpringBoard(ctx context.Context, rax *raxSession) (*sbProbe, error) {
 	app, err := d.springBoardApp(ctx, rax)
 	if err != nil {
@@ -157,9 +346,11 @@ func (d *Device) probeSpringBoard(ctx context.Context, rax *raxSession) (*sbProb
 	w := &d.sb
 	for _, k := range kids {
 		w.mu.Lock()
-		status := w.status[k.ID]
+		st, status := w.status[k.ID]
 		w.mu.Unlock()
 		if status {
+			st.cached = true
+			p.status = append(p.status, st)
 			continue
 		}
 		els, _, err := rax.walkFrom(ctx, k, sbLimits, nil)
@@ -169,16 +360,18 @@ func (d *Device) probeSpringBoard(ctx context.Context, rax *raxSession) (*sbProb
 		if len(els) == 0 {
 			continue
 		}
+		o := sbOverlay{key: [2]uint64{uint64(k.PID), k.ID}, els: els}
 		if els[0].Traits&traitStatusBar != 0 {
 			w.mu.Lock()
 			if w.status == nil {
-				w.status = map[uint64]bool{}
+				w.status = map[uint64]sbOverlay{}
 			}
-			w.status[k.ID] = true
+			w.status[k.ID] = o
 			w.mu.Unlock()
+			p.status = append(p.status, o)
 			continue
 		}
-		p.overlays = append(p.overlays, sbOverlay{key: [2]uint64{uint64(k.PID), k.ID}, els: els})
+		p.overlays = append(p.overlays, o)
 	}
 	return p, nil
 }
@@ -390,7 +583,7 @@ func dialogElements(app *axpObject, els []raxElement, scale float64, w, h int) [
 		}
 		tree = append(tree, e)
 	}
-	out, _ := raxScreenElements(tree, scale, w, h, springBoard)
+	out, _, _ := raxScreenElements(tree, scale, w, h, springBoard)
 	return out
 }
 

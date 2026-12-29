@@ -157,12 +157,17 @@ func (d *Device) longPressHold(ctx context.Context) time.Duration {
 
 // Tap implements driver.Device.
 func (d *Device) Tap(ctx context.Context, p screen.Point, opt driver.TapOptions) error {
-	d.used()
+	if err := d.acting(ctx); err != nil {
+		return err
+	}
+	if opt.LongPress && opt.Taps() > 1 {
+		return errors.New("android: a long press taps once")
+	}
 	hold := tapHold
 	if opt.LongPress {
 		hold = d.longPressHold(ctx)
 	}
-	err := d.withInput(ctx, true, func(l *live) error { return l.tap(ctx, p, hold) })
+	err := d.withInput(ctx, true, func(l *live) error { return l.taps(ctx, p, hold, opt.Taps()) })
 	if err == nil {
 		d.markAwake()
 		d.stateMu.Lock()
@@ -174,7 +179,9 @@ func (d *Device) Tap(ctx context.Context, p screen.Point, opt driver.TapOptions)
 
 // Swipe implements driver.Device.
 func (d *Device) Swipe(ctx context.Context, from, to screen.Point, dur time.Duration) error {
-	d.used()
+	if err := d.acting(ctx); err != nil {
+		return err
+	}
 	err := d.withInput(ctx, true, func(l *live) error { return l.swipe(ctx, from, to, dur) })
 	if err == nil {
 		d.markAwake()
@@ -184,13 +191,18 @@ func (d *Device) Swipe(ctx context.Context, from, to screen.Point, dur time.Dura
 
 // Touch implements driver.Toucher, for the person's drags on the mirror.
 func (d *Device) Touch(ctx context.Context, a driver.TouchAction, p screen.Point) error {
-	d.used()
+	if err := d.acting(ctx); err != nil {
+		return err
+	}
 	return d.withInput(ctx, a == driver.TouchDown, func(l *live) error { return l.touch(ctx, a, p) })
 }
 
 // Key implements driver.Device.
 func (d *Device) Key(ctx context.Context, k driver.Key) error {
-	d.used()
+	if err := d.acting(ctx); err != nil {
+		return err
+	}
+	d.setInputNote("")
 	code, ok := keycodes[k]
 	if !ok {
 		return fmt.Errorf("android: key %q: %w", k, driver.ErrUnsupported)
@@ -212,7 +224,9 @@ func (d *Device) Key(ctx context.Context, k driver.Key) error {
 // read back afterwards: text that did not land, or reads otherwise, is an
 // error and is not submitted.
 func (d *Device) Type(ctx context.Context, text string, opt driver.TypeOptions) error {
-	d.used()
+	if err := d.acting(ctx); err != nil {
+		return err
+	}
 	d.setInputNote("")
 	if _, err := d.inputSession(ctx); err != nil {
 		return err
@@ -238,6 +252,10 @@ func (d *Device) Type(ctx context.Context, text string, opt driver.TypeOptions) 
 	}
 	if err := check.after(ctx, text, opt.Append, opt.Submit, keys, refused, !d.keyTyping(ctx)); err != nil {
 		return err
+	}
+	if check == nil {
+		// No companion field check: typing was one-way; do not claim verified.
+		d.setInputNote(noteUnread)
 	}
 	if opt.Submit {
 		return enter()
@@ -385,6 +403,27 @@ func (l *live) mapErr(err error) error {
 	return err
 }
 
+// taps taps p n times, driver.MultiTapGap apart, as one double or triple
+// tap when n is more than 1: within one input of the session, so nothing
+// else comes between the taps. A multi-tap holds each tap
+// driver.MultiTapHold.
+func (l *live) taps(ctx context.Context, p screen.Point, hold time.Duration, n int) error {
+	if n <= 1 {
+		return l.tap(ctx, p, hold)
+	}
+	for i := range n {
+		if i > 0 {
+			if err := sleepCtx(ctx, driver.MultiTapGap); err != nil {
+				return err
+			}
+		}
+		if err := l.tap(ctx, p, driver.MultiTapHold); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (l *live) tap(ctx context.Context, p screen.Point, hold time.Duration) error {
 	pos, err := l.position(ctx, p)
 	if err != nil {
@@ -417,6 +456,14 @@ func (l *live) swipe(ctx context.Context, from, to screen.Point, dur time.Durati
 	if err := l.send(scrcpy.InjectTouch(scrcpy.ActionDown, finger, a, 1, 0, 0)); err != nil {
 		return err
 	}
+	// Always lift: a mid-swipe send failure must not leave the finger down.
+	last := a
+	lifted := false
+	defer func() {
+		if !lifted {
+			_ = l.send(scrcpy.InjectTouch(scrcpy.ActionUp, finger, last, 0, 0, 0))
+		}
+	}()
 	start := time.Now()
 	var werr error
 	for {
@@ -431,20 +478,27 @@ func (l *live) swipe(ctx context.Context, from, to screen.Point, dur time.Durati
 		p.X = a.X + int32(float64(b.X-a.X)*f)
 		p.Y = a.Y + int32(float64(b.Y-a.Y)*f)
 		if err := l.send(scrcpy.InjectTouch(scrcpy.ActionMove, finger, p, 1, 0, 0)); err != nil {
+			last = p
 			return err
 		}
+		last = p
 	}
 	if err := l.send(scrcpy.InjectTouch(scrcpy.ActionMove, finger, b, 1, 0, 0)); err != nil {
+		last = b
 		return err
 	}
+	last = b
 	if err := l.send(scrcpy.InjectTouch(scrcpy.ActionUp, finger, b, 0, 0, 0)); err != nil {
 		return err
 	}
+	lifted = true
 	return werr
 }
 
+// touch injects the person's touch on the mirror, at a point in the
+// video's pixels.
 func (l *live) touch(ctx context.Context, a driver.TouchAction, p screen.Point) error {
-	pos, err := l.position(ctx, p)
+	pos, err := l.picturePosition(ctx, p)
 	if err != nil {
 		return err
 	}

@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const testSkill = "---\nname: pinky\ndescription: Use the phone.\n---\n\n# Pinky\n"
@@ -470,6 +472,10 @@ func TestClaudeDesktop(t *testing.T) {
 	if st := ts.status(t, "claude-desktop"); !st.Found || st.State != NotConnected || !st.Opens {
 		t.Fatalf("before: %+v", st)
 	}
+	ts.Env.OpensWith = func(string) Opener {
+		t.Error("asked which app Windows opens bundles with, on macOS")
+		return Opener{}
+	}
 	// Without an entry, Connect opens Pinky's extension in Claude, which
 	// starts this Pinky, and leaves Claude's settings alone.
 	res, err := ts.Connect(context.Background(), "claude-desktop")
@@ -535,6 +541,88 @@ func TestClaudeDesktop(t *testing.T) {
 	}
 	if st := ts.status(t, "claude-desktop"); st.State != Connected || st.Extension {
 		t.Errorf("after: %+v", st)
+	}
+}
+
+// TestClaudeDesktopBundleOnWindows: Connect opens the bundle only when
+// Windows opens .mcpb files with Claude. Otherwise, as with Claude Desktop
+// from the Microsoft Store, which registers none, rundll32 would open it
+// elsewhere or nowhere and still succeed: Connect runs nothing and leaves
+// the bundle for the person to drag into Claude.
+func TestClaudeDesktopBundleOnWindows(t *testing.T) {
+	// setup is Windows, in a home folder that bears the person's name,
+	// Claude, which is no app's. A nil opener leaves OpensWith nil.
+	setup := func(t *testing.T, opener func(home string) Opener) (*testSetup, *[]string) {
+		t.Helper()
+		ts := newTestSetup(t)
+		ts.home = filepath.Join(filepath.Dir(ts.home), "Claude")
+		if err := os.MkdirAll(ts.home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ts.Env.GOOS, ts.Env.Home = "windows", ts.home
+		asked := new([]string)
+		if opener != nil {
+			o := opener(ts.home)
+			ts.Env.OpensWith = func(ext string) Opener {
+				*asked = append(*asked, ext)
+				return o
+			}
+		}
+		ts.write(t, "AppData/Roaming/Claude/claude_desktop_config.json", "{}\n")
+		return ts, asked
+	}
+	for _, tc := range []struct {
+		name   string
+		opener func(home string) Opener
+	}{
+		{"nobody to ask", nil},
+		{"no app", func(string) Opener { return Opener{} }},
+		{"Open with", func(string) Opener { return Opener{Name: "Pick an app", Program: `C:\Windows\System32\OpenWith.exe`} }},
+		{"Notepad", func(string) Opener { return Opener{Name: "Notepad", Program: `C:\Windows\System32\notepad.exe`} }},
+		{"Notepad from the Store", func(string) Opener {
+			return Opener{Name: "Notepad", AppID: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"}
+		}},
+		{"an app in the home folder", func(home string) Opener {
+			return Opener{Name: "Visual Studio Code", Program: filepath.Join(home, "AppData", "Local", "Programs", "Microsoft VS Code", "Code.exe")}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, asked := setup(t, tc.opener)
+			res, err := ts.Connect(context.Background(), "claude-desktop")
+			bundle := filepath.Join(ts.Dir, "Pinky.mcpb")
+			if err != nil || res.ByHand != bundle || res.Opened != "" || res.Restart != RestartNone || len(ts.ran) != 0 {
+				t.Fatalf("result %+v, error %v, ran %q", res, err, ts.ran)
+			}
+			if tc.opener != nil && !slices.Equal(*asked, []string{".mcpb"}) {
+				t.Errorf("asked about %q", *asked)
+			}
+			if !exists(bundle) {
+				t.Error("no bundle to drag")
+			}
+			if got := ts.read(t, "AppData/Roaming/Claude/claude_desktop_config.json"); got != "{}\n" {
+				t.Errorf("Claude's settings changed:\n%s", got)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		opener func(home string) Opener
+	}{
+		{"by its name", func(string) Opener { return Opener{Name: "Claude"} }},
+		{"by its program", func(home string) Opener {
+			return Opener{Program: filepath.Join(home, "AppData", "Local", "AnthropicClaude", "claude.exe")}
+		}},
+		{"by its app id", func(string) Opener { return Opener{AppID: "Claude_pzs8sxrjxfjjc!Claude"} }},
+	} {
+		t.Run("Claude "+tc.name, func(t *testing.T) {
+			ts, _ := setup(t, tc.opener)
+			res, err := ts.Connect(context.Background(), "claude-desktop")
+			bundle := filepath.Join(ts.Dir, "Pinky.mcpb")
+			if err != nil || res.Opened != bundle || res.ByHand != "" || len(ts.ran) != 1 ||
+				strings.Join(ts.ran[0], " ") != "rundll32.exe url.dll,FileProtocolHandler "+bundle {
+				t.Fatalf("result %+v, error %v, ran %q", res, err, ts.ran)
+			}
+		})
 	}
 }
 
@@ -604,5 +692,85 @@ func TestWindowsSkipsAppAliases(t *testing.T) {
 	e := &Env{GOOS: "windows", Home: dir, Path: func() []string { return []string{alias, bin} }}
 	if got := e.lookPath("claude"); got != filepath.Join(bin, "claude.exe") {
 		t.Errorf("lookPath(claude) = %s", got)
+	}
+}
+
+func TestRefreshSkills(t *testing.T) {
+	ts := newTestSetup(t)
+	const old = "---\nname: pinky\n---\nold guide\n"
+	const mine = "---\nname: pinky-notes\n---\nmy own\n"
+	ts.write(t, ".claude/skills/pinky/SKILL.md", old)
+	ts.write(t, ".agents/skills/pinky/SKILL.md", old)
+	ts.write(t, ".codeium/windsurf/skills/pinky/SKILL.md", mine)
+
+	files, err := ts.RefreshSkills(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		filepath.Join(ts.home, ".claude", "skills", "pinky", "SKILL.md"),
+		filepath.Join(ts.home, ".agents", "skills", "pinky", "SKILL.md"),
+	}
+	if strings.Join(files, "\n") != strings.Join(want, "\n") {
+		t.Errorf("rewrote %q, want %q (the shared folder once)", files, want)
+	}
+	for _, p := range []string{".claude/skills/pinky/SKILL.md", ".agents/skills/pinky/SKILL.md"} {
+		if got := ts.read(t, p); got != testSkill {
+			t.Errorf("%s: %q", p, got)
+		}
+	}
+	if got := ts.read(t, ".codeium/windsurf/skills/pinky/SKILL.md"); got != mine {
+		t.Errorf("someone else's skill changed: %q", got)
+	}
+	// Folders without Pinky's skill get none.
+	for _, p := range []string{".copilot/skills", ".config/devin/skills"} {
+		if exists(filepath.Join(ts.home, p)) {
+			t.Errorf("%s was made", p)
+		}
+	}
+
+	// Current copies are not written again.
+	files, err = ts.RefreshSkills(context.Background())
+	if err != nil || len(files) != 0 {
+		t.Errorf("second refresh: %q, %v", files, err)
+	}
+}
+
+func TestRefreshSkillsWithoutSkill(t *testing.T) {
+	ts := newTestSetup(t)
+	ts.Skill = ""
+	ts.write(t, ".claude/skills/pinky/SKILL.md", "---\nname: pinky\n---\nold\n")
+	if files, err := ts.RefreshSkills(context.Background()); err != nil || len(files) != 0 {
+		t.Errorf("refreshed without a skill: %q, %v", files, err)
+	}
+}
+
+func TestRefreshedSkillIsConnected(t *testing.T) {
+	ts := newTestSetup(t)
+	if _, err := ts.Connect(context.Background(), "cursor"); err != nil {
+		t.Fatal(err)
+	}
+	ts.write(t, ".agents/skills/pinky/SKILL.md", "---\nname: pinky\n---\nold\n")
+	if st := ts.status(t, "cursor"); st.State != Outdated || st.Why != WhySkill {
+		t.Fatalf("old skill: %+v", st)
+	}
+	if _, err := ts.RefreshSkills(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := ts.status(t, "cursor"); st.State != Connected {
+		t.Errorf("after the refresh: %+v", st)
+	}
+}
+
+// What a failed command printed goes into its error cut on a character.
+func TestAFailedCommandsOutputKeepsWholeCharacters(t *testing.T) {
+	for _, pad := range []string{"", "a", "ab"} {
+		e := &Env{Run: func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(pad + strings.Repeat("中", 200)), errors.New("exit status 1")
+		}}
+		err := (&cli{name: "claude"}).run(context.Background(), e, "claude", []string{"mcp", "add"})
+		if err == nil || !utf8.ValidString(err.Error()) {
+			t.Errorf("the error ends in half a character: %v", err)
+		}
 	}
 }

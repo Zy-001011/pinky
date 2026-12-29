@@ -10,12 +10,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,7 +35,8 @@ import (
 // archive GitHub makes of the release's commit, whose files must hash to
 // wdaSourceTree before anything is built from them. A Simulator needs no
 // signing, so the build needs no Apple ID. The build is kept per Xcode
-// build and CPU, in Dir/builds, and made again when Xcode changes.
+// build and CPU, in Dir/builds, and made again when Xcode changes. Its
+// runner has a bundle id of Pinky's (simHelperID).
 //
 // Each Simulator Pinky uses gets a test run of that build of its own
 // (xcodebuild test-without-building), the way Xcode's Test starts it, with
@@ -65,9 +70,26 @@ const wdaBuildTimeout = 15 * time.Minute
 // failure, unless the person starts the Simulator again (Retry).
 const wdaBuildRetry = 5 * time.Minute
 
-// buildKey names a build: the WDA release, the Xcode build and the CPU.
+// simHelperID is the bundle id Pinky builds WDA with for Simulators, as
+// helperBundleID is for phones: the runner is <id>.xctrunner. A Simulator
+// has room for one runner of an id: each start installs its own over the
+// other's and ends it, and whoever lost starts again. So it is not WDA's own
+// id, which Appium and other tools build it with, and every folder Pinky
+// keeps a build in has one of its own, so a Pinky with another PINKY_HOME
+// works on the same Simulator too.
+func simHelperID(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	sum := sha256.Sum256([]byte(dir))
+	return "pinky.simulator-" + hex.EncodeToString(sum[:4]) + ".WebDriverAgentRunner"
+}
+
+// buildKey names a build: the WDA release, the Xcode build and the CPU,
+// and "pinky" for a runner with Pinky's bundle id, which the builds of
+// earlier Pinkys lack.
 func buildKey(x xcode, arch string) string {
-	return wdaVersion + "-xcode" + x.Build + "-" + arch
+	return wdaVersion + "-pinky-xcode" + x.Build + "-" + arch
 }
 
 // simBuild is the state of the WebDriverAgent build for one key.
@@ -102,7 +124,7 @@ func xctestrun(products string) string {
 // buildWDA downloads the source when Dir has none that checks out, builds
 // it for the Simulator, and moves the build to Dir/builds/<key>, removing
 // builds for other keys. It returns the Products folder.
-func buildWDA(ctx context.Context, dir string, x xcode, arch string, client *http.Client) (string, error) {
+func buildWDA(ctx context.Context, dir string, x xcode, arch string, client *http.Client, log *slog.Logger) (string, error) {
 	key := buildKey(x, arch)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
@@ -133,18 +155,18 @@ func buildWDA(ctx context.Context, dir string, x xcode, arch string, client *htt
 		}
 	}
 	dd := filepath.Join(tmp, "dd")
+	lacking := missingPlatformFiles(filepath.Join(src, "WebDriverAgent.xcodeproj"), x)
+	if len(lacking) > 0 {
+		log.Info("ios simulator: WebDriverAgent embeds files this Xcode lacks: leaving them out",
+			"xcode", x.Version, "files", strings.Join(lacking, " "))
+	}
 	logPath := filepath.Join(dir, "build.log")
 	out, err := os.Create(logPath)
 	if err != nil {
 		return "", err
 	}
 	tail := &lastLines{max: 64 << 10}
-	cmd := exec.CommandContext(ctx, x.tool("xcodebuild"), "build-for-testing",
-		"-project", filepath.Join(src, "WebDriverAgent.xcodeproj"),
-		"-scheme", "WebDriverAgentRunner",
-		"-destination", "generic/platform=iOS Simulator",
-		"-derivedDataPath", dd,
-		"CODE_SIGNING_ALLOWED=NO", "ARCHS="+arch)
+	cmd := exec.CommandContext(ctx, x.tool("xcodebuild"), wdaBuildArgs(src, dd, arch, simHelperID(dir), lacking)...)
 	cmd.Env = x.env()
 	cmd.Stdout = io.MultiWriter(out, tail)
 	cmd.Stderr = cmd.Stdout
@@ -185,6 +207,64 @@ func buildWDA(ctx context.Context, dir string, x xcode, arch string, client *htt
 	return final, nil
 }
 
+// wdaBuildArgs are xcodebuild's arguments to build WDA's runner for
+// Simulators from the source in src, with dd as its derived data, for the
+// CPU arch, with id as its bundle id. The files in lacking
+// (missingPlatformFiles) are left out on top of those the project leaves
+// out itself: $(inherited) on the command line stands for each target's own
+// list.
+func wdaBuildArgs(src, dd, arch, id string, lacking []string) []string {
+	args := []string{"build-for-testing",
+		"-project", filepath.Join(src, "WebDriverAgent.xcodeproj"),
+		"-scheme", "WebDriverAgentRunner",
+		"-destination", "generic/platform=iOS Simulator",
+		"-derivedDataPath", dd,
+		"SYMROOT=" + filepath.Join(dd, "Build", "Products"),
+		"OBJROOT=" + filepath.Join(dd, "Build", "Intermediates.noindex"),
+		"CODE_SIGNING_ALLOWED=NO", "ARCHS=" + arch,
+		"PRODUCT_BUNDLE_IDENTIFIER=" + id}
+	if len(lacking) > 0 {
+		args = append(args, "EXCLUDED_SOURCE_FILE_NAMES=$(inherited) "+strings.Join(lacking, " "))
+	}
+	return args
+}
+
+// platformRef matches a file reference of an Xcode project to a file of the
+// platform (sourceTree PLATFORM_DIR), on one line as Xcode writes it, and
+// captures its path.
+var platformRef = regexp.MustCompile(`isa = PBXFileReference;[^\n]*?\bpath = ("[^"\n]*"|[^;\s]+);[^\n]*?\bsourceTree = PLATFORM_DIR;`)
+
+// missingPlatformFiles returns the names of the Simulator platform's files
+// that the Xcode project proj refers to and x lacks, in the project's order.
+//
+// WDA's runner embeds the platform's XCTest and Swift Testing frameworks and
+// libraries in Simulator builds, and leaves some of them out by Xcode's
+// major version (WDA_XCTEST_EXCLUDED_2600, _1600 in its project). That is
+// not enough: WDA 16.15.3 embeds lib_TestingInterop.dylib for every Xcode
+// 26, Xcode 26.2 has none, and the build failed copying it (#245); Xcode
+// stops at a file it cannot lstat. The reporter's runner built without it
+// ran on 26.2. None when the platform or the project cannot be read:
+// xcodebuild then says what is wrong.
+func missingPlatformFiles(proj string, x xcode) []string {
+	platform := filepath.Join(x.Developer, "Platforms", "iPhoneSimulator.platform")
+	if _, err := os.Stat(platform); err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(proj, "project.pbxproj"))
+	if err != nil {
+		return nil
+	}
+	var missing []string
+	for _, m := range platformRef.FindAllSubmatch(b, -1) {
+		p := strings.Trim(string(m[1]), `"`)
+		_, err := os.Lstat(filepath.Join(platform, filepath.FromSlash(p)))
+		if name := path.Base(p); errors.Is(err, fs.ErrNotExist) && !slices.Contains(missing, name) {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
 // xcodeErrors picks what Xcode said went wrong from its output: the lines
 // with "error:", else the last lines.
 func xcodeErrors(out string) string {
@@ -209,10 +289,7 @@ func xcodeErrors(out string) string {
 	if len(errs) > 3 {
 		errs = errs[:3]
 	}
-	s := strings.Join(errs, "; ")
-	if len(s) > 600 {
-		s = s[:600] + "…"
-	}
+	s := clip(strings.Join(errs, "; "), 600)
 	if s == "" {
 		s = "no output"
 	}
@@ -390,6 +467,20 @@ type simRun struct {
 	guard       *runGuard // ends the run when Pinky is killed
 }
 
+// wdaRunArgs are xcodebuild's arguments to run the test in the .xctestrun
+// file tr on the Simulator udid, with dir as the run's derived data. The
+// file comes last: Appium, before it starts its own WDA on a Simulator, ends
+// every process whose command line has "xctest" and the Simulator's UDID
+// after it. It means to leave other tools' runs alone.
+func wdaRunArgs(tr, udid, dir string) []string {
+	return []string{"test-without-building",
+		"-destination", "id=" + udid,
+		"-derivedDataPath", dir,
+		"-collect-test-diagnostics", "never",
+		"-test-timeouts-enabled", "NO",
+		"-xctestrun", tr}
+}
+
 // startRun starts WebDriverAgent's test on a booted Simulator, from the
 // build in products, with its servers on free ports of the loopback. It
 // returns once xcodebuild runs; WDA answers some seconds later.
@@ -415,12 +506,7 @@ func startRun(x xcode, products, udid, runs string) (*simRun, error) {
 	}
 	r := &simRun{dir: dir, wda: wda, mjpeg: mjpeg, done: make(chan struct{}), tail: &lastLines{max: 32 << 10}, stopTimeout: 5 * time.Second}
 	// Not CommandContext: the run outlives the open that starts it.
-	r.cmd = exec.Command(x.tool("xcodebuild"), "test-without-building",
-		"-xctestrun", tr,
-		"-destination", "id="+udid,
-		"-derivedDataPath", dir,
-		"-collect-test-diagnostics", "never",
-		"-test-timeouts-enabled", "NO")
+	r.cmd = exec.Command(x.tool("xcodebuild"), wdaRunArgs(tr, udid, dir)...)
 	r.cmd.Env = append(x.env(),
 		// xcodebuild passes TEST_RUNNER_ variables to the test without the
 		// prefix; WDA reads these.
@@ -461,6 +547,32 @@ func (r *simRun) exited() (bool, error) {
 		return true, fmt.Errorf("xcodebuild ended: %s", xcodeErrors(r.tail.String()))
 	default:
 		return false, nil
+	}
+}
+
+// watch ends the run when WDA, which answered, is gone. xcodebuild itself
+// goes on: it starts the runner again, though never the test WDA is, and
+// boots the Simulator for that when WDA went because the person shut the
+// Simulator down. That can be 3 s later, so watch holds a connection to
+// WDA, which ends with it.
+func (r *simRun) watch() {
+	for {
+		at := time.Now()
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", r.wda))
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			r.stop()
+			return
+		}
+		if err == nil {
+			io.Copy(io.Discard, c) // until WDA closes it, idle or gone
+			c.Close()
+		}
+		if time.Since(at) < time.Second {
+			time.Sleep(time.Second)
+		}
+		if ended, _ := r.exited(); ended {
+			return
+		}
 	}
 }
 

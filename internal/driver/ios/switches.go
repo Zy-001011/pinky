@@ -15,10 +15,13 @@ import (
 
 // The switches agents set with phone_device (docs/notes/device-switches.md).
 // WebDriverAgent has all three, on Simulators and on iPhones with the
-// helper; CoreDevice has none, and opens apps in another language only.
+// helper; CoreDevice turns the screen (turn.go), and opens apps in another
+// language.
 
 var (
 	_ driver.Switcher       = (*WDADevice)(nil)
+	_ driver.Switcher       = (*Device)(nil)
+	_ driver.SwitchHaver    = (*Device)(nil)
 	_ driver.LocaleLauncher = (*WDADevice)(nil)
 	_ driver.LocaleLauncher = (*Device)(nil)
 	_ driver.LocaleLauncher = (*AXDevice)(nil)
@@ -121,14 +124,15 @@ func (d *WDADevice) orientation(ctx context.Context) (string, error) {
 }
 
 // setOrientation turns the device. An app that only runs upright answers
-// "Unable To Rotate Device", though the device has turned: what counts is
-// the device's orientation afterwards. The app in front turns with it when
-// it can.
+// "Unable To Rotate Device", though the device has turned (iOS 18): what
+// counts is the device's orientation afterwards. The app in front turns
+// with it when it can. On iOS 27 the device stays as the app in front
+// allows (Settings on an iPhone Air, iOS 27.3), which is said in words.
 func (d *WDADevice) setOrientation(ctx context.Context, value string) error {
 	o, ok := wdaSetOrientations[value]
 	if !ok {
 		if value == driver.RotationAuto {
-			return fmt.Errorf("an iPhone turns with how it is held unless its rotation lock is on, which only the person can change in Control Center; Pinky turns it to portrait, landscape, upside_down or reverse_landscape: %w", driver.ErrUnsupported)
+			return errNoAutoRotation
 		}
 		return fmt.Errorf("no rotation %q: %w", value, driver.ErrUnsupported)
 	}
@@ -138,12 +142,15 @@ func (d *WDADevice) setOrientation(ctx context.Context, value string) error {
 		if got == value {
 			return nil
 		}
-		if err == nil {
-			return fmt.Errorf("the phone stayed %s", got)
+		if err == nil || strings.Contains(err.Error(), "Unable To Rotate") {
+			return fmt.Errorf("the app in front does not turn %s, so the phone stayed %s", rotationWords(value), rotationWords(got))
 		}
 	}
 	return err
 }
+
+// rotationWords is a rotation as a sentence says it: "upside down".
+func rotationWords(v string) string { return strings.ReplaceAll(v, "_", " ") }
 
 type wdaLocation struct {
 	Latitude  *float64 `json:"latitude"`
@@ -187,11 +194,7 @@ func (d *WDADevice) LaunchLocale(ctx context.Context, app string, loc driver.Loc
 	if err := d.c.do(ctx, d.c.long, http.MethodPost, "/wda/apps/terminate", map[string]any{"bundleId": id}, nil); err != nil {
 		return nil, fmt.Errorf("quit %s: %w", id, err)
 	}
-	body := map[string]any{"bundleId": id, "arguments": args, "environment": map[string]any{}}
-	if err := d.c.do(ctx, d.c.long, http.MethodPost, "/wda/apps/launch", body, nil); err != nil {
-		return nil, fmt.Errorf("launch %s: %w", id, err)
-	}
-	return func(ctx context.Context) error {
+	restore := func(ctx context.Context) error {
 		// 1 is "not running" (XCUIApplicationState): it opens in the
 		// phone's language again by itself.
 		var state int
@@ -202,7 +205,14 @@ func (d *WDADevice) LaunchLocale(ctx context.Context, app string, loc driver.Loc
 			return nil
 		}
 		return d.c.do(ctx, d.c.long, http.MethodPost, "/wda/apps/terminate", map[string]any{"bundleId": id}, nil)
-	}, nil
+	}
+	body := map[string]any{"bundleId": id, "arguments": args, "environment": map[string]any{}}
+	if err := d.c.do(ctx, d.c.long, http.MethodPost, "/wda/apps/launch", body, nil); err != nil {
+		// The app may have opened all the same: a cancelled call leaves
+		// WebDriverAgent opening it.
+		return restore, fmt.Errorf("launch %s: %w", id, err)
+	}
+	return restore, nil
 }
 
 // localeArguments are the launch arguments that open an app in loc.
@@ -254,7 +264,7 @@ func (d *Device) launchLocale(ctx context.Context, app string, loc driver.Locale
 	}
 	phone := ""
 	if loc.Language == "" {
-		if phone, err = lockdownLocale(ctx, d.l.base); err != nil {
+		if phone, err = lockdownLocale(ctx, d.cur().base); err != nil {
 			return fmt.Errorf("read the phone's language: %w", err)
 		}
 	}
@@ -270,16 +280,19 @@ func (d *Device) launchLocale(ctx context.Context, app string, loc driver.Locale
 	opts := input["options"].(map[string]any)
 	opts["arguments"] = args
 	opts["terminateExisting"] = true
-	svc, err := dialCoreDevice(d.l.entry, appService)
-	if err != nil {
-		return err
-	}
+	// Relaunching ends the same way when sent twice, so a connection that
+	// drops before the phone answers is tried again once.
+	svc := coreDevice(d.link().entry, appService)
+	svc.dial = d.appDial
 	defer svc.Close()
 	c, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if _, err := svc.invoke(c, featureLaunchApplication, "", input); err != nil {
+	_, err = svc.invokeRepeatable(c, featureLaunchApplication, "", input)
+	d.markLaunched()
+	if err != nil {
 		return fmt.Errorf("launch %s: %w", id, err)
 	}
+	d.launchedApp(id) // as startApp
 	return nil
 }
 
@@ -300,6 +313,32 @@ func lockdownLocale(ctx context.Context, e goios.DeviceEntry) (string, error) {
 			return "", errors.New("lockdown has no locale")
 		}
 		return s, nil
+	})
+}
+
+// lockdownLanguage reads the language the phone is set to from lockdown:
+// the first of its preferred languages ("ja", "zh-Hans"), or else its
+// locale's ("en_US" gives "en").
+func lockdownLanguage(ctx context.Context, e goios.DeviceEntry) (string, error) {
+	return bounded(ctx, lockdownTimeout, func() (string, error) {
+		conn, err := goios.ConnectLockdownWithSession(e)
+		if err != nil {
+			return "", err
+		}
+		defer conn.Close()
+		if v, err := conn.GetValueForDomain("Language", "com.apple.international"); err == nil {
+			if s, _ := v.(string); s != "" {
+				return s, nil
+			}
+		}
+		v, err := conn.GetValueForDomain("Locale", "com.apple.international")
+		if err != nil {
+			return "", err
+		}
+		if s, _ := v.(string); phoneLanguage(s) != "" {
+			return phoneLanguage(s), nil
+		}
+		return "", errors.New("lockdown has no language")
 	})
 }
 

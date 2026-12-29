@@ -40,8 +40,15 @@ func OpenAccessibility(ctx context.Context, info driver.Info) (*AXDevice, error)
 	if err != nil {
 		return nil, err
 	}
-	d := &Device{info: info, l: l}
+	d := &Device{info: info, l: l, done: make(chan struct{}), openedAt: time.Now()}
+	d.lang = d.newLanguages()
 	d.info.Backend = backendAccessibility
+	entry := d.l.base
+	if d.l.entry.SupportsRsd() {
+		entry = d.l.entry
+	}
+	d.webDbg = startWebDebugPort(entry, d.info.ID, d.done, d.log)
+	d.reconnect = d.reconnectAX
 	png, err := d.ScreenshotPNG(ctx)
 	if err != nil {
 		l.Close()
@@ -55,12 +62,16 @@ func OpenAccessibility(ctx context.Context, info driver.Info) (*AXDevice, error)
 	// Screenshots are the screen the right way up, so they are its size;
 	// each read takes it again from its screenshot (observeInspector).
 	d.scr = screenInfo{Width: cfg.Width, Height: cfg.Height, Scale: 1}
-	// Connect the accessibility daemon now; its first walk is slow.
+	// Read the phone's language and load OCR's models for it, as every read
+	// takes OCR here; and connect the accessibility daemon, whose first walk
+	// is slow.
+	d.lang.Refresh()
 	go func() {
 		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		d.axReady(c)
 	}()
+	go d.restLoop() // rest.go
 	return &AXDevice{d: d}, nil
 }
 
@@ -84,7 +95,7 @@ func (a *AXDevice) Screenshot(ctx context.Context) (image.Image, error) {
 
 // errNeedsHelper explains what this path cannot do.
 func errNeedsHelper(what string) error {
-	return fmt.Errorf("%s needs the WebDriverAgent helper on iPhones below iOS 27 (docs/notes/ios.md): %w", what, driver.ErrUnsupported)
+	return fmt.Errorf("%s needs Pinky on the iPhone on iPhones below iOS 27 (docs/notes/ios.md): %w", what, driver.ErrUnsupported)
 }
 
 // Tap implements driver.Device.
@@ -126,6 +137,11 @@ func (a *AXDevice) OpenLink(ctx context.Context, link string, app driver.App) er
 // Apps implements driver.Device.
 func (a *AXDevice) Apps(ctx context.Context) ([]driver.App, error) { return a.d.Apps(ctx) }
 
+// AppsNow implements driver.AppsNower.
+func (a *AXDevice) AppsNow(ctx context.Context) ([]driver.App, error) { return a.d.AppsNow(ctx) }
+
+var _ driver.AppsNower = (*AXDevice)(nil)
+
 // Locked implements driver.LockReporter.
 func (a *AXDevice) Locked(ctx context.Context) (bool, error) { return a.d.Locked(ctx) }
 
@@ -138,6 +154,8 @@ func (a *AXDevice) Stream(ctx context.Context, opt driver.StreamOptions) (driver
 
 // Close implements driver.Device.
 func (a *AXDevice) Close() error { return a.d.Close() }
+
+func (a *AXDevice) countCloses(c *inFlight) { a.d.countCloses(c) }
 
 // shotSource yields screenshots as frames, as often as the phone takes
 // them (0.35 to 0.75 s each over USB on an iPhone 13 mini), and less often

@@ -96,14 +96,14 @@ Each feature is tagged with the milestone that first ships it (see Roadmap). A b
 | Safety | Typing into password and code fields refused; one-time codes masked on the screen and in notifications, and covered in screenshots; notifications from blocked apps hidden | M1 |
 | Safety | Rules editor, per-app rules, "Allow for this task" and "Always allow this kind" | M2 |
 | Safety | Credentials filled from the OS keychain; wider redaction | M2 |
-| Safety | Approve from a notification, a phone push or a chat app | M4 |
+| Safety | Approve from a notification, a phone push or a chat app (first: a page on the tailnet, [notes/remote-approvals.md](notes/remote-approvals.md)) | M4 |
 | History | Task timeline: each step in plain language, with before and after screenshots, approvals and, in Developer mode, the tool call; wipe | M1 |
 | History | Continuous recording with step markers; search; HTML report and JSON export; retention limits | M2 |
 | History | Turn a successful task into a flow that replays without a model and hands back to the agent on a mismatch | M4 |
 | History | History as an MCP resource; optional encryption at rest | M4 |
 | Scale | Watch-only access, per-agent device permissions, queueing | M4 |
 | Scale | Run one flow on many devices at once | Later |
-| Scale | HarmonyOS driver (hdc) | Later |
+| Scale | HarmonyOS driver (hdc) | Fork: basic hdc driver |
 
 ## Roadmap
 
@@ -164,14 +164,14 @@ Interaction rules:
 
 ## Agent interface
 
-Agents see one MCP server, `pinky`, with 19 tools. Every action waits for the screen to settle and returns the new screen, or only what changed, so agents rarely call `phone_observe`.
+Agents see one MCP server, `pinky`, with 21 tools. Every action waits for the screen to settle and returns the new screen, or only what changed, so agents rarely call `phone_observe`. A list read keeps its per-screen changes inside the gateway and sends back one compact transcript.
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `phone_connect` | `device?`, `task` | A lease on the device and the first screen; the task name shows in the client |
 | `phone_release` | `outcome?`, `summary?` | Ends the task and frees the device |
 | `phone_observe` | `wait_ms?` (up to 30000), `screenshot?` | The current screen, plus a screenshot on request |
-| `phone_tap` | `ref` or `x,y`; `long_press?` | Result and new screen |
+| `phone_tap` | `ref` or `x,y`; `long_press?`, `count?` | Result and new screen |
 | `phone_type` | `text` (up to 16384 chars); `ref?`; `append?`; `submit?` | Result and new screen |
 | `phone_swipe` | `direction`, a `ref`, or `from` and `to`; `duration_ms` (80 to 1200) | Result and new screen |
 | `phone_pinch` | `scale` (0.25 to 4) and/or `rotation` (-180 to 180); a `ref` or `x,y`; `duration_ms` (200 to 2000) | Result and new screen |
@@ -179,20 +179,22 @@ Agents see one MCP server, `pinky`, with 19 tools. Every action waits for the sc
 | `phone_key` | `key`: back, home, recents, enter, tab, delete, escape, dpad keys, page\_up, page\_down | Result and new screen |
 | `phone_launch` | `app`: name, bundle id or package; `language?`, `region?` | Result and new screen |
 | `phone_apps` | `query?` | Installed apps inside the agent's scope |
-| `phone_batch` | `steps[]` | One result per step; stops at the first step that is not `settled` |
+| `phone_batch` | `steps[]` (up to 50): the action tools' steps and `wait_for`; a step may name its element by text (`find`, `role?`), run only if a text shows or not or a switch is on or off (`if_shown`, `if_not_shown`, `if_on`, `if_off`), or swipe `until` a text shows (`max_swipes?`, up to 30) | One result per step; stops at the first step that is not `settled`, whose tap left a switch as it was, or whose text was not there (`find`, `until`, `wait_for`); a step whose condition the screen does not meet is skipped ([mcp.md](mcp.md#steps-that-decide-by-the-screen)) |
+| `phone_read_list` | `ref?`, `scroll_area?`, `direction?`, `max_screens?` (up to 30), `max_ms?`, `ocr?`, `scroll_percent?`, `continuation?` | One compact, ordered transcript from a vertical list, with overlap removed; a partial result says why it stopped and carries a continuation |
 | `phone_wait_for` | `text` or `any[]` (up to 10 texts), `gone?`, `area?`, `timeout_ms?` (up to 45000) | The screen once one of the texts appears, or once all have disappeared; `area` counts only the text in one part of the screen |
 | `phone_files` | none | A local folder synced with the phone's `Pinky/` folder (Android only); agents elsewhere upload files into it |
 | `phone_app` | `action` (install, uninstall, stop); `paths` or `app` | Installs or updates an app from that local folder (an APK, an IPA or a `.app`), uninstalls an app, or force-quits it |
 | `phone_logs` | `app`, `kind?` (logs or crashes), `since?`, `filter?`, `level?`, `limit?` | One app's own log lines or crash reports ([notes/app-logs.md](notes/app-logs.md)) |
-| `phone_device` | `rotation?`, `appearance?`, `location?`, `reset?` | The switches developers test with, read or set; Pinky puts them back when the task ends ([notes/device-switches.md](notes/device-switches.md)) |
+| `phone_traffic` | `id?`, `bodies?`, `host?`, `path?`, `method?`, `since?`, `since_step?`, `limit?` | The HTTP(S) requests the phone made during the task, through Pinky's own proxy ([notes/traffic-capture.md](notes/traffic-capture.md)) |
+| `phone_device` | `rotation?`, `appearance?`, `location?`, `reset?` | The switches developers test with, read or set, and on a read the phone's model, system, battery and storage; Pinky puts them back when the task ends ([notes/device-switches.md](notes/device-switches.md)) |
 | `phone_request_approval` | `summary`, `details?` | The person's answer and note; it grants nothing by itself |
 | `phone_handoff` | `reason` | Returns when the person hands control back, with their note |
 
-Every action tool also takes `device?` (required when the session holds more than one device), `intent?` (one sentence on why, shown on the approval panel and in history), `approval_id?` (to keep waiting on a pending approval) and `settle_ms?` (0 to 3000: the most to wait for the screen to settle, for screens that never stop moving; see the action pipeline's Settle step).
+Every action tool also takes `device?` (required when the session holds more than one device), `intent?` (one sentence on why, shown on the approval panel and in history), `approval_id?` (to keep waiting on a pending approval) and `settle_ms?` (0 to 3000: the most to wait for the screen to settle, for screens that never stop moving; see the action pipeline's Settle step). `phone_read_list` takes `device?` and `intent?`; each of its swipes is a `phone_swipe` through the action pipeline and in history, it never opens an approval (a swipe that would ask stops it), and Stop, a pause or a takeover end it with nothing more, as they end `phone_batch`.
 
 ### Sessions and leases
 
-- A lease belongs to one MCP session, which may hold several devices. It ends on `phone_release`, when the session closes, after 10 idle minutes (configurable), or on Stop. Over HTTP, a newer session of the same agent continues the leases its older sessions are not using, and a closed session's leases wait 2 minutes for it: some clients open a session for every call ([mcp.md](mcp.md#what-http-clients-may-do)).
+- A lease belongs to one MCP session, which may hold several devices. It ends on `phone_release`, when the session closes, after 10 idle minutes (configurable; not while a `phone_handoff` waits for the person), or on Stop. Over HTTP, a newer session of the same agent continues the leases its older sessions are not using, and a closed session's leases wait 2 minutes for it, or as long as a handoff waits for the person: some clients open a session for every call ([mcp.md](mcp.md#what-http-clients-may-do)).
 - Another session asking for a held device gets `lease_held` with the holder's task name. The person can revoke a lease from the device card.
 - A device that drops mid-action returns `uncertain`, then `device_offline`; if it reconnects within 60 s, the lease survives.
 - An MCP cancellation, or a session that closes, withdraws any open approval panel without acting.
@@ -203,13 +205,13 @@ Every action tool also takes `device?` (required when the session holds more tha
 screen 1080x2400 · app: Dinely (com.dinely.app) · portrait · keyboard hidden · focus [14]
 toast: "Added to cart"
 [3]  button "Back" @40,88
-[12] list "Cart" scrollable
+[12] list "Cart" @540,1200 scrollable
 [14] input "Note for the restaurant" @180,640 focused
 [15] button "Place order · $12.80" @360,800
 ocr "Delivery in 25–35 min" @200,300
 ```
 
-- One element per line: `[ref] role "label" @x,y state`. Coordinates are pixels of the screenshot the agent would receive, whose size opens every full screen.
+- One element per line: `[ref] role "label" @x,y state`. Coordinates are pixels of the screenshot the agent would receive, whose size opens every full screen. An element the read could not place has no `@x,y` (an iPhone or iPad read without its accessibility service places elements by their text only), and the first result that lists one says why.
 - A ref is a hash of role, label, ancestry and position among identical siblings; it stays the same while all four do.
 - After an action the result is a diff: lines start with `+` (added), `-` (removed) or `~` (changed). A new app, or a diff longer than the screen, sends the full screen.
 - Areas the accessibility tree cannot read (canvas, games, mini-programs, Flutter apps without semantics labels) are filled with `ocr` lines from local OCR. A screenshot is sent only on request or when OCR is not enough.
@@ -220,7 +222,7 @@ ocr "Delivery in 25–35 min" @200,300
 
 | Status | Meaning | What the agent should do |
 | --- | --- | --- |
-| `settled` | The action ran and the screen stopped changing, or settling hit its limit, 3 s or the action's `settle_ms` (`settle: timeout`) | Continue |
+| `settled` | The action ran and the screen stopped changing; or settling hit its limit, 3 s or the action's `settle_ms` (`settle: timeout`); or, after a tap or typing on an iPhone over CoreDevice, the screen changes all the time, as a video does (`settle: live`) | Continue |
 | `uncertain` | The action may have happened, for example a timeout after Send | Observe before anything else; never repeat it blindly |
 | `blocked_by_policy` | A rule denied the action; the result names the rule | Choose another way or ask the person |
 | `approval_denied` | The person said no; `note` may say why | Follow the note |
@@ -228,11 +230,11 @@ ocr "Delivery in 25–35 min" @200,300
 | `stale` | The screen changed while the approval waited, so nothing was done | Observe and decide again |
 | `user_took_over` | The person used the phone; returned at once with the current screen | Call `phone_handoff` to wait for control and the note |
 | `paused` | The person paused the agent | Wait with `phone_handoff` |
-| `stopped` | The person pressed Stop; the lease is gone | End the task |
-| `device_locked` | The screen is locked; the person can unlock from the computer or the phone | Call `phone_handoff` |
+| `stopped` | Stop released the phone | Resume the stopped task only at the user’s request |
+| `device_locked` | The screen is locked; the person can unlock from the computer or the phone. Pinky itself opens a lock screen that asks for nothing (Android's Swipe). While the person lets Pinky unlock the phone without asking, Pinky enters the PIN itself and the agent gets this only when that unlock failed | Call `phone_handoff` |
 | `device_needs_setup` | The phone is connected but waits for a step before Pinky can use it (trust this computer, allow USB debugging, Developer Mode, the passcode iOS asks for before automation); the result names the step | Call `phone_handoff`; it ends once the phone is ready |
 
-Errors: `device_offline`, `lease_held`, `scope_denied` (an app outside the agent's scope or the task's allow-list), `not_found` (the ref is gone), `unsupported` (the backend cannot do this, such as `recents` on iPhone).
+Errors: `device_offline`, `device_paused` (the person paused Pinky's connection to the phone in Pinky), `device_busy` (Pinky for Android runs a task of its own on the phone), `lease_held`, `scope_denied` (an app outside the agent's scope or the task's allow-list), `not_found` (the ref is gone), `unsupported` (the backend cannot do this, such as `recents` on iPhone).
 
 Any call that could block longer than 45 s returns a pending status with an id instead, and the agent repeats the call with that id: Ask actions, `phone_request_approval`, `phone_handoff`, `phone_wait_for`, and long `phone_type` on iPhone. That stays under the 60 s request timeout common in MCP clients. Progress notifications are sent only when the request carries a `progressToken`.
 
@@ -264,7 +266,7 @@ Approvals are decided in the client and enforced in the gateway; the agent only 
 
 ### Policy terms
 
-- **Read-only:** the agent may observe, launch apps, tap, scroll and type into search fields; anything that would be Ask becomes Deny.
+- **Read-only:** the agent may observe, launch apps, tap, scroll and type into search fields. A search field is one whose label or placeholder says that search is what it is for: it starts with a search word ("Search messages", "Find in conversation", "搜索本地或网络结果"), ends with one in Japanese and Korean ("YouTube を検索", "채팅방 검색"), or, in Chinese, starts with 在 and ends with one ("在微信中搜索") or starts with a prompt to type and has one after it ("请输入搜索内容"); or one whose resource id names search (`search_src_text`). A search word elsewhere makes none: in the text typed into a field (a chat's compose field that holds "Did you find it?"), in the channel or person a compose field names (Slack's "Message #find-a-job", "Message Findlay Smith"), or in a field that does more than search ("Ask Meta AI or Search"). An app's own search box that reads only as its placeholder at the top of the screen, with the keyboard up and no other field, is one too, and so is a field that names nothing but is the only one on the screen, one line high in its top quarter, with a "Search" button or a button that says only that it closes search ("Close search", Proton Mail's) on its row, a text that is all of a search page's heading such as "历史搜索" (Pinduoduo's) or "Recent mail searches" (Proton Mail's), or a placeholder that names search that way drawn in it as a text of its own (WeChat's on iPhone); a bare "Close" or "Cancel" beside it, or a message that mentions recent searches, makes none. Enter in a box known only so still counts as `send_message`. Anything that would be Ask becomes Deny. Read-only comes from the agent's access (chosen on its first-connection card, changed in Settings › Agents), from the agent asking for a read-only task, or from Read-only mode in Settings › Safety; refusals and the task card say which, and approving a `phone_request_approval` lifts none.
 - **Watch-only:** observe only.
 - **Kind:** the rule an approval matched, such as "Payments"; "Always allow payments in Dinely" keeps an exemption for that kind in that app (see [Always allow](#always-allow)).
 - An app outside the agent's scope or the task's allow-list returns `scope_denied`; a blocked app or a Deny rule returns `blocked_by_policy`.
@@ -278,7 +280,7 @@ Defaults; the person can change each one. Settings › Safety › "When should a
 | Allow | Observe, navigate, scroll, search, type into search fields; by default also what the second Ask row lists |
 | Ask | Pay: a commit on a screen that shows an amount (Pay, Place order · $12.80, a price in a store); write files to the phone |
 | Ask, with "Ask before payments, messages and deletions" | Send a message or post; order, book or transfer; delete; change account or security settings; place a call; install or uninstall an app; open a link that leaves the app; read the clipboard |
-| Deny | Anything in a blocked app (banking, wallets and password managers by default), where the agent does not even get the screen; typing into password and one-time-code fields |
+| Deny | Anything in a blocked app (banking, wallets and password managers by default), where the agent does not even get the screen; typing into password and one-time-code fields (unless the person allows it: then Allow on virtual phones and Ask on phones) |
 
 ### Detecting a commit
 
@@ -286,12 +288,14 @@ Policy actions are tool calls in context:
 
 | Action | Detected as |
 | --- | --- |
-| `commit` | A tap whose label matches the commit words (Send, Pay, Order, Place order, Checkout, Buy, Sell, Swap, Trade, Repay, Borrow, Stake, Book, Reserve, Confirm, Submit, Delete, Remove, Bin, Transfer, Post), in every supported UI language; text that only OCR reads (a web view) by the whole line and by its pieces; never a tab, which only moves between pages; for a button with no words of its own (an icon), what the app calls it: the resource id on Android, the accessibility identifier or SF Symbol name on iOS (`btn_send`, `sendButton`, `paperplane.fill`, `trash`), minus ids that name a state or a place (`send_status`, `payment_methods`) |
-| `payment` | A commit that moves money by itself (Pay, Buy, Sell, Swap, Trade, Repay, Borrow, Stake, Withdraw, Transfer, Deposit, 还款, 分期, 买入, 卖出, 赎回, 申购, 闪兑 and the like), or any commit on a screen that shows an amount, coins included (`0.5 ETH`, `1,200 USDC`). Convert, Exchange, Redeem and Claim count only next to an amount |
-| `send_message` | Enter, or `submit: true`, in an input of a messaging app |
-| `install_app` | Install, Get or Uninstall in an app store or the system's package dialog |
+| `commit` | A tap whose label matches the commit words (Send, Pay, Order, Place order, Checkout, Buy, Sell, Swap, Trade, Repay, Borrow, Stake, Book, Reserve, Confirm, Submit, Delete, Remove, Bin, Transfer, Post), in every supported UI language, also after words that say when or how (立即, 继续, 一键, 免密, Agree and, Proceed to); text that only OCR reads (a web view) by the whole line and by its pieces; never a tab, which only moves between pages; for a button with no words of its own (an icon), what the app calls it: the resource id on Android, the accessibility identifier or SF Symbol name on iOS (`btn_send`, `sendButton`, `paperplane.fill`, `trash`), minus ids that name a state or a place (`send_status`, `payment_methods`). When a button and not a text field has the focus, Enter and typed text with a space or a line break count as a tap on it, for every action in this table and for rules about `tap`: Android presses the focused button on both. When nothing has the focus, such text counts on Android as a tap on each button on the screen, since the first key focuses one of them. That holds too when `phone_type` names a field that does not take the focus when tapped: Pinky looks again after the tap, and stops before the text if it would ask |
+| `payment` | A commit that moves money by itself (Pay, Buy, Sell, Swap, Trade, Repay, Borrow, Stake, Withdraw, Transfer, Deposit, 还款, 分期, 买入, 卖出, 赎回, 申购, 闪兑 and the like), or any commit on a screen that shows an amount, coins included (`0.5 ETH`, `1,200 USDC`). Convert, Exchange, Redeem and Claim count only next to an amount. A chat's send button (a label of only Send, 发送, 送信 and the like) on the row of the screen's one text field stays a commit when the amount is only in static text, as prices in the chat's history; an amount in its label or in any text field, a finance or store app, or no such composer keeps it a payment. A label of only Sign out, Log out, 退出登录, ログアウト and the like stays a commit too, whatever amounts the screen shows |
+| `send_message` | Enter, or `submit: true`, in an input of a messaging app other than a search field, whose label or placeholder says that search is what it is for or whose resource id names search (see [Read-only](#policy-terms)): a search word elsewhere does not make a field one, neither in the message ("Did you find it?") nor in the channel or person the field names (Slack's "Message #find-a-job", "Message Findlay Smith"). Nor does where a field sits or a placeholder drawn over it (WeChat's search on iPhone): read-only may type into such a box, but Enter there counts as sending, so that a compose field with a text that names search lying over it never sends without asking |
+| `install_app` | Install, Get or Uninstall in an app store or the system's package dialog, also after the words `commit` skips (继续安装, 仍要安装) |
 | `open_url` | A tap on a link element that leaves the current app |
-| `call` | A tap on a call button, or a dialer showing a number |
+| `call` | A tap on a call button, also after the words `commit` skips (立即拨打), or a dialer showing a number |
+
+A swipe or drag that the phone may take for a tap counts as one too, for these actions and for rules about `tap`: one that ends within 3% of the screen's shorter side of where it began, or that lets go on the element it pressed, unless that element scrolls or covers a sixth of the screen or more. Any other swipe commits only on a slider ("Slide to pay").
 
 App categories (finance, messaging, stores) come from a bundled, editable list of package names and bundle ids; an app the list does not know whose name says bank, wallet, securities, remittance or pay (in Latin script, Chinese, Japanese or Korean) counts as finance. `apps.yaml` can exclude an id or a name, which then beats a prefix entry and the name (Settings › Safety unblocks one app that way). The rules file is the only source of truth, and Settings › Safety edits it:
 
@@ -315,13 +319,13 @@ When several rules match, the strictest wins: Deny, then Ask, then Allow; among 
 
 Settings › Safety › Rules lists the file's rules to add, change, move and remove, each with its name, what it matches (apps, categories, actions, words of the element's label) and what it does (Block, Ask, Allow). The rules Pinky adds show there read-only: the preset's, which come before the file's, the apps blocked in Settings, and the credentials rule. Before saving, Pinky checks a rule: a name no other rule has (the built-in ones included), something to match, known actions. Removing a rule that blocks, or changing what it matches or does, asks the person first; removing or renaming a rule drops the Always allow answers about it.
 
-Edits of `rules.yaml` and `apps.yaml` made by hand while Pinky runs take effect without a restart (Settings › Advanced › Edit rules file opens `rules.yaml`). The gateway looks at both files every two seconds, and again before Settings shows the rules or changes either file, and reads a file again when it changed since Pinky last read or wrote it, once it has stayed the same for a moment, so that an editor's save half done is never taken for rules. Settings › Safety then shows what the files hold, its switches and blocked apps included, and a change in Settings passes on only what the person changed. A change from Settings is made on top of the edit, so it never undoes one, though Settings writes the file in its own layout, without the person's comments. Settings › Safety › Rules saves a change only while the file's rules are still the ones the change was made from; after a hand edit of the rules it saves nothing, says so, and shows the file's rules, and the person makes the change again. An edit that does not parse, or that has a rule or an Always allow answer Pinky cannot use (a rule without a name or anything to match, an unknown action), changes nothing: Pinky keeps the rules it had, and Settings › Safety and Advanced say what is wrong. Until the person fixes the file, the controls that would change it are off (and, for `rules.yaml`, approvals do not offer Always allow), so Settings never writes over the edit. A file that is removed starts again from the one Pinky ships, as at the first start.
+Edits of `rules.yaml` and `apps.yaml` made by hand while Pinky runs take effect without a restart (Settings › Advanced › Edit rules file opens `rules.yaml`). The gateway looks at both files every two seconds, and again before Settings shows the rules or changes either file, and reads a file again when it changed since Pinky last read or wrote it, once it has stayed the same for a moment, so that an editor's save half done is never taken for rules. Settings › Safety then shows what the files hold, its switches and blocked apps included, and a change in Settings passes on only what the person changed. A change from Settings is made on top of the edit, so it never undoes one, though Settings writes the file in its own layout, without the person's comments. Settings › Safety › Rules saves a change only while the file's rules are still the ones the change was made from; after a hand edit of the rules it saves nothing, says so, and shows the file's rules, and the person makes the change again. An edit that does not parse, or that has a rule or an Always allow answer Pinky cannot use (a rule without a name or anything to match, an unknown action), or a field Pinky does not know (`id` for `ids`, `decison`), changes nothing: Pinky keeps the rules it had, and Settings › Safety and Advanced say what is wrong. Until the person fixes the file, the controls that would change it are off (and, for `rules.yaml`, approvals do not offer Always allow), so Settings never writes over the edit. At start there are no rules to keep: a file that does not parse stops Pinky from starting, and one with a field Pinky does not know is in force but for that field, with the same note in Settings until it is fixed. A file that is removed starts again from the one Pinky ships, as at the first start.
 
 ### Approval panel and transport
 
 - A floating panel that never takes focus shows the screenshot with the target highlighted, the agent's `intent`, the matched rule, the task and the agent. A system notification appears too; clicking it opens the panel.
 - Choices: Allow (once) and Deny, and under More options: Allow for this task, Always allow *payments* in *Dinely*, Take over, Deny with a note.
-- The timeout runs from when the panel opens: 60 s by default, then Deny. A tool call blocks for at most 45 s and then returns `approval_pending`; a decision made while no call is open is kept for the next call with that id until the timeout.
+- The timeout runs from when the panel opens: 60 s by default, then Deny. A tool call blocks for at most 45 s and then returns `approval_pending`; a decision made while no call is open is kept for the next call with that id until the timeout. An agent's first connection waits 5 minutes, and a handoff 15. The person's Allow of a first connection and their hand-back count without a call: an agent that ended its turn, as one in a chat does, gets them whenever it comes back ([mcp.md](mcp.md#approvals)).
 - While an approval is open, the device accepts no other action; `phone_observe` and `phone_wait_for` still work.
 - An `approval_id` is single-use and bound to the device, lease, tool and arguments; a call with other arguments is refused.
 - On approval the gateway re-checks the target's label and position and the screen text shown in the panel (status bar excluded). Any change returns `stale`, and nothing is done.
@@ -343,10 +347,10 @@ always_allow:
 - It also allows the rest of the task, as Allow for this task does; that is what covers a task's app list, for that task only.
 - It matches the app by package name or bundle id, and by name when the phone reports no id.
 - While "Ask before every action" is on, exemptions do not apply and the panel does not offer Always allow; they apply again with another preset.
-- The panel offers it only for actions the policy asked about in an app: not for the agent's own questions (`phone_request_approval`), copying files, installing or uninstalling apps, or opening apps and links. Where it cannot be kept it counts as Allow for this task, and on the agent's own questions as Allow once.
+- The panel offers it only for actions the policy asked about in an app: not for the agent's own questions (`phone_request_approval`), copying files, uninstalling apps, or opening apps and links (installing has its own, below). Where it cannot be kept it counts as Allow for this task, and on the agent's own questions as Allow once.
 - The answer is kept when the person gives it, even when the agent's call is no longer waiting for it.
 - Settings › Safety › Always allowed lists the exemptions; removing one makes its rules ask again.
-- Changing a phone's settings (rule "Phone settings") and reading an app's logs (rule "App logs") are asked by the gateway, not by a rule, so their Always allow is kept per agent and phone (and per app for logs) instead: another agent, or the same agent on another phone, still asks. It is listed and taken back in Settings › Safety like the others, dropped when the phone is removed, and suspended while every action asks; settings changed under it are still put back when the task ends. Recordings and copying files keep asking.
+- Changing a phone's settings (rule "Phone settings"), reading an app's logs (rule "App logs") and installing an app from the computer (rule "Installing from the computer") are asked by the gateway, not by a rule, so their Always allow is kept per agent and phone (per app for logs, per app id and signer for installs) instead: another agent, or the same agent on another phone, still asks, and so does a build of the same id signed by someone else. An install offers it only when no rule of the person's own asks about the app too. It is listed and taken back in Settings › Safety like the others, dropped when the phone is removed, and suspended while every action asks; settings changed under it are still put back when the task ends. Recordings and copying files keep asking.
 - The agent learns of it: the approved call says the rule no longer asks in that app, and a later action that runs because of it says `No approval needed: the person always allows "Payments" in Dinely.`
 - So does whoever reviews the task: the step of an action that ran, or may have, because of it says `Always allowed: “Payments” in Dinely` on its second line, in Activity, on the task card and in the history export, so a payment on a standing answer does not read like one the person allowed just then. The step the person answered with Always allow has no such line.
 
@@ -355,11 +359,12 @@ always_allow:
 - Read-only mode, per device or for everything.
 - A per-task app allow-list (M1), such as "this task may only use Dinely"; typing into any other app is Ask.
 - Emergency stop: a global shortcut (Option-Command-Period on macOS, Ctrl+Alt+Period elsewhere) and Stop all in the menu bar. It ends every lease and cancels every pending action.
-- Credentials never reach the model. The gateway refuses `phone_type` into password and one-time-code fields (`blocked_by_policy`, rule: credentials) and tells the agent to call `phone_handoff` (M1). From M2 the client can fill the value from the OS keychain, and the agent only learns that it was filled.
+- Credentials never reach the model unless the person gives them. The gateway refuses `phone_type` into password and one-time-code fields (`blocked_by_policy`, rule: credentials) and tells the agent to call `phone_handoff` (M1). For signing in with test accounts whose passwords and codes the person puts in the task, they may allow it: on virtual phones (Settings › Safety › Allow passwords on virtual phones) such typing goes through; on phones (Allow passwords on phones) each one asks under the credentials rule, and Always allow keeps it for one app. Both are off by default. On a phone, Pinky never types where the field may take the phone's own passcode (a locked phone, the lock screen and system apps, Settings, the system's passcode prompts, an app it cannot name, or a screen that names the phone's passcode), never taps an app's hidden passcode keypad, and never types without `ref` beside a password field. From M2 the client can fill the value from the OS keychain, and the agent only learns that it was filled.
 - Notifications from blocked apps are never listed, matched by the app's id or name. Where another screen shows a blocked app (its notification in the shade, on the lock screen or as a heads-up banner, its card in recent apps), the agent gets one hidden element in its place, covered in screenshots. One-time codes are masked by default, on the screen (elements and OCR lines) and in notifications, and covered in the screenshots agents get and history keeps; recordings are not covered, so an agent gets one only when the person allows it on a card each time it exports a task's report.
 - `phone_files` reaches only the phone's `Pinky/` folder. Writing to the phone is Ask, and read-only mode turns it off.
-- `phone_app` installs only from the phone's folder on the computer, and installing and uninstalling always ask, whatever the preset; Allow for this task covers the same app from the same signer, and there is no Always allow. It never touches Pinky's own apps, system apps, finance apps, password managers or blocked apps ([notes/apps.md](notes/apps.md)).
+- `phone_app` installs only from the phone's folder on the computer, and installing and uninstalling ask, whatever the preset; Allow for this task covers the same app from the same signer, and for installs Always allow does too, for one agent on one phone (above). Uninstalling has no Always allow. It never touches Pinky's own apps, system apps, finance apps, password managers or blocked apps ([notes/apps.md](notes/apps.md)).
 - `phone_logs` reads one app's own lines and crash reports, never another process's, and only of apps in the agent's scope and the task's list; never of blocked, finance, password-manager, system or Pinky's own apps. The first read of an app in a task is Ask (rule `App logs`) unless the app is a development build; history keeps the count, not the text.
+- `phone_traffic` (prototype) reads a phone's web requests only when the person turned on Read network traffic for that phone (off by default) and set the phone's proxy to Pinky's proxy setup link (a PAC file that falls back to direct connections). The proxy listens only on the address the phone reaches, accepts only that phone and runs only during its tasks; outside them only the PAC file and the certificate are served. Its CA is made per install, lasts a year and is renewed a month before it ends; its key is in the macOS keychain (a file only the user reads on Linux and Windows). Banking, payment, brokerage and password-manager hosts, and the hosts the person blocks, are never decrypted. The first read in a task is Ask (rule `Network traffic`, no Always allow), and the first read of bodies asks again; credentials are redacted; nothing is recorded while the person holds the phone; captures stay in memory, bounded, and are dropped when the task ends. Pinky never installs certificates on the phone, and changes an Android phone's proxy only behind a switch the person turns on, restoring it after each task and at every start ([notes/traffic-capture.md](notes/traffic-capture.md)).
 - An agent's first connection needs approval and a scope.
 
 ### Threat model
@@ -397,7 +402,7 @@ A lock in the data folder keeps a second gateway from starting. Nothing under `i
 2. **Policy.** Rules and the commit detector decide Allow, Ask or Deny.
 3. **Approval.** For Ask, the approval center holds the call until the person decides or the timeout denies.
 4. **Execute.** The driver performs the action on the long-lived device session.
-5. **Settle.** The gateway waits up to 3 s for the screen to stop changing: encoded frames shrink to idle size and accessibility events go quiet. An action's `settle_ms` lowers the limit, for screens that never stop moving (not for an action the person approved, allowed for the task or always allows). The rest of a wait that ended early (`settle_ms`, a cancelled call, an input that failed after it went out) is owed: the next action waits it out, or until the screen settles, before it reads the screen for step 2, so the policy never judges an action against a screen from before the previous one took effect.
+5. **Settle.** The gateway waits up to 3 s for the screen to stop changing: encoded frames keep one size, or a few sizes that come back in turn, or stop coming, and accessibility events go quiet. An action's `settle_ms` lowers the limit, for screens that never stop moving (not for an action the person approved, allowed for the task or always allows). After a tap or typing other than such an action, an iPhone over CoreDevice also ends the wait from 1.5 s on when the screen changes all the time, as a video does, and did so before the action (`settle: live`). The rest of a wait that ended early (`settle_ms`, `settle: live`, a cancelled call, an input that failed after it went out) is owed: the next action waits it out, or until the screen settles, before it reads the screen for step 2, so the policy never judges an action against a screen from before the previous one took effect.
 6. **Verify and observe.** A fresh screen is read and diffed against the last one.
 7. **Record.** The step, its before and after screenshots and any approval go to the history store.
 
@@ -451,18 +456,18 @@ Three backends sit behind the same interface; the gateway picks the best one the
 
 ### Locked phones
 
-A phone that locks mid-task stops the agent, so Pinky avoids the lock where it can and lets the person unlock from the computer where it cannot. Nothing here bypasses the lock screen: after a reboot, the first unlock always happens on the phone.
+A phone that locks mid-task stops the agent, so Pinky avoids the lock where it can and lets the person unlock from the computer where it cannot. Nothing here bypasses the lock screen, and the first unlock after a reboot is always the person's: on the phone, or on Android from the computer after they confirm it, never by an unlock window.
 
 | Approach | Platform | Phone stays untouched | Notes |
 | --- | --- | --- | --- |
 | Work on a virtual display | Android 13+ | Yes | scrcpy creates its displays with the always-unlocked flag ([source](https://github.com/Genymobile/scrcpy/blob/master/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java)), so apps there should keep running while the phone itself stays locked. Step 0 verifies it; if it holds, background mode moves to M1 |
 | Stay awake while plugged in, screen off | Android | Yes | scrcpy's stay-awake and screen-off options ([docs](https://github.com/Genymobile/scrcpy/blob/master/doc/device.md)); the phone never reaches the lock screen while connected and charging |
 | iPhone Mirroring backend | iOS 18+ with macOS 15+ | Yes | Apple keeps the iPhone locked during mirroring, and the person authenticates on the Mac ([Apple](https://support.apple.com/120421)) |
-| Unlock from the computer | Android; iOS if step 0 shows touches reach the passcode screen | Yes | The PIN is saved in the OS keychain and entered by the gateway after Touch ID or Windows Hello. Agents never see it, only the client UI can trigger it, and every unlock is logged |
+| Unlock from the computer | Android; iOS if step 0 shows touches reach the passcode screen | Yes | The PIN is saved in the OS keychain and entered by the gateway after Touch ID or Windows Hello. Agents never see it, and only the person can allow an unlock: they confirm each unlock, or confirm once to open an unlock window for one phone of up to 24 hours (Unlock without asking), during which the gateway enters the PIN whenever an agent's step finds the phone locked, except for the phone's first unlock after it restarts, which the window leaves to the person. Every unlock is logged |
 | Extend Unlock with the computer as a trusted Bluetooth device | Android | After one unlock | Keeps the phone unlocked for up to 4 hours at a time ([Google](https://support.google.com/android/answer/9075927)) |
 | No lock screen | Any | Yes | Only for a spare phone used just for automation |
 
-When the phone is locked anyway, actions return `device_locked`; the agent calls `phone_handoff`, and the client shows the locked-phone screen.
+When the phone is locked anyway, actions return `device_locked`; the agent calls `phone_handoff`, and the client shows the locked-phone screen. During an unlock window the gateway unlocks the phone and goes on with the action instead, and answers a `phone_handoff` that asks only for the unlock at once; the agent gets `device_locked` only when that unlock failed, which ends the window, or where the window does not apply, such as while an approval waits on the phone, for a watch-only agent, for a scheduled run, or for the first unlock after the phone restarted.
 
 ### Screen model and OCR
 
@@ -477,7 +482,7 @@ The client is built with [MyGo](https://github.com/egoist/mygo)'s native UI: Go 
 | Approval panel that never takes focus | Non-activating floating panel; topmost tool window | Kept-above utility window; a layer-shell overlay on Wayland where the compositor allows it, else a notification |
 | Menu bar or tray | Status item; notification area icon | AppIndicator |
 | Emergency stop | Global shortcut | Key grab on X11; the XDG GlobalShortcuts portal on Wayland |
-| Approval alerts | Notifications; a click opens the panel | The same, through the desktop's notification service |
+| Approval alerts | The floating panel itself; notifications only for unlock cards and steps on the phone, a click opens that phone | The same, through the desktop's notification service; where the panel is a window like any other (GNOME on Wayland), a notification for each approval too |
 | Mirror input | Pointer, wheel, keys and input-method compositions in custom elements | The same |
 | Shipping | App bundle and DMG with notarization; signed Windows installer; signed delta updates | .deb, PKGBUILD and an install script |
 | End-to-end tests | The automation plugin and its `mygo-automation` CLI, which an agent can drive | The same |
@@ -530,6 +535,7 @@ Pinky is Go end to end, with Kotlin only inside the Android companion; every dep
 | --- | --- | --- | --- |
 | Language | Go 1.27 | BSD-3-Clause | One language for gateway, drivers and UI; cross-compiles without cgo |
 | Desktop UI | [MyGo](https://github.com/egoist/mygo) native UI | MIT | Light, native, cgo-free; tray, panels and updates built in |
+| Icons | [MingCute](https://github.com/Richard9394/MingCute), the free set and a few of MingCute Icons System Pro, bundled in `ui/icons/mingcute` | Apache-2.0; Pro under the owner's purchased license | One family of line and filled icons on a 24 grid |
 | MCP | [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk) | Apache-2.0 (older parts MIT) | Official SDK, version 1.8 |
 | Android transport | adb server protocol (own code) and `adb` | Apache-2.0 | Shares the SDK's adb server with Android Studio |
 | Android screen and input | [scrcpy](https://github.com/Genymobile/scrcpy) server, one pinned version | Apache-2.0 | Fast H.264 stream, control channel, virtual displays |

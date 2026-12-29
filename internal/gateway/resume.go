@@ -22,35 +22,57 @@ import (
 // of other agents, and agents on this computer, never take a lease this
 // way.
 //
-// The person's Stop holds for the agent's newer sessions too, for
-// stopHold: a client that opens a session for every call cannot simply
-// connect again.
+// The person's Stop holds for the agent's newer sessions too: a client
+// that opens a session for every call cannot simply connect again without
+// the person's yes (afterstop.go). So does a Stop of a local agent's task
+// that waits for its next session.
+//
+// Agents on this computer (AgentInfo.Reconnect) resume more narrowly. Their
+// MCP session lasts as long as the agent's: the stdio shim keeps it across
+// the app's restarts (cmd/pinky/shimconn.go). But a client may still drop
+// it and start a new one, as Claude Desktop does after a call times out
+// (field test, 2026-11-10), and the task would end with its grants. So a
+// closed session's lease is kept for Options.LocalResumeGrace, and a newer
+// session of the same agent continues it; one of a session still open
+// only from phone_connect with the same task, as the new session may come
+// up before the client closes the old one. Two sessions of one agent that
+// run side by side, as two windows of an app do, never take each other's
+// phones otherwise.
+//
+// Either way, a phone_connect for another task never continues a lease:
+// one client may run several conversations, so the newer session may be
+// another conversation's, and the task it would end may be running
+// (shared.go).
 
-// stopHold is how long a Stop keeps a resuming agent's newer sessions off
-// the phone.
-const stopHold = 10 * time.Minute
-
-// resumeStop is a Stop of a resuming agent's task, which its newer
-// sessions inherit.
-type resumeStop struct {
-	agent  string
-	device string // "" for Stop all
-	seq    uint64 // the stopped session's
-	at     time.Time
-}
-
-// continues reports whether s may continue the work of o: a newer session
-// of the same agent, both resuming.
-func (s *Session) continues(o *Session) bool {
-	return o != s && s.agent.Resume && o.agent.Resume && o.agent.Name == s.agent.Name && o.seq < s.seq
+// continues reports whether s may continue the work of o on lease l: a
+// newer session of the same agent, both resuming; or, for agents on this
+// computer, o closed, or task names l's task. task is phone_connect's, or
+// "" for other calls, which name none; a phone_connect for another task
+// never continues l, as it may come from another conversation sharing the
+// client's session (shared.go). The caller holds g.mu.
+func (s *Session) continues(o *Session, l *lease, task string) bool {
+	if o == s || o.agent.Name != s.agent.Name || o.seq >= s.seq {
+		return false
+	}
+	if task != "" && l.task.title != task {
+		return false
+	}
+	switch {
+	case s.agent.Resume && o.agent.Resume:
+		return true
+	case s.agent.Reconnect && o.agent.Reconnect:
+		return o.closed || task != ""
+	}
+	return false
 }
 
 // adoptLocked moves to s the lease on d that an older session of the same
 // agent holds and is not using, with its open approvals, and returns it;
-// nil when there is none. The caller holds g.mu.
-func (g *Gateway) adoptLocked(s *Session, d *device) *lease {
+// nil when there is none. task is phone_connect's task, or "". The caller
+// holds g.mu.
+func (g *Gateway) adoptLocked(s *Session, d *device, task string) *lease {
 	l := d.lease
-	if l == nil || l.ended || l.inflight > 0 || !s.continues(l.session) || g.barredLocked(s, d) {
+	if l == nil || l.ended || l.inflight > 0 || !s.continues(l.session, l, task) || g.barredLocked(s, d) {
 		return nil
 	}
 	old := l.session
@@ -65,14 +87,20 @@ func (g *Gateway) adoptLocked(s *Session, d *device) *lease {
 	leaseID := l.id
 	g.approvals.Rebind(func(i approval.Info) bool { return i.Binding.Lease == leaseID }, s.id)
 	g.log.Info("a newer session continues the lease", "device", d.id, "agent", s.agent.Name, "task", l.task.title)
+	// The conversations that shared the older session share this one.
+	if old.shared {
+		g.markSharedLocked(s)
+	}
+	g.noteSharedLocked(s)
 	return l
 }
 
-// adoptableLocked returns the phones whose leases s may continue.
-func (g *Gateway) adoptableLocked(s *Session) []*device {
+// adoptableLocked returns the phones whose leases s may continue, for
+// task as adoptLocked takes it.
+func (g *Gateway) adoptableLocked(s *Session, task string) []*device {
 	var out []*device
 	for _, d := range g.devices {
-		if l := d.lease; l != nil && !l.ended && l.inflight == 0 && s.continues(l.session) && !g.barredLocked(s, d) {
+		if l := d.lease; l != nil && !l.ended && l.inflight == 0 && s.continues(l.session, l, task) && !g.barredLocked(s, d) {
 			out = append(out, d)
 		}
 	}
@@ -86,10 +114,11 @@ func (g *Gateway) adoptableLocked(s *Session) []*device {
 }
 
 // busyElsewhereLocked returns a result when an older session of the same
-// agent holds d and is in the middle of a call on it.
-func (g *Gateway) busyElsewhereLocked(s *Session, d *device) *Result {
+// agent holds d and is in the middle of a call on it. task is as for
+// adoptLocked.
+func (g *Gateway) busyElsewhereLocked(s *Session, d *device, task string) *Result {
 	l := d.lease
-	if l == nil || l.ended || l.inflight == 0 || !s.continues(l.session) {
+	if l == nil || l.ended || l.inflight == 0 || !s.continues(l.session, l, task) {
 		return nil
 	}
 	holder := fmt.Sprintf("%s · %s", l.session.agent.Name, l.task.title)
@@ -98,79 +127,68 @@ func (g *Gateway) busyElsewhereLocked(s *Session, d *device) *Result {
 	return res
 }
 
-// barredLocked reports whether the person stopped s on d, or with Stop
-// all; or stopped an older session of the same resuming agent so within
-// stopHold.
-func (g *Gateway) barredLocked(s *Session, d *device) bool {
-	if s.barred[d.id] || s.stopped {
-		return true
-	}
-	return g.inheritedStopLocked(s, d.id)
-}
-
-// stoppedLocked reports whether the person stopped any task of s, or of an
-// older session of the same resuming agent within stopHold.
-func (g *Gateway) stoppedLocked(s *Session) bool {
-	return len(s.barred) > 0 || s.stopped || g.inheritedStopLocked(s, "*")
-}
-
-// inheritedStopLocked reports whether a Stop of an older session of s's
-// agent holds for device, or for any device with "*".
-func (g *Gateway) inheritedStopLocked(s *Session, device string) bool {
-	if !s.agent.Resume {
-		return false
-	}
-	now := time.Now()
-	for _, st := range g.resumeStops {
-		if st.agent == s.agent.Name && st.seq < s.seq && now.Sub(st.at) < stopHold &&
-			(device == "*" || st.device == "" || st.device == device) {
-			return true
-		}
-	}
-	return false
-}
-
-// noteStopLocked keeps a Stop of a resuming agent's session on device ("":
-// Stop all) for its newer sessions.
-func (g *Gateway) noteStopLocked(s *Session, device string) {
-	if !s.agent.Resume {
-		return
-	}
-	now := time.Now()
-	kept := g.resumeStops[:0]
-	for _, st := range g.resumeStops {
-		if now.Sub(st.at) < stopHold {
-			kept = append(kept, st)
-		}
-	}
-	g.resumeStops = append(kept, resumeStop{agent: s.agent.Name, device: device, seq: s.seq, at: now})
-}
-
 // keepLocked keeps the lease of a resuming agent's session that closed for
 // a newer session to continue, and ends it after Options.ResumeGrace
-// unless one did.
+// (LocalResumeGrace for an agent on this computer) unless one did. A
+// session that continued it and closed in turn keeps it with a grace of
+// its own. A handoff keeps it longer, as it keeps an open session's lease
+// from idling out (expireIdle): an agent that ended its turn, closing its
+// session as some clients do, comes back for the person's answer only
+// when they tell it (handoffWaitLocked).
 func (g *Gateway) keepLocked(l *lease) {
-	g.log.Info("lease kept for the agent's next session", "device", l.dev.id, "agent", l.session.agent.Name)
-	time.AfterFunc(g.opt.ResumeGrace, func() {
+	s := l.session
+	grace := g.opt.ResumeGrace
+	if !s.agent.Resume {
+		grace = g.opt.LocalResumeGrace
+	}
+	g.log.Info("lease kept for the agent's next session", "device", l.dev.id, "agent", s.agent.Name, "grace", grace)
+	var end func()
+	end = func() {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		if !g.closed && !l.ended && l.session.closed {
-			g.endLeaseLocked(l, OutcomeDisconnected, "")
+		if g.closed || l.ended || l.session != s {
+			return
 		}
-	})
+		if wait := g.handoffWaitLocked(l, grace); wait > 0 {
+			time.AfterFunc(wait, end)
+			return
+		}
+		g.endLeaseLocked(l, OutcomeDisconnected, "")
+	}
+	time.AfterFunc(grace, end)
 }
 
-// EndKeptLeases ends the leases kept for resuming agents' next sessions,
-// as when the person turns remote agents off.
+// handoffWaitLocked returns how much longer the kept lease l waits for its
+// handoff (keepLocked): check, to look again, while a handoff of it is
+// open or the approval center keeps its answer; what is left of
+// Options.IdleTimeout from the person's answer while the lease keeps it
+// for the agent (lease.answer, answerHandoff); else 0. The caller holds
+// g.mu.
+func (g *Gateway) handoffWaitLocked(l *lease, check time.Duration) time.Duration {
+	for _, info := range g.approvals.List(true) {
+		if info.Kind == approval.KindHandoff && info.Binding.Lease == l.id {
+			return check
+		}
+	}
+	if l.answer != nil {
+		return g.opt.IdleTimeout - time.Since(l.lastUsed)
+	}
+	return 0
+}
+
+// EndKeptLeases ends the leases kept for remote agents' next sessions, as
+// when the person turns remote agents off.
 func (g *Gateway) EndKeptLeases() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.endKeptLocked(OutcomeDisconnected)
+	g.endKeptLocked(OutcomeDisconnected, true)
 }
 
-func (g *Gateway) endKeptLocked(outcome string) {
+// endKeptLocked ends the leases kept for agents' next sessions: only remote
+// agents' with remote.
+func (g *Gateway) endKeptLocked(outcome string, remote bool) {
 	for _, d := range g.devices {
-		if l := d.lease; l != nil && !l.ended && l.session.closed {
+		if l := d.lease; l != nil && !l.ended && l.session.closed && (!remote || l.session.agent.Resume) {
 			g.endLeaseLocked(l, outcome, "")
 		}
 	}

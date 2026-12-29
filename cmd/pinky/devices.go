@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -18,14 +19,45 @@ import (
 	"github.com/DIYgod/pinky/internal/gateway"
 )
 
+// devicesUsage is what `pinky devices -h` prints, and what a word the
+// command does not take ends with.
+const devicesUsage = `Usage: pinkyctl devices [--json] [--fake]
+
+Lists the phones, from the running gateway or from the phones themselves
+when none runs.
+  --json   print them as JSON
+  --fake   list the fake phones instead, when no gateway runs
+`
+
+// devicesUsageError ends `pinky devices` with the exit status of a usage
+// error, 2, after saying which word it does not take.
+func devicesUsageError(fs *flag.FlagSet, word string) error {
+	fmt.Fprintf(fs.Output(), "pinky devices: unexpected %q: devices takes no arguments, only --json and --fake\n\n", word)
+	fmt.Fprint(fs.Output(), devicesUsage)
+	return &exitError{code: 2}
+}
+
 // runDevices lists phones: from the running gateway, or straight from the
 // providers when none runs.
 func runDevices(args []string) error {
 	fs := flag.NewFlagSet("pinky devices", flag.ContinueOnError)
 	fake := fs.Bool("fake", false, "list the fake phones when no gateway runs")
 	asJSON := fs.Bool("json", false, "print JSON")
+	fs.Usage = func() { fmt.Fprint(fs.Output(), devicesUsage) }
 	if err := fs.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		// The flag package said why; main printing it again would say it
+		// twice. A bad flag is a usage error, as in `pinky task`: 2.
+		return &exitError{code: 2}
+	}
+	// flag.Parse stops at the first word that is not a flag, so a word
+	// where a flag was meant also drops the flags after it: `pinky devices
+	// pixel-9 --json` would print the table the script cannot read. Refuse
+	// the word, as `task list` refuses one.
+	if fs.NArg() > 0 {
+		return devicesUsageError(fs, fs.Arg(0))
 	}
 	dirs, err := api.DefaultDirs()
 	if err != nil {
@@ -44,7 +76,11 @@ func runDevices(args []string) error {
 		if *fake {
 			providers, _ = demo.World()
 		} else {
-			providers = realProviders(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+			// What the providers log is for the app's log; this command
+			// says what a missing tool means itself, below, on the same
+			// stream. The iOS provider's hint at start-up would otherwise
+			// come twice, once timestamped and once as "ios: …".
+			providers = realProviders(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -65,9 +101,7 @@ func runDevices(args []string) error {
 		}
 	}
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(devs)
+		return devicesJSON(os.Stdout, devs)
 	}
 	if len(devs) == 0 {
 		fmt.Printf("No phones (%s).\n", source)
@@ -103,19 +137,53 @@ func listedView(info driver.Info) gateway.DeviceView {
 	return v
 }
 
+// devicesJSON writes the phones as a JSON array, which is empty (`[]`)
+// when no phone was listed: without the gateway, devs stays nil, and a
+// nil slice encodes as `null`. A script reading `pinky devices --json`
+// gets an array either way.
+func devicesJSON(w io.Writer, devs []gateway.DeviceView) error {
+	if devs == nil {
+		devs = []gateway.DeviceView{}
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(devs)
+}
+
 // statusColumn is a phone's STATUS: its status line, then the driver's
 // detail when the phone is not online, unless the line already ends with
-// it (the gateway's "Offline · <detail>").
+// it (the gateway's "Offline · <detail>"), or, for an offline phone with
+// nothing more to say, when Pinky last had it connected, as its page in
+// the app says (gateway.DeviceView.LastSeen).
 func statusColumn(d gateway.DeviceView) string {
 	line := d.StatusLine
 	if d.Info.Detail != "" && d.Info.State != driver.StateOnline && !strings.HasSuffix(line, d.Info.Detail) {
 		line += " · " + d.Info.Detail
 	}
+	if line == "Offline" && !d.LastSeen.IsZero() {
+		line += " · last connected " + d.LastSeen.Local().Format("Jan 2 15:04")
+	}
 	return line
 }
 
+// needsUsage is what `pinky needs -h` prints, and what a word the command
+// does not take ends with.
+const needsUsage = `Usage: pinkyctl needs
+
+Lists what Pinky is waiting for you to answer, one a line, as the app's
+window shows it. A development aid, for a gateway running fake phones.
+`
+
 // runNeeds lists what waits for the person. A development aid.
 func runNeeds(args []string) error {
+	fs := flag.NewFlagSet("pinky needs", flag.ContinueOnError)
+	fs.Usage = func() { fmt.Fprint(fs.Output(), needsUsage) }
+	if err := fs.Parse(args); err != nil {
+		return flagError(err)
+	}
+	if err := noArgsUsageError(fs); err != nil {
+		return err
+	}
 	ctl, err := control()
 	if err != nil {
 		return err
@@ -141,15 +209,29 @@ func runNeeds(args []string) error {
 	return w.Flush()
 }
 
+// decideDecisions are the words `pinky decide` answers a need with, and the
+// decision each one sends: `allow` is the one the app offers as Allow.
+var decideDecisions = map[string]gateway.Decision{
+	"allow":        gateway.AllowOnce,
+	"allow_task":   gateway.AllowTask,
+	"allow_always": gateway.AllowAlways,
+	"deny":         gateway.Deny,
+	"take_over":    gateway.TakeOver,
+}
+
 // runDecide answers a need. The gateway accepts it only when it runs fake
 // phones; real approvals happen in the app.
 func runDecide(args []string) error {
 	if len(args) < 2 {
-		return errors.New("usage: pinky decide <need-id> allow|allow_task|allow_always|deny|take_over [note]")
+		return &exitError{code: 2, err: errors.New("needs a request and a decision: pinky decide <need-id> allow|allow_task|allow_always|deny|take_over [note]")}
 	}
-	d := gateway.Decision(args[1])
-	if args[1] == "allow" {
-		d = gateway.AllowOnce
+	// The word is checked before the gateway is looked for: as it was, a
+	// typo read as "no gateway running", and with a gateway as its "unknown
+	// decision", which names no word to pick instead. A word `pinky decide`
+	// does not take is a usage error, as in the other commands: 2.
+	d, ok := decideDecisions[args[1]]
+	if !ok {
+		return &exitError{code: 2, err: fmt.Errorf("%q is not a decision: use allow, allow_task, allow_always, deny or take_over", args[1])}
 	}
 	ctl, err := control()
 	if err != nil {
