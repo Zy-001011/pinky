@@ -1052,7 +1052,9 @@ func (a *app) mirrorInput(m *mirror, d gateway.DeviceView, ev mg.InputEvent) boo
 		// touches: the click or key turns its screen on instead.
 		if w, ok := a.api.(screenWaker); ok {
 			id := d.Info.ID
-			a.call(id, locales.MirrorCallWake(), func() error { return w.Wake(id) })
+			if !remotepinky.IsRemote(id) {
+				a.call(id, locales.MirrorCallWake(), func() error { return w.Wake(id) })
+			}
 		}
 		return true
 	}
@@ -1077,7 +1079,9 @@ func (a *app) mirrorInput(m *mirror, d gateway.DeviceView, ev mg.InputEvent) boo
 			name = keyName(name)
 		}
 		in := a.inputOf(id)
-		a.call(id, locales.MirrorCallKey(name), func() error { return sendRemoteOrAPIKey(a.api, in, id, k) })
+		a.call(id, locales.MirrorCallKey(name), func() error {
+			return sendRemoteOrAPIKey(a.api, in, id, k, func() error { return a.remotePerson(id, remotepinky.PersonKey, "", k) })
+		})
 	}
 	liftScroll := func() {
 		if m.scrolling {
@@ -1148,7 +1152,7 @@ func (a *app) mirrorInput(m *mirror, d gateway.DeviceView, ev mg.InputEvent) boo
 	case mg.InputKeyDown:
 		if ev.Mods&mg.Cmd != 0 && ev.Key == mg.KeyV {
 			if text := mygo.Clipboard.ReadText(); text != "" {
-				a.call(id, locales.MirrorCallPaste(), func() error { return a.api.Text(id, text) })
+				a.call(id, locales.MirrorCallPaste(), func() error { return a.personText(id, text) })
 			}
 			return true
 		}
@@ -1169,7 +1173,7 @@ func (a *app) mirrorInput(m *mirror, d gateway.DeviceView, ev mg.InputEvent) boo
 		}, ev.Text)
 		m.compose = ""
 		if text != "" {
-			a.call(id, locales.MirrorCallType(), func() error { return a.api.Text(id, text) })
+			a.call(id, locales.MirrorCallType(), func() error { return a.personText(id, text) })
 		}
 		return true
 	case mg.InputCompose:

@@ -10,6 +10,7 @@ import (
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
+	"github.com/DIYgod/pinky/internal/remotepinky"
 	"github.com/DIYgod/pinky/internal/secret"
 )
 
@@ -149,7 +150,11 @@ func (a *app) unlock(id string) {
 		name = d.Info.Name
 	}
 	a.call(id, locales.UnlockCallWhat(), func() error {
-		err := a.api.Unlock(id)
+		err := errRemoteUnlock
+		if !remotepinky.IsRemote(id) {
+			// The PIN is kept on the computer that holds the phone.
+			err = a.api.Unlock(id)
+		}
 		a.post(func() {
 			delete(a.pin.unlocking, id)
 			switch {

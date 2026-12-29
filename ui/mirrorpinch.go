@@ -8,6 +8,7 @@ import (
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
+	"github.com/DIYgod/pinky/internal/remotepinky"
 	"github.com/DIYgod/pinky/internal/screen"
 )
 
@@ -58,6 +59,10 @@ func (a *app) touch2(m *mirror, id string, act driver.TouchAction, p, q screen.P
 		return
 	}
 	p, q = m.toPicture(p), m.toPicture(q)
+	if remotepinky.IsRemote(id) {
+		// The live screen of another Pinky carries one finger only.
+		return
+	}
 	a.call(id, locales.MirrorCallPinch(), func() error { return mt.Touch2(id, act, p, q) })
 }
 

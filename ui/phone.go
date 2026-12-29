@@ -423,7 +423,9 @@ func (a *app) phoneKeys(c *mg.Context, d gateway.DeviceView, size float32, off s
 		if b.Clicked() && off == "" {
 			id := d.Info.ID
 			in := a.inputOf(id)
-			a.call(id, locales.PhonePressKey(label), func() error { return sendRemoteOrAPIKey(a.api, in, id, k) })
+			a.call(id, locales.PhonePressKey(label), func() error {
+				return sendRemoteOrAPIKey(a.api, in, id, k, func() error { return a.remotePerson(id, remotepinky.PersonKey, "", k) })
+			})
 		}
 		b.TextColor(col).Children(func() { mg.Icon(c, ic).FontSize(iconLarge) })
 	}

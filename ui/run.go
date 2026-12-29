@@ -20,6 +20,7 @@ import (
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/pilot"
+	"github.com/DIYgod/pinky/internal/remotepinky"
 	"github.com/DIYgod/pinky/internal/schedule"
 	"github.com/DIYgod/pinky/internal/secret"
 	"github.com/DIYgod/pinky/internal/telemetry"
@@ -1287,20 +1288,20 @@ func (a *app) decide(n gateway.NeedView, d gateway.Decision, note string) {
 }
 
 func (a *app) takeOver(id string) {
-	a.call(id, locales.CallTakeOver(), func() error { return a.api.TakeOver(id) })
+	a.call(id, locales.CallTakeOver(), func() error { return a.personTakeOver(id) })
 	a.selectPhone(id)
 }
 
 func (a *app) handBack(id string) {
-	a.call(id, locales.CallHandBack(), func() error { return a.api.HandBack(id, "") })
+	a.call(id, locales.CallHandBack(), func() error { return a.personHandBack(id) })
 }
 
 // stop stops the task on a phone. Pinky's own agent stops after the
 // gateway's task: a task whose agent just goes away counts as done.
 func (a *app) stop(id string) {
 	a.call(id, locales.CallStop(), func() error {
-		err := a.api.Stop(id)
-		if a.opt.Pilot != nil {
+		err := a.personStop(id)
+		if a.opt.Pilot != nil && !remotepinky.IsRemote(id) {
 			a.opt.Pilot.Stop(id)
 		}
 		return err

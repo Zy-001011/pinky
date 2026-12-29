@@ -122,6 +122,10 @@ func (h *HTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveApps(w, r)
 		return
 	}
+	if p := path.Clean(r.URL.Path); p == PersonPath || p == PersonPath+"/" {
+		h.servePerson(w, r)
+		return
+	}
 	if p := path.Clean(r.URL.Path); h.mirror != nil && (p == MirrorWSPath || p == MirrorWSPath+"/") {
 		h.mirror.ServeWS(w, r)
 		return
