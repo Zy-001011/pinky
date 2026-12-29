@@ -322,6 +322,15 @@ func (s *cdpPageSession) forwardBrowserCommands(ctx context.Context) error {
 			continue
 		}
 
+		// Promise-returning evaluates must wait for the real result. Clients that
+		// omit awaitPromise (or set false) otherwise get a Promise object, which
+		// returnByValue serializes as {}. Run on a goroutine so other CDP commands
+		// on this socket are not blocked for the whole await budget.
+		if method, _ := message["method"].(string); shouldAwaitCDPPromise(method) {
+			go s.replyEvaluateAwaitPromise(ctx, id, message)
+			continue
+		}
+
 		message = translateCDPCommand(message)
 		wrapped := map[string]any{
 			"method": "Target.sendMessageToTarget",
