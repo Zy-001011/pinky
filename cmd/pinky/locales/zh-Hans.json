@@ -2371,5 +2371,57 @@
   "phoneRuntimeLogsOpenFile": "打开日志文件",
   "phoneRuntimeLogsNoFileYet": "今天的日志文件还不存在，已打开该应用的文件夹。",
   "phoneRuntimeLogsOpenedLocalCopy": "已打开本地副本。原始文件在连接手机的那台电脑上。",
-  "phoneRuntimeLogsIdleOnly": "仅在智能体任务运行时记录日志。手机当前空闲，不会写入新日志。仍可打开已经保存的文件。"
+  "phoneRuntimeLogsIdleOnly": "仅在智能体任务运行时记录日志。手机当前空闲，不会写入新日志。仍可打开已经保存的文件。",
+  "settingsSafetyConsentAdd": "添加同意…",
+  "@settingsSafetyConsentAdd": {
+    "description": "Settings › Safety › Always allowed: button that opens the form to set deny, allow for this task, or always allow without an approval prompt."
+  },
+  "settingsSafetyConsentTitle": "在设置中预先同意",
+  "@settingsSafetyConsentTitle": {
+    "description": "Settings › Safety: heading above the form that sets deny / this-task / always allow for a rule in an app."
+  },
+  "settingsSafetyConsentIntro": "可为某个规则在指定应用中选择拒绝、本次任务同意或永久同意，不必等审批弹出。有正在进行的任务时，本次任务同意只作用于这些任务；没有任务时，只作用于下一次任务，该任务结束后失效。没有单独的“本次连接”档。",
+  "@settingsSafetyConsentIntro": {
+    "description": "Settings › Safety: explanation under Pre-approve from Settings."
+  },
+  "settingsSafetyConsentRule": "规则",
+  "@settingsSafetyConsentRule": {
+    "description": "Settings consent form: label of the rule picker."
+  },
+  "settingsSafetyConsentApp": "应用名称",
+  "@settingsSafetyConsentApp": {
+    "description": "Settings consent form: app display name field."
+  },
+  "settingsSafetyConsentAppID": "应用 ID（可选）",
+  "@settingsSafetyConsentAppID": {
+    "description": "Settings consent form: package/bundle id field."
+  },
+  "settingsSafetyConsentDeny": "拒绝",
+  "@settingsSafetyConsentDeny": {
+    "description": "Settings consent form: deny level."
+  },
+  "settingsSafetyConsentTask": "本次任务同意",
+  "@settingsSafetyConsentTask": {
+    "description": "Settings consent form: allow-for-this-task level."
+  },
+  "settingsSafetyConsentAlways": "永久同意",
+  "@settingsSafetyConsentAlways": {
+    "description": "Settings consent form: always-allow level."
+  },
+  "settingsSafetyConsentSave": "保存",
+  "@settingsSafetyConsentSave": {
+    "description": "Settings consent form: save button."
+  },
+  "settingsSafetyConsentCancel": "取消",
+  "@settingsSafetyConsentCancel": {
+    "description": "Settings consent form: cancel button."
+  },
+  "settingsSafetyConsentTaskList": "本次任务同意（待生效）",
+  "@settingsSafetyConsentTaskList": {
+    "description": "Settings › Safety: heading for pending task grants set from Settings."
+  },
+  "settingsSafetyConsentCannot": "卸载、导出录屏等本来就不能永久允许的项目，设置里仍不能放开。",
+  "@settingsSafetyConsentCannot": {
+    "description": "Settings consent form: note about non-exemptable actions."
+  }
 }

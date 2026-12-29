@@ -282,6 +282,57 @@ func (a *API) keepAlwaysLocked(x gateway.Exemption) {
 	a.always = append(a.always, x)
 }
 
+func (a *API) SetConsent(c gateway.Consent) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch c.Level {
+	case gateway.ConsentAlways:
+		a.keepAlwaysLocked(gateway.Exemption{Rule: c.Rule, AppID: c.AppID, AppName: c.AppName})
+		delete(a.taskGrants, c.Rule+"\x00"+c.AppID+"\x00"+strings.ToLower(c.AppName))
+	case gateway.ConsentTask:
+		if a.taskGrants == nil {
+			a.taskGrants = map[string]gateway.Consent{}
+		}
+		key := c.Rule + "\x00" + c.AppID + "\x00" + strings.ToLower(c.AppName)
+		a.taskGrants[key] = c
+		// Drop matching always allow when switching to task.
+		kept := a.always[:0:0]
+		for _, y := range a.always {
+			if y.Rule == c.Rule && y.AppID == c.AppID && y.AppName == c.AppName {
+				continue
+			}
+			kept = append(kept, y)
+		}
+		a.always = kept
+	case gateway.ConsentAsk:
+		delete(a.taskGrants, c.Rule+"\x00"+c.AppID+"\x00"+strings.ToLower(c.AppName))
+		kept := a.always[:0:0]
+		for _, y := range a.always {
+			if y.Rule == c.Rule && y.AppID == c.AppID && y.AppName == c.AppName {
+				continue
+			}
+			kept = append(kept, y)
+		}
+		a.always = kept
+	case gateway.ConsentDeny:
+		// Fake only records always/task; deny rules go through SetRules in the real gateway.
+		return nil
+	default:
+		return fmt.Errorf("unknown consent %q", c.Level)
+	}
+	return nil
+}
+
+func (a *API) TaskGrants() []gateway.Consent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]gateway.Consent, 0, len(a.taskGrants))
+	for _, c := range a.taskGrants {
+		out = append(out, c)
+	}
+	return out
+}
+
 // fakeBuiltIn are the rules the default preset (payments only) and the
 // blocked apps add, as the gateway lists them.
 var fakeBuiltIn = []gateway.RuleView{

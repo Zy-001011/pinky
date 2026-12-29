@@ -54,6 +54,9 @@ type extraDev struct {
 	fold     string
 	folds    []string
 	foldErr  error // SetFold fails with it, after folding
+	// bootLocked is set while the phone has not been unlocked since it
+	// started (UnlockedSinceBoot); bootErr, when set, is UnlockedSinceBoot's
+	// error instead.
 	bootLocked bool
 	bootErr    error
 	// bgOpening, when set, runs while OpenBackground opens a display, as
@@ -65,12 +68,6 @@ type extraDev struct {
 	devBuilds map[string]bool           // DevBuild: development builds, by app id
 	devErr    error                     // DevBuild fails with it
 	devAsked  []string                  // DevBuild: the app ids asked about
-
-	// bootLocked is set while the phone has not been unlocked since it
-	// started (UnlockedSinceBoot); bootErr, when set, is UnlockedSinceBoot's
-	// error instead.
-	bootLocked bool
-	bootErr    error
 
 	conn atomic.Value // string: Info's Connection, when set
 }
@@ -197,6 +194,7 @@ func (x *extraDev) Observe(ctx context.Context, opt driver.ObserveOptions) (*scr
 		s.App = screen.App{ID: app.ID, Name: app.Name}
 	}
 	return s, nil
+}
 
 func (x *extraDev) UnlockedSinceBoot(context.Context) (bool, error) {
 	x.mu.Lock()
@@ -214,8 +212,6 @@ func (x *extraDev) setBootLocked(on bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.bootLocked = on
-}
-
 }
 
 func (x *extraDev) ListFiles(context.Context) ([]driver.FileInfo, error) {

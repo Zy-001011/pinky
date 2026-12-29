@@ -140,7 +140,8 @@ type API struct {
 	recOpens    []time.Duration
 	exports     []Export
 
-	always   []gateway.Exemption // Always allow answers
+	always     []gateway.Exemption          // Always allow answers
+	taskGrants map[string]gateway.Consent // Settings “Allow for this task”
 	rules    []gateway.RuleView  // the rules file's rules
 	rulesSet bool
 	// fileProblems are rules files edited by hand that cannot be used.

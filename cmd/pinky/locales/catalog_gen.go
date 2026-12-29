@@ -39372,3 +39372,189 @@ func PhoneRuntimeLogsIdleOnly() string { return In(i18n.Locale()).PhoneRuntimeLo
 func (msgs Messages) PhoneRuntimeLogsIdleOnly() string {
 	return Catalog.Format(msgs.locale, "phoneRuntimeLogsIdleOnly", nil)
 }
+
+// SettingsSafetyConsentAdd says "Add consent…"
+// in the language the app shows.
+//
+// Settings › Safety › Always allowed: button that opens the form to set
+// deny, allow for this task, or always allow without an approval prompt.
+func SettingsSafetyConsentAdd() string { return In(i18n.Locale()).SettingsSafetyConsentAdd() }
+
+// SettingsSafetyConsentAdd says "Add consent…"
+// in the language of msgs.
+//
+// Settings › Safety › Always allowed: button that opens the form to set
+// deny, allow for this task, or always allow without an approval prompt.
+func (msgs Messages) SettingsSafetyConsentAdd() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentAdd", nil)
+}
+
+// SettingsSafetyConsentTitle says "Pre-approve from Settings"
+// in the language the app shows.
+//
+// Settings › Safety: heading above the form that sets deny / this-task /
+// always allow for a rule in an app.
+func SettingsSafetyConsentTitle() string { return In(i18n.Locale()).SettingsSafetyConsentTitle() }
+
+// SettingsSafetyConsentTitle says "Pre-approve from Settings"
+// in the language of msgs.
+//
+// Settings › Safety: heading above the form that sets deny / this-task /
+// always allow for a rule in an app.
+func (msgs Messages) SettingsSafetyConsentTitle() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentTitle", nil)
+}
+
+// SettingsSafetyConsentIntro says "Choose refuse, allow for this task, or always allow for a rule in an app. You do not need to wait for an approval pro…"
+// in the language the app shows.
+//
+// Settings › Safety: explanation under Pre-approve from Settings.
+func SettingsSafetyConsentIntro() string { return In(i18n.Locale()).SettingsSafetyConsentIntro() }
+
+// SettingsSafetyConsentIntro says "Choose refuse, allow for this task, or always allow for a rule in an app. You do not need to wait for an approval pro…"
+// in the language of msgs.
+//
+// Settings › Safety: explanation under Pre-approve from Settings.
+func (msgs Messages) SettingsSafetyConsentIntro() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentIntro", nil)
+}
+
+// SettingsSafetyConsentRule says "Rule"
+// in the language the app shows.
+//
+// Settings consent form: label of the rule picker.
+func SettingsSafetyConsentRule() string { return In(i18n.Locale()).SettingsSafetyConsentRule() }
+
+// SettingsSafetyConsentRule says "Rule"
+// in the language of msgs.
+//
+// Settings consent form: label of the rule picker.
+func (msgs Messages) SettingsSafetyConsentRule() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentRule", nil)
+}
+
+// SettingsSafetyConsentApp says "App name"
+// in the language the app shows.
+//
+// Settings consent form: app display name field.
+func SettingsSafetyConsentApp() string { return In(i18n.Locale()).SettingsSafetyConsentApp() }
+
+// SettingsSafetyConsentApp says "App name"
+// in the language of msgs.
+//
+// Settings consent form: app display name field.
+func (msgs Messages) SettingsSafetyConsentApp() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentApp", nil)
+}
+
+// SettingsSafetyConsentAppID says "App id (optional)"
+// in the language the app shows.
+//
+// Settings consent form: package/bundle id field.
+func SettingsSafetyConsentAppID() string { return In(i18n.Locale()).SettingsSafetyConsentAppID() }
+
+// SettingsSafetyConsentAppID says "App id (optional)"
+// in the language of msgs.
+//
+// Settings consent form: package/bundle id field.
+func (msgs Messages) SettingsSafetyConsentAppID() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentAppID", nil)
+}
+
+// SettingsSafetyConsentDeny says "Refuse"
+// in the language the app shows.
+//
+// Settings consent form: deny level.
+func SettingsSafetyConsentDeny() string { return In(i18n.Locale()).SettingsSafetyConsentDeny() }
+
+// SettingsSafetyConsentDeny says "Refuse"
+// in the language of msgs.
+//
+// Settings consent form: deny level.
+func (msgs Messages) SettingsSafetyConsentDeny() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentDeny", nil)
+}
+
+// SettingsSafetyConsentTask says "Allow for this task"
+// in the language the app shows.
+//
+// Settings consent form: allow-for-this-task level.
+func SettingsSafetyConsentTask() string { return In(i18n.Locale()).SettingsSafetyConsentTask() }
+
+// SettingsSafetyConsentTask says "Allow for this task"
+// in the language of msgs.
+//
+// Settings consent form: allow-for-this-task level.
+func (msgs Messages) SettingsSafetyConsentTask() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentTask", nil)
+}
+
+// SettingsSafetyConsentAlways says "Always allow"
+// in the language the app shows.
+//
+// Settings consent form: always-allow level.
+func SettingsSafetyConsentAlways() string { return In(i18n.Locale()).SettingsSafetyConsentAlways() }
+
+// SettingsSafetyConsentAlways says "Always allow"
+// in the language of msgs.
+//
+// Settings consent form: always-allow level.
+func (msgs Messages) SettingsSafetyConsentAlways() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentAlways", nil)
+}
+
+// SettingsSafetyConsentSave says "Save"
+// in the language the app shows.
+//
+// Settings consent form: save button.
+func SettingsSafetyConsentSave() string { return In(i18n.Locale()).SettingsSafetyConsentSave() }
+
+// SettingsSafetyConsentSave says "Save"
+// in the language of msgs.
+//
+// Settings consent form: save button.
+func (msgs Messages) SettingsSafetyConsentSave() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentSave", nil)
+}
+
+// SettingsSafetyConsentCancel says "Cancel"
+// in the language the app shows.
+//
+// Settings consent form: cancel button.
+func SettingsSafetyConsentCancel() string { return In(i18n.Locale()).SettingsSafetyConsentCancel() }
+
+// SettingsSafetyConsentCancel says "Cancel"
+// in the language of msgs.
+//
+// Settings consent form: cancel button.
+func (msgs Messages) SettingsSafetyConsentCancel() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentCancel", nil)
+}
+
+// SettingsSafetyConsentTaskList says "Allow for this task (pending)"
+// in the language the app shows.
+//
+// Settings › Safety: heading for pending task grants set from Settings.
+func SettingsSafetyConsentTaskList() string { return In(i18n.Locale()).SettingsSafetyConsentTaskList() }
+
+// SettingsSafetyConsentTaskList says "Allow for this task (pending)"
+// in the language of msgs.
+//
+// Settings › Safety: heading for pending task grants set from Settings.
+func (msgs Messages) SettingsSafetyConsentTaskList() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentTaskList", nil)
+}
+
+// SettingsSafetyConsentCannot says "Uninstall, export recording, and similar steps still cannot be always allowed."
+// in the language the app shows.
+//
+// Settings consent form: note about non-exemptable actions.
+func SettingsSafetyConsentCannot() string { return In(i18n.Locale()).SettingsSafetyConsentCannot() }
+
+// SettingsSafetyConsentCannot says "Uninstall, export recording, and similar steps still cannot be always allowed."
+// in the language of msgs.
+//
+// Settings consent form: note about non-exemptable actions.
+func (msgs Messages) SettingsSafetyConsentCannot() string {
+	return Catalog.Format(msgs.locale, "settingsSafetyConsentCannot", nil)
+}

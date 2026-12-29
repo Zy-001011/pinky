@@ -20,6 +20,7 @@ import (
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/history"
 	"github.com/DIYgod/pinky/internal/policy"
+	"github.com/DIYgod/pinky/internal/screen"
 	"github.com/DIYgod/pinky/internal/secret"
 	"github.com/DIYgod/pinky/internal/tailnet"
 	"github.com/DIYgod/pinky/internal/traffic"
@@ -212,6 +213,14 @@ type Gateway struct {
 	windowEpoch uint64
 
 	cap captureState // Pinky's traffic proxy (capture.go)
+
+	// pendingGrants are Settings "Allow for this task" answers waiting for
+	// the next new lease only; applyPendingGrantsLocked clears them after
+	// copying onto that lease (always.go). Keyed by grantKey.
+	pendingGrants map[string]screen.App
+	// settingsTaskActive are Settings task grants still in force on open
+	// leases (or pending), for Settings › Safety's list. Keyed by grantKey.
+	settingsTaskActive map[string]screen.App
 
 	ctx        context.Context
 	cancel     context.CancelFunc

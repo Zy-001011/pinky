@@ -2724,7 +2724,7 @@
   "@checkForbidden": {
     "description": "A check of the model: the service answered HTTP 403, refusing the request: the key may not be allowed to use the model, or the service may not take requests from the person's country, region or network (some services don't serve every country, or refuse some networks' addresses); settingsAskCheckDetail follows with its words."
   },
-  "checkHelperExpired":"Pinky on {phone} stopped working on {when, date, ::MMMMEEEEdjmm}: its signature ran out. Install it again with pinkyctl helper install on a Mac with Xcode; signed with a free Apple ID, it lasts 7 days.",
+  "checkHelperExpired": "Pinky on {phone} stopped working on {when, date, ::MMMMEEEEdjmm}: its signature ran out. Install it again with pinkyctl helper install on a Mac with Xcode; signed with a free Apple ID, it lasts 7 days.",
   "@checkHelperExpired": {
     "description": "Checkup and the Phone screen, Pinky on the iPhone (WebDriverAgent): the signature (provisioning profile) made with the person's Apple ID ran out, so the iPhone no longer starts Pinky on the iPhone; pinkyctl helper install is a command that stays as it is; the button below opens how to install it. phone is the iPhone's name; when is when it ran out, with the time.",
     "placeholders": {
@@ -14269,5 +14269,57 @@
   "phoneRuntimeLogsIdleOnly": "Logs are recorded only while an agent task is running. The phone is idle, so nothing new is being written. You can still open files already saved.",
   "@phoneRuntimeLogsIdleOnly": {
     "description": "Caption on the Logs pane while the phone is idle (no AI-agent task), explaining that collection is off but existing files can be opened."
+  },
+  "settingsSafetyConsentAdd": "Add consent…",
+  "@settingsSafetyConsentAdd": {
+    "description": "Settings › Safety › Always allowed: button that opens the form to set deny, allow for this task, or always allow without an approval prompt."
+  },
+  "settingsSafetyConsentTitle": "Pre-approve from Settings",
+  "@settingsSafetyConsentTitle": {
+    "description": "Settings › Safety: heading above the form that sets deny / this-task / always allow for a rule in an app."
+  },
+  "settingsSafetyConsentIntro": "Choose refuse, allow for this task, or always allow for a rule in an app. You do not need to wait for an approval prompt. “Allow for this task” applies only to tasks that are already open when you set it; if none is open, it applies to the next task once and then expires. There is no separate connection-only level.",
+  "@settingsSafetyConsentIntro": {
+    "description": "Settings › Safety: explanation under Pre-approve from Settings."
+  },
+  "settingsSafetyConsentRule": "Rule",
+  "@settingsSafetyConsentRule": {
+    "description": "Settings consent form: label of the rule picker."
+  },
+  "settingsSafetyConsentApp": "App name",
+  "@settingsSafetyConsentApp": {
+    "description": "Settings consent form: app display name field."
+  },
+  "settingsSafetyConsentAppID": "App id (optional)",
+  "@settingsSafetyConsentAppID": {
+    "description": "Settings consent form: package/bundle id field."
+  },
+  "settingsSafetyConsentDeny": "Refuse",
+  "@settingsSafetyConsentDeny": {
+    "description": "Settings consent form: deny level."
+  },
+  "settingsSafetyConsentTask": "Allow for this task",
+  "@settingsSafetyConsentTask": {
+    "description": "Settings consent form: allow-for-this-task level."
+  },
+  "settingsSafetyConsentAlways": "Always allow",
+  "@settingsSafetyConsentAlways": {
+    "description": "Settings consent form: always-allow level."
+  },
+  "settingsSafetyConsentSave": "Save",
+  "@settingsSafetyConsentSave": {
+    "description": "Settings consent form: save button."
+  },
+  "settingsSafetyConsentCancel": "Cancel",
+  "@settingsSafetyConsentCancel": {
+    "description": "Settings consent form: cancel button."
+  },
+  "settingsSafetyConsentTaskList": "Allow for this task (pending)",
+  "@settingsSafetyConsentTaskList": {
+    "description": "Settings › Safety: heading for pending task grants set from Settings."
+  },
+  "settingsSafetyConsentCannot": "Uninstall, export recording, and similar steps still cannot be always allowed.",
+  "@settingsSafetyConsentCannot": {
+    "description": "Settings consent form: note about non-exemptable actions."
   }
 }

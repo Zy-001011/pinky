@@ -50,10 +50,13 @@ type (
 		DeleteTasks(ctx context.Context, ids []string) error
 	}
 	// exemptionKeeper lists the person's Always allow answers for Settings ›
-	// Safety, and takes them back.
+	// Safety, takes them back, and lets Settings pre-set deny / task / always
+	// consent without waiting for an approval prompt.
 	exemptionKeeper interface {
 		Exemptions() []gateway.Exemption
 		RemoveExemption(x gateway.Exemption) error
+		SetConsent(c gateway.Consent) error
+		TaskGrants() []gateway.Consent
 	}
 	// rulesEditor reads and replaces the rules file's rules, for Settings ›
 	// Safety › Rules. SetRules takes the rules the change was made from,

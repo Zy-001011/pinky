@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"time"
 
 	mg "github.com/egoist/mygo/ui"
@@ -78,12 +79,21 @@ func alwaysAllowLabel(n gateway.NeedView) string {
 	return locales.NeedsAlwaysAllow(kindNoun(n.Rule))
 }
 
-// alwaysState is Settings › Safety's list of Always allow answers.
+// alwaysState is Settings › Safety's list of Always allow answers and the
+// form that pre-sets deny / this-task / always consent.
 type alwaysState struct {
 	list     []gateway.Exemption
+	tasks    []gateway.Consent
 	loaded   bool
 	seq      int
 	lastLoad time.Time
+	adding   bool
+	rule     string
+	appName  string
+	appID    string
+	level    string // deny | task | always
+	formErr  string
+	saving   bool
 }
 
 func (s *alwaysState) load(a *app, k exemptionKeeper) {
@@ -92,11 +102,12 @@ func (s *alwaysState) load(a *app, k exemptionKeeper) {
 	s.lastLoad = time.Now()
 	go func() {
 		list := k.Exemptions()
+		tasks := k.TaskGrants()
 		a.post(func() {
 			if seq != s.seq {
 				return
 			}
-			s.list, s.loaded = list, true
+			s.list, s.tasks, s.loaded = list, tasks, true
 		})
 	}()
 }
@@ -104,7 +115,8 @@ func (s *alwaysState) load(a *app, k exemptionKeeper) {
 // stale makes Settings read the list again when it shows next.
 func (s *alwaysState) stale() { s.lastLoad = time.Time{} }
 
-// alwaysAllowed is Settings › Safety › Always allowed.
+// alwaysAllowed is Settings › Safety › Always allowed, plus the form to
+// pre-set refuse / allow for this task / always allow without an approval.
 func (a *app) alwaysAllowed(c *mg.Context) {
 	k, ok := a.api.(exemptionKeeper)
 	if !ok {
@@ -121,8 +133,40 @@ func (a *app) alwaysAllowed(c *mg.Context) {
 		if a.settings.Preset == presetEvery && len(st.list) > 0 {
 			mg.Text(c, locales.SettingsSafetyAlwaysEvery()).FontSize(fsSmall).LineHeight(1.4).TextColor(p.amber)
 		}
+		mg.Text(c, locales.SettingsSafetyConsentCannot()).FontSize(fsSmall).LineHeight(1.4).TextColor(p.ink3)
 		if !st.loaded {
 			return
+		}
+		a.consentForm(c, k)
+		if len(st.tasks) > 0 {
+			subHeading(c, locales.SettingsSafetyConsentTaskList(), "")
+			group(c).Children(func() {
+				for i, t := range st.tasks {
+					t := t
+					label := nonEmpty(t.AppName, t.AppID)
+					row := mg.Row(c.Key("task-"+t.Rule+"-"+t.AppID+"-"+t.AppName)).Gap(sp3).AlignItems(mg.Center)
+					groupRow(c, row, i == len(st.tasks)-1).Padding(sp2, sp3, sp2, sp4).Children(func() {
+						appIcon(c, label, 28, 7, 13, "")
+						mg.Column(c).Grow(1).MinWidth(0).Children(func() {
+							mg.Text(c, label).FontWeight(fwMedium).SingleLine()
+							mg.Text(c, locales.SettingsSafetyConsentTask()).FontSize(fsCaption).TextColor(p.ink3).SingleLine()
+						})
+						mg.Text(c, ruleName(t.Rule)).FontSize(fsSmall).TextColor(p.ink2)
+						off := a.fileBroken(rulesYAML)
+						rm := mg.ButtonBase(c).Size(26, 26).Radius(rSmall).Center().Disabled(off).
+							Label(locales.SettingsSafetyAlwaysRemove()).Tooltip(locales.SettingsSafetyAlwaysRemove())
+						if off {
+							rm.Opacity(0.35)
+						} else if rm.Hovered() {
+							rm.Background(p.bg3)
+						}
+						if rm.Clicked() {
+							a.saveConsent(k, gateway.Consent{Level: gateway.ConsentAsk, Rule: t.Rule, AppID: t.AppID, AppName: t.AppName})
+						}
+						rm.TextColor(p.ink3).Children(func() { mg.Icon(c, icX).FontSize(iconSmall) })
+					})
+				}
+			})
 		}
 		group(c).Children(func() {
 			if len(st.list) == 0 {
@@ -149,7 +193,6 @@ func (a *app) alwaysAllowed(c *mg.Context) {
 						}
 					})
 					mg.Text(c, ruleName(x.Rule)).FontSize(fsSmall).TextColor(p.ink2)
-					// While rules.yaml cannot be used, the gateway would refuse.
 					off := a.fileBroken(rulesYAML)
 					rm := mg.ButtonBase(c).Size(26, 26).Radius(rSmall).Center().Disabled(off).
 						Label(remove).Tooltip(locales.SettingsSafetyAlwaysRemove())
@@ -166,6 +209,105 @@ func (a *app) alwaysAllowed(c *mg.Context) {
 			}
 		})
 	})
+}
+
+func (a *app) consentForm(c *mg.Context, k exemptionKeeper) {
+	p := pal(c)
+	st := &a.always
+	off := a.fileBroken(rulesYAML) || st.saving
+	settingsHeading(c, locales.SettingsSafetyConsentTitle(), locales.SettingsSafetyConsentIntro())
+	if !st.adding {
+		if button(c, locales.SettingsSafetyConsentAdd(), btnOpt{small: true, icon: icPlus}).Clicked() && !off {
+			st.adding = true
+			st.rule = "Payments"
+			st.level = string(gateway.ConsentAlways)
+			st.appName, st.appID, st.formErr = "", "", ""
+		}
+		return
+	}
+	group(c).Children(func() {
+		groupRow(c, mg.Column(c).Gap(sp2), false).Padding(sp3, sp4, sp3, sp4).Children(func() {
+			mg.Text(c, locales.SettingsSafetyConsentRule()).FontSize(fsSmall).TextColor(p.ink2)
+			mg.Row(c).Gap(6).Children(func() {
+				for _, rule := range gateway.ConsentRules() {
+					rule := rule
+					on := st.rule == rule
+					b := mg.ButtonBase(c.Key("consent-rule-"+rule)).Padding(4, 10, 4, 10).Radius(rSmall).
+						Label(ruleName(rule)).Disabled(off)
+					if on {
+						b.Background(p.accent).TextColor(p.bg)
+					} else if b.Hovered() {
+						b.Background(p.bg3)
+					}
+					if b.Clicked() {
+						st.rule = rule
+					}
+					b.Children(func() { mg.Text(c, ruleName(rule)).FontSize(fsSmall) })
+				}
+			})
+			mg.Text(c, locales.SettingsSafetyConsentApp()).FontSize(fsSmall).TextColor(p.ink2)
+			mg.TextInput(c.Key("consent-app"), &st.appName).Label(locales.SettingsSafetyConsentApp()).Placeholder(locales.SettingsSafetyConsentApp()).MaxWidth(360).Disabled(off)
+			mg.Text(c, locales.SettingsSafetyConsentAppID()).FontSize(fsSmall).TextColor(p.ink2)
+			mg.TextInput(c.Key("consent-app-id"), &st.appID).Label(locales.SettingsSafetyConsentAppID()).Placeholder(locales.SettingsSafetyConsentAppID()).MaxWidth(360).Disabled(off)
+			mg.Text(c, locales.SettingsSafetyConsentTitle()).FontSize(fsSmall).TextColor(p.ink2)
+			mg.Row(c).Gap(6).Children(func() {
+				for _, lvl := range []struct{ id, label string }{
+					{string(gateway.ConsentDeny), locales.SettingsSafetyConsentDeny()},
+					{string(gateway.ConsentTask), locales.SettingsSafetyConsentTask()},
+					{string(gateway.ConsentAlways), locales.SettingsSafetyConsentAlways()},
+				} {
+					lvl := lvl
+					on := st.level == lvl.id
+					b := mg.ButtonBase(c.Key("consent-lvl-"+lvl.id)).Padding(4, 10, 4, 10).Radius(rSmall).
+						Label(lvl.label).Disabled(off)
+					if on {
+						b.Background(p.accent).TextColor(p.bg)
+					} else if b.Hovered() {
+						b.Background(p.bg3)
+					}
+					if b.Clicked() {
+						st.level = lvl.id
+					}
+					b.Children(func() { mg.Text(c, lvl.label).FontSize(fsSmall) })
+				}
+			})
+			if st.formErr != "" {
+				mg.Text(c, st.formErr).FontSize(fsSmall).TextColor(p.red)
+			}
+			mg.Row(c).Gap(8).Children(func() {
+				if button(c, locales.SettingsSafetyConsentCancel(), btnOpt{small: true}).Clicked() && !st.saving {
+					st.adding, st.formErr = false, ""
+				}
+				if button(c, locales.SettingsSafetyConsentSave(), btnOpt{small: true, kind: btnPrimary}).Clicked() && !off {
+					a.saveConsent(k, gateway.Consent{
+						Level:   gateway.ConsentLevel(st.level),
+						Rule:    st.rule,
+						AppID:   strings.TrimSpace(st.appID),
+						AppName: strings.TrimSpace(st.appName),
+					})
+				}
+			})
+		})
+	})
+}
+
+func (a *app) saveConsent(k exemptionKeeper, c gateway.Consent) {
+	st := &a.always
+	st.saving, st.formErr = true, ""
+	st.seq++
+	go func() {
+		err := k.SetConsent(c)
+		a.post(func() {
+			st.saving = false
+			if err != nil {
+				st.formErr = err.Error()
+				return
+			}
+			st.adding, st.formErr = false, ""
+			st.lastLoad = time.Time{}
+			st.load(a, k)
+		})
+	}()
 }
 
 // takeBackAlways removes an Always allow answer: its rules ask again in
