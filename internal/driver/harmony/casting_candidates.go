@@ -291,6 +291,14 @@ func dedupCandidates(in []castingCandidate) []castingCandidate {
 	return out
 }
 
+// castingNameBadProtobuf reports libraries known to import
+// UntypedMapBase::ClearTableImpl, which HarmonyOS 7 phones reject at
+// dlopen. Used when the bytes are only on the phone and we cannot ELF-scan.
+func castingNameBadProtobuf(name string) bool {
+	low := strings.ToLower(filepath.Base(name))
+	return strings.Contains(low, "20260629") || strings.Contains(low, "6.6-202606")
+}
+
 func (d *Device) listDeviceCastingCandidates(ctx context.Context) []castingCandidate {
 	out, err := d.c.ShellText(ctx, d.info.ID, "ls", "/data/local/tmp")
 	if err != nil {
@@ -313,10 +321,11 @@ func (d *Device) listDeviceCastingCandidates(ctx context.Context) []castingCandi
 			sum = strings.ToLower(fields[0])
 		}
 		cands = append(cands, castingCandidate{
-			remoteName: name,
-			source:     "device:/data/local/tmp/" + name,
-			sum:        sum,
-			rank:       castingNameRank(name),
+			remoteName:  name,
+			source:      "device:/data/local/tmp/" + name,
+			sum:         sum,
+			rank:        castingNameRank(name),
+			badProtobuf: castingNameBadProtobuf(name),
 		})
 	}
 	return cands

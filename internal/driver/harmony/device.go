@@ -22,6 +22,9 @@ type Device struct {
 	sizeW     int
 	sizeH     int
 	cast      *liveCasting // active H.264 mirror session, if any
+	// lastCastExt is the extension basename that last produced H.264 on
+	// this phone; startCasting tries it first. Empty until one succeeds.
+	lastCastExt string
 
 	// Mirror touch is coalesced: hdc uitest has no raw down/move/up stream.
 	// Down/move only record points; up emits one click, longClick, or swipe.

@@ -276,3 +276,40 @@ func TestExtensionNameFromPS(t *testing.T) {
 		t.Fatal("dumpLayout has no extension-name")
 	}
 }
+
+
+func TestPreferCastingCandidates(t *testing.T) {
+	apr := castingCandidate{remoteName: "libscrcpy_server_unix_6.6-20260418.z.so", rank: 1}
+	jun := castingCandidate{remoteName: "libscrcpy_server_unix_6.6-20260629.z.so", rank: 2, badProtobuf: true}
+	v65 := castingCandidate{remoteName: "server_unix_6.5.z.so", rank: 0}
+	got := preferCastingCandidates([]castingCandidate{jun, v65, apr}, apr.remoteName)
+	if len(got) != 3 || got[0].remoteName != apr.remoteName {
+		t.Fatalf("prefer april first: %+v", got)
+	}
+	// Unknown preference leaves order alone.
+	same := preferCastingCandidates([]castingCandidate{jun, apr}, "missing.so")
+	if same[0].remoteName != jun.remoteName || same[1].remoteName != apr.remoteName {
+		t.Fatalf("unknown prefer changed order: %+v", same)
+	}
+}
+
+func TestCastingNameBadProtobuf(t *testing.T) {
+	if !castingNameBadProtobuf("libscrcpy_server_unix_6.6-20260629.z.so") {
+		t.Fatal("june 20260629 should be marked bad")
+	}
+	if castingNameBadProtobuf("libscrcpy_server_unix_6.6-20260418.z.so") {
+		t.Fatal("april should not be marked bad by name")
+	}
+}
+
+func TestPreferredCastExtIgnoresBadProtobuf(t *testing.T) {
+	d := &Device{info: driver.Info{ID: "test-dev"}}
+	d.lastCastExt = "libscrcpy_server_unix_6.6-20260629.z.so"
+	if got := d.preferredCastExt(); got != "" {
+		t.Fatalf("bad preferred %q should be ignored", got)
+	}
+	d.lastCastExt = "libscrcpy_server_unix_6.6-20260418.z.so"
+	if got := d.preferredCastExt(); got != d.lastCastExt {
+		t.Fatalf("good preferred = %q", got)
+	}
+}

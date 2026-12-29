@@ -25,10 +25,14 @@ const (
 	castingSocket     = "scrcpy_grpc_socket"
 	castingExtTimeout = 8 * time.Second
 	castingFirstFrame = 4 * time.Second
-	castingBitRate    = 8 << 20 // 8 Mbit/s, same unit HOScrcpy uses
-	castingFPS        = 60
-	castingIFrameMs   = 2000
-	castingStreamBuf  = 256
+	// After the first candidate fails, later ones fail faster so a bad
+	// June library ahead of a known-good April one does not waste ~12 s.
+	castingExtTimeoutFast = 3 * time.Second
+	castingFirstFrameFast = 2 * time.Second
+	castingBitRate        = 8 << 20 // 8 Mbit/s, same unit HOScrcpy uses
+	castingFPS            = 60
+	castingIFrameMs       = 2000
+	castingStreamBuf      = 256
 )
 
 // liveCasting is one active HOScrcpy-style H.264 session on a Device.
@@ -58,13 +62,25 @@ func (d *Device) startCasting(ctx context.Context, opt driver.StreamOptions) (*l
 	if len(cands) == 0 {
 		return nil, ErrNoCastingExtension
 	}
+	prefer := d.preferredCastExt()
+	cands = preferCastingCandidates(cands, prefer)
+	if prefer != "" {
+		d.cfg.Logf("harmony: prefer casting extension %s first", prefer)
+	}
 	var failures []string
 	for i, c := range cands {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		live, err := d.startCastingCandidate(ctx, scale, c)
+		extTO, frameTO := castingExtTimeout, castingFirstFrame
+		// Later candidates, and known-bad protobuf libraries, fail fast so a
+		// June .so ahead of a known-good April one does not burn ~12 s.
+		if i > 0 || c.badProtobuf {
+			extTO, frameTO = castingExtTimeoutFast, castingFirstFrameFast
+		}
+		live, err := d.startCastingCandidateTimed(ctx, scale, c, extTO, frameTO)
 		if err == nil {
+			d.rememberCastExt(c)
 			d.cfg.Logf("harmony: live casting via %s (%s)", c.label(), c.source)
 			return live, nil
 		}
@@ -73,6 +89,103 @@ func (d *Device) startCasting(ctx context.Context, opt driver.StreamOptions) (*l
 		d.killAllCasting(ctx)
 	}
 	return nil, fmt.Errorf("harmony: no casting extension produced video (%s)", strings.Join(failures, "; "))
+}
+
+// preferCastingCandidates puts the basename that last worked (or the caller's
+// preference) first, without changing relative order of the rest.
+func preferCastingCandidates(cands []castingCandidate, prefer string) []castingCandidate {
+	prefer = strings.TrimSpace(prefer)
+	if prefer == "" || len(cands) < 2 {
+		return cands
+	}
+	out := make([]castingCandidate, 0, len(cands))
+	var first *castingCandidate
+	for i := range cands {
+		c := cands[i]
+		name := c.remoteName
+		if name == "" {
+			name = filepath.Base(c.hostPath)
+		}
+		if first == nil && name == prefer {
+			cc := c
+			first = &cc
+			continue
+		}
+		out = append(out, c)
+	}
+	if first == nil {
+		return cands
+	}
+	return append([]castingCandidate{*first}, out...)
+}
+
+func (d *Device) preferredCastExt() string {
+	d.mu.Lock()
+	ext := d.lastCastExt
+	d.mu.Unlock()
+	if ext == "" {
+		ext = loadPreferredCastExt(d.info.ID)
+	}
+	// Never prefer a library known to speak an incompatible protobuf.
+	if castingNameBadProtobuf(ext) {
+		return ""
+	}
+	return ext
+}
+
+func (d *Device) rememberCastExt(c castingCandidate) {
+	name := c.remoteName
+	if name == "" {
+		name = filepath.Base(c.hostPath)
+	}
+	if name == "" {
+		return
+	}
+	d.mu.Lock()
+	d.lastCastExt = name
+	d.mu.Unlock()
+	savePreferredCastExt(d.info.ID, name)
+}
+
+func preferredCastExtPath(deviceID string) string {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return ""
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil || cache == "" {
+		return ""
+	}
+	safe := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			return r
+		default:
+			return '_'
+		}
+	}, deviceID)
+	return filepath.Join(cache, "pinky", "harmony-casting", "last-"+safe+".txt")
+}
+
+func loadPreferredCastExt(deviceID string) string {
+	path := preferredCastExtPath(deviceID)
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func savePreferredCastExt(deviceID, ext string) {
+	path := preferredCastExtPath(deviceID)
+	if path == "" || ext == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	_ = os.WriteFile(path, []byte(ext+"\n"), 0o644)
 }
 
 // shouldReuseCasting reports whether an already-running casting daemon for
@@ -122,6 +235,16 @@ func (d *Device) castingSocketPresent(ctx context.Context) bool {
 }
 
 func (d *Device) startCastingCandidate(ctx context.Context, scale int, c castingCandidate) (*liveCasting, error) {
+	return d.startCastingCandidateTimed(ctx, scale, c, castingExtTimeout, castingFirstFrame)
+}
+
+func (d *Device) startCastingCandidateTimed(ctx context.Context, scale int, c castingCandidate, extTO, frameTO time.Duration) (*liveCasting, error) {
+	if extTO <= 0 {
+		extTO = castingExtTimeout
+	}
+	if frameTO <= 0 {
+		frameTO = castingFirstFrame
+	}
 	extName := c.remoteName
 	if extName == "" {
 		extName = filepath.Base(c.hostPath)
@@ -132,7 +255,7 @@ func (d *Device) startCastingCandidate(ctx context.Context, scale int, c casting
 	socketOK := d.castingSocketPresent(ctx)
 	if shouldReuseCasting(extName, running, socketOK) {
 		d.cfg.Logf("harmony: reusing casting daemon %s", extName)
-		live, err := d.attachCasting(ctx, scale, extName)
+		live, err := d.attachCasting(ctx, scale, extName, frameTO)
 		if err == nil {
 			return live, nil
 		}
@@ -159,18 +282,21 @@ func (d *Device) startCastingCandidate(ctx context.Context, scale int, c casting
 	if err := d.c.StartBackground(ctx, d.info.ID, cmd); err != nil {
 		return nil, fmt.Errorf("start casting extension: %w", err)
 	}
-	if err := d.waitCastingSocket(ctx, castingSocket, extName); err != nil {
+	if err := d.waitCastingSocketTimed(ctx, castingSocket, extName, extTO); err != nil {
 		return nil, err
 	}
 	if !d.castingMapped(ctx, extName) {
 		return nil, fmt.Errorf("%s is not loaded in the casting process (socket belongs to another extension)", extName)
 	}
-	return d.attachCasting(ctx, scale, extName)
+	return d.attachCasting(ctx, scale, extName, frameTO)
 }
 
 // attachCasting fports the existing @scrcpy_grpc_socket, dials gRPC OnStart,
 // and waits for the first H.264 frame. It does not start or kill the daemon.
-func (d *Device) attachCasting(ctx context.Context, scale int, extName string) (*liveCasting, error) {
+func (d *Device) attachCasting(ctx context.Context, scale int, extName string, firstFrame time.Duration) (*liveCasting, error) {
+	if firstFrame <= 0 {
+		firstFrame = castingFirstFrame
+	}
 	port, err := freeLocalPort()
 	if err != nil {
 		return nil, err
@@ -260,9 +386,9 @@ func (d *Device) attachCasting(ctx context.Context, scale int, extName string) (
 
 	select {
 	case <-first:
-	case <-time.After(castingFirstFrame):
+	case <-time.After(firstFrame):
 		live.Close()
-		return nil, fmt.Errorf("no H.264 frame within %s", castingFirstFrame)
+		return nil, fmt.Errorf("no H.264 frame within %s", firstFrame)
 	case <-ctx.Done():
 		live.Close()
 		return nil, ctx.Err()
@@ -473,7 +599,14 @@ func (d *Device) castingMapped(ctx context.Context, extName string) bool {
 }
 
 func (d *Device) waitCastingSocket(ctx context.Context, name, extName string) error {
-	deadline := time.Now().Add(castingExtTimeout)
+	return d.waitCastingSocketTimed(ctx, name, extName, castingExtTimeout)
+}
+
+func (d *Device) waitCastingSocketTimed(ctx context.Context, name, extName string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = castingExtTimeout
+	}
+	deadline := time.Now().Add(timeout)
 	sawProc := false
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
