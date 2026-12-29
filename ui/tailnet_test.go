@@ -156,6 +156,93 @@ func TestUseAwayFromHome(t *testing.T) {
 	ta.waitFor(t, "off", func() bool { tt.Frame(); return hasText(tt, "Use away from home is off for Pixel 9") })
 }
 
+// TestAwayStoppedThroughTailscale: a phone set up for away from home that
+// restarted and is connected again only through Tailscale at the port
+// Wireless debugging shows, where its adb no longer listens at 5555, offers
+// Turn on again in Settings › Phones, not Turn off.
+func TestAwayStoppedThroughTailscale(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	info, err := ta.api.ConnectTailnet(ta.ctx, "100.101.2.2:37123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ta.api.SetPhoneAway(info.ID, driver.Away{On: true, Addr: "100.101.2.2", Port: 5555})
+	ta.sync()
+	ta.page, ta.set.sec = pageSettings, secPhones
+	tt := mg.NewTester(ta.view, 1280, 1400)
+	ta.waitFor(t, "the row", func() bool {
+		tt.Frame()
+		return hasText(tt, "Pixel 8a's adb stopped listening on the network, as it does when the phone restarts.")
+	})
+	if _, ok := tt.Find("Turn off"); ok {
+		t.Fatalf("Turn off offered: %q", tt.Texts())
+	}
+	if err := tt.Click("Turn on again"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "on", func() bool {
+		tt.Frame()
+		return hasText(tt, "On. When Pixel 8a is away from this computer's network, Pinky reaches it through Tailscale at 100.101.2.2.")
+	})
+	if _, ok := tt.Find("Turn off"); !ok {
+		t.Fatalf("no Turn off once on: %q", tt.Texts())
+	}
+}
+
+// TestAwayBackOnline: a phone set up for away from home, last read while it
+// was offline, comes back through Tailscale. Settings › Phones reads it again
+// at once and, until that reading is in, shows it on, as while it was
+// offline, instead of offering Turn on again on the old reading, which said
+// adb did not listen. Back at 5555 it stays on; back only at the port
+// Wireless debugging shows, the new reading offers Turn on again.
+func TestAwayBackOnline(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	info, err := ta.api.ConnectTailnet(ta.ctx, "100.101.2.2:37123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := info.ID
+	on := "On. When Pixel 8a is away from this computer's network, Pinky reaches it through Tailscale at 100.101.2.2."
+	stopped := driver.Away{On: true, Addr: "100.101.2.2", Port: 5555} // as Away says while the phone is offline too
+	listening := stopped
+	listening.Listening = true
+	ta.page, ta.set.sec = pageSettings, secPhones
+	tt := mg.NewTester(ta.view, 1280, 1400)
+	for _, back := range []struct {
+		at   string
+		aw   driver.Away
+		want string
+	}{
+		{"5555", listening, "Turn off"},
+		{"Wireless debugging's port", stopped, "Turn on again"},
+	} {
+		ta.api.Unplug(id)
+		ta.api.SetPhoneAway(id, stopped)
+		ta.waitFor(t, "the reading while offline", func() bool {
+			tt.Frame()
+			return ta.tn.awayFor[id].offline && !ta.tn.awayLoading[id] && hasText(tt, on)
+		})
+		ta.api.SetPhoneAway(id, back.aw)
+		ta.api.Reconnect(id)
+		ta.sync()
+		tt.Frame()
+		if _, ok := tt.Find("Turn on again"); ok || !hasText(tt, on) {
+			t.Fatalf("back at %s, on the reading from offline: %q", back.at, tt.Texts())
+		}
+		if !ta.tn.awayLoading[id] {
+			t.Fatalf("back at %s: not read again at once", back.at)
+		}
+		ta.waitFor(t, "the reading online", func() bool {
+			tt.Frame()
+			return !ta.tn.awayFor[id].offline && !ta.tn.awayLoading[id]
+		})
+		tt.Frame()
+		if _, ok := tt.Find(back.want); !ok {
+			t.Fatalf("back at %s: no %s: %q", back.at, back.want, tt.Texts())
+		}
+	}
+}
+
 // TestAwayNotOnTailnet: a phone whose Tailscale is off, maybe for another
 // VPN, or on another tailnet says which in Settings › Phones, with Set up
 // Tailscale, which opens the Tailscale steps, where the phone's step says
@@ -328,7 +415,7 @@ func TestAwayByHand(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	privacy := "Pinky can't see how this computer routes traffic to that address, and adb's own connection isn't encrypted. The connection is only as private as your own route to the tailnet."
+	privacy := "Pinky doesn't check how this computer routes traffic to that address, and adb's own connection isn't encrypted. The connection is only as private as your own route to the tailnet."
 	if !ta.tn.handOpen || ta.tn.handAddr != "100.101.3.3" || !hasText(tt, "Reach Pixel 9 at its tailnet address?") || !hasText(tt, privacy) {
 		t.Fatalf("dialog (%q): %q", ta.tn.handAddr, tt.Texts())
 	}
@@ -353,7 +440,7 @@ func TestAwayByHand(t *testing.T) {
 	for addr, want := range map[string]string{
 		"100.101.9.9": "Something other than Pixel 9 answered at 100.101.9.9, so Pinky didn't use it.",
 		"100.101.8.8": "This computer can't reach Pixel 9 at 100.101.8.8.",
-		"100.101.4.4": "100.101.4.4 isn't on Pixel 9's VPN.",
+		"100.101.4.4": "100.101.4.4 doesn't look like Pixel 9's own tailnet address.",
 	} {
 		ta.tn.handAddr = addr
 		tt.Frame()
@@ -374,6 +461,66 @@ func TestAwayByHand(t *testing.T) {
 	if ta.tn.handOpen || !hasText(tt, privacy) {
 		t.Fatalf("on: %q", tt.Texts())
 	}
+}
+
+// TestAwayByHandPhone: with Tailscale on the computer and none showing on a
+// phone connected here, the row keeps its advice and Set up Tailscale, and
+// offers to enter the address too, without filling in another VPN's. A
+// phone connected only through Tailscale, or offline, or on another
+// tailnet gets no such offer.
+func TestAwayByHandPhone(t *testing.T) {
+	ta := newTestApp(t, fakeapi.OnePhone)
+	ta.sync()
+	id := ta.devices[0].Info.ID
+	ta.api.SetPhoneAway(id, driver.Away{Port: 5555, Addr: "100.96.0.7", Missing: driver.AwayNoTailscaleThere})
+	ta.page, ta.set.sec = pageSettings, secPhones
+	tt := mg.NewTester(ta.view, 1280, 1400)
+	const offer = "If Pixel 9 runs Tailscale another way"
+	ta.waitFor(t, "the offer", func() bool { tt.Frame(); return hasText(tt, offer) })
+	if !hasText(tt, "Tailscale isn't connected on Pixel 9.") || !hasText(tt, "Android runs one VPN at a time") || !hasText(tt, "Set up Tailscale") {
+		t.Fatalf("the advice is gone: %q", tt.Texts())
+	}
+	if hasText(tt, "a proxy with a Tailscale outbound") {
+		t.Errorf("the offer about this computer's route: %q", tt.Texts())
+	}
+	if err := tt.Click("Enter address…"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !ta.tn.handOpen || ta.tn.handAddr != "" {
+		t.Fatalf("dialog open %v, address %q", ta.tn.handOpen, ta.tn.handAddr)
+	}
+	ta.tn.handAddr = "100.101.3.3"
+	tt.Frame()
+	if err := tt.Click("Turn on"); err != nil {
+		t.Fatal(err)
+	}
+	ta.waitFor(t, "on", func() bool { tt.Frame(); return hasText(tt, "On, at 100.101.3.3, the address you entered.") })
+
+	noOffer := func(what, text string) {
+		t.Helper()
+		ta.waitFor(t, what, func() bool { tt.Frame(); return hasText(tt, text) })
+		tt.Frame()
+		if hasText(tt, "runs Tailscale another way") || hasText(tt, "Enter address…") {
+			t.Errorf("%s: offered: %q", what, tt.Texts())
+		}
+	}
+	ta.api.SetPhoneAway(id, driver.Away{Port: 5555, Missing: driver.AwayOtherTailnet})
+	ta.tn.awayAt[id] = time.Time{}
+	noOffer("another tailnet", "Pixel 9's Tailscale is signed in to another tailnet")
+	ta.api.SetPhoneAway(id, driver.Away{Port: 5555, Missing: driver.AwayNoTailscaleThere})
+	ta.api.Unplug(id)
+	ta.sync()
+	ta.tn.awayAt[id] = time.Time{}
+	noOffer("offline", "Tailscale isn't connected on Pixel 9.")
+
+	info, err := ta.api.ConnectTailnet(ta.ctx, "100.101.2.2:37123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ta.api.SetPhoneAway(info.ID, driver.Away{Port: 5555, Addr: "100.101.2.2", Missing: driver.AwayNoTailscaleThere})
+	ta.sync()
+	noOffer("through Tailscale only", "Tailscale isn't connected on Pixel 8a.")
 }
 
 func TestByHandProblem(t *testing.T) {

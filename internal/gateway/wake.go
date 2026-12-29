@@ -17,10 +17,11 @@ import (
 // reads or acts on the phone's screen, the gateway wakes it (driver.Waker);
 // a locked phone then shows its lock screen, and the agent gets
 // device_locked as before, unless the person opened an unlock window for
-// the phone (unlockwindow.go). Unlocking from the computer (decision 5)
-// enters the saved PIN through driver.Unlocker only when the person asks in
-// the client, or confirmed such a window once, and leaves a step in the
-// task's history, never the PIN.
+// the phone (unlockwindow.go) or its lock asks for nothing (openlock.go).
+// Unlocking from the computer (decision 5) enters the saved PIN through
+// driver.Unlocker only when the person asks in the client, or confirmed
+// such a window once, and leaves a step in the task's history, never the
+// PIN.
 
 // wakeFresh is how long a wake counts: the shortest screen timeouts are 15
 // s (Android) and 30 s (iOS), so a phone woken this recently is still on
@@ -67,14 +68,12 @@ var ErrWrongPIN = errors.New("the phone is still locked after entering the saved
 
 // Unlock implements API: it enters the phone's saved PIN, which
 // Options.PIN hands out after the person confirms on the computer. It
-// never retries.
+// never retries. A lock screen that asks for nothing (openlock.go) is
+// opened without the PIN, and without confirming.
 func (g *Gateway) Unlock(deviceID string) error {
 	d, err := g.device(deviceID)
 	if err != nil {
 		return err
-	}
-	if g.opt.PIN == nil {
-		return ErrNoUnlock
 	}
 	dev := g.driverOf(d)
 	if dev == nil {
@@ -84,11 +83,19 @@ func (g *Gateway) Unlock(deviceID string) error {
 	if !ok {
 		return fmt.Errorf("%w (%s cannot enter a PIN from the computer)", ErrNoUnlock, d.name())
 	}
-	pctx, pcancel := context.WithTimeout(g.ctx, unlockPINTimeout)
-	pin, err := g.opt.PIN(pctx, deviceID)
-	pcancel()
-	if err != nil {
-		return err
+	open := g.noPINNeeded(d, dev)
+	var pin string
+	switch {
+	case open:
+	case g.opt.PIN == nil:
+		return ErrNoUnlock
+	default:
+		pctx, pcancel := context.WithTimeout(g.ctx, unlockPINTimeout)
+		pin, err = g.opt.PIN(pctx, deviceID)
+		pcancel()
+		if err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithTimeout(g.ctx, unlockTimeout)
 	defer cancel()
@@ -122,6 +129,9 @@ func (g *Gateway) Unlock(deviceID string) error {
 		g.log.Info("unlock from the computer", "device", d.id, "ok", true)
 	}
 	g.recordUnlock(l, start, err)
+	if open {
+		g.lockAsked(d, err)
+	}
 	if err != nil {
 		if errors.Is(err, driver.ErrLocked) {
 			// The PIN is wrong: an unlock window would only enter it again.
@@ -137,6 +147,8 @@ func (g *Gateway) Unlock(deviceID string) error {
 		}
 		return err
 	}
+	// At once: a lock poll that asked before the unlock may answer now.
+	g.setLocked(d, false)
 	g.checkLock(ctx, d)
 	if _, ok := dev.(driver.LockReporter); !ok {
 		g.readLock(ctx, d, dev)
@@ -234,13 +246,14 @@ func asksNothing(c string) bool {
 func (g *Gateway) answerUnlockHandoffs(d *device) {
 	g.mu.Lock()
 	var ids []string
-	if !d.locked && d.lease != nil {
-		ids = d.lease.unlockHandoffs
-		d.lease.unlockHandoffs = nil
+	l := d.lease
+	if !d.locked && l != nil {
+		ids = l.unlockHandoffs
+		l.unlockHandoffs = nil
 	}
 	g.mu.Unlock()
 	for _, id := range ids {
-		_ = g.approvals.Decide(id, approval.AllowOnce, "The phone was unlocked.")
+		_ = g.answerHandoff(l, id, approval.AllowOnce, "The phone was unlocked.")
 	}
 }
 
@@ -250,13 +263,14 @@ func (g *Gateway) answerUnlockHandoffs(d *device) {
 func (g *Gateway) readyNow(d *device) {
 	g.mu.Lock()
 	var ids []string
-	if d.online && d.lease != nil {
-		ids = d.lease.readyHandoffs
-		d.lease.readyHandoffs = nil
+	l := d.lease
+	if d.online && l != nil {
+		ids = l.readyHandoffs
+		l.readyHandoffs = nil
 	}
 	g.mu.Unlock()
 	for _, id := range ids {
-		_ = g.approvals.Decide(id, approval.AllowOnce, "The phone is ready.")
+		_ = g.answerHandoff(l, id, approval.AllowOnce, "The phone is ready.")
 	}
 }
 
@@ -295,6 +309,7 @@ func (g *Gateway) unlockedNow(l *lease, seq uint64) bool {
 	}
 	ctx, cancel := context.WithTimeout(l.ctx, freshLockTimeout)
 	defer cancel()
+	ask := g.askLock(d)
 	locked, known := g.lockedNow(ctx, dev)
 	if !known || locked {
 		return false
@@ -304,7 +319,7 @@ func (g *Gateway) unlockedNow(l *lease, seq uint64) bool {
 		g.mu.Unlock()
 		return false
 	}
-	g.setLockedLocked(d, false)
+	g.recordLockLocked(d, false, ask)
 	return true
 }
 
@@ -416,11 +431,12 @@ func (g *Gateway) recordUnlock(l *lease, start time.Time, err error) {
 func (g *Gateway) readLock(ctx context.Context, d *device, dev driver.Device) {
 	rctx, cancel := context.WithTimeout(ctx, observeTimeout)
 	defer cancel()
+	ask := g.askLock(d)
 	s, err := dev.Observe(rctx, driver.ObserveOptions{})
 	if err != nil || s == nil {
 		return
 	}
-	g.setLocked(d, s.Locked)
+	g.recordLock(d, s.Locked, ask)
 }
 
 // A phone whose screen is off without a lock screen sends the mirror no

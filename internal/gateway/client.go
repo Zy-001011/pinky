@@ -68,6 +68,10 @@ func (g *Gateway) Devices() []DeviceView {
 			v.UnlockUntil = w.until
 		}
 		v.UnlockRefused = g.pinRefused[d.id]
+		v.LockOpen = d.online && d.opensLocked()
+		if !d.online {
+			v.LastSeen = d.lastSeen
+		}
 		out = append(out, v)
 	}
 	return out
@@ -95,7 +99,7 @@ func featuresOf(dev driver.Device) Features {
 	_, f.Files = dev.(driver.Files)
 	_, f.Companion = dev.(driver.CompanionInstaller)
 	_, f.Pinch = dev.(driver.MultiToucher)
-	_, f.Rotate = dev.(driver.Switcher)
+	f.Rotate = hasSwitch(dev, driver.SwitchRotation)
 	return f
 }
 
@@ -111,6 +115,11 @@ func (g *Gateway) statusLocked(d *device, open []approval.Info) (DeviceStatus, s
 		}
 		if d.opening && d.info.State == driver.StateOnline {
 			return DeviceConnecting, connectingLine(d)
+		}
+		if newLocked(d) {
+			// New while adding new phones automatically is off: the
+			// person chooses Use or Ignore (newphones.go).
+			return DeviceNeedsSetup, "New phone"
 		}
 		if foundLocked(d) {
 			// Found on Wi-Fi: the person says whether it is theirs (wifi.go).
@@ -148,6 +157,12 @@ func (g *Gateway) statusLocked(d *device, open []approval.Info) (DeviceStatus, s
 		if d.info.Setup == driver.SetupNotOnWiFi && l == nil {
 			// Unplugged, and not seen on Wi-Fi (wifi.go).
 			return DeviceOffline, "Not seen on Wi-Fi"
+		}
+		if d.info.Setup == driver.SetupServerNoNetwork && l == nil {
+			// On the network, where Pinky reaches it but the computer's adb
+			// server does not (internal/driver/android/offnet.go): its
+			// page offers to restart the server (serverrestart.go).
+			return DeviceOffline, "adb server can't reach the network"
 		}
 		line := "Offline"
 		if d.info.Detail != "" && d.info.State != driver.StateOnline {
@@ -262,8 +277,12 @@ func (g *Gateway) Needs() []NeedView {
 		}
 	}
 	for _, d := range g.sortedDevicesLocked() {
-		// None while an unlock window unlocks the phone at the next step.
-		if l := d.lease; l != nil && d.locked && d.online && l.bg == nil && g.windowForLocked(l, "") == nil {
+		// None while the next step unlocks the phone: an unlock window
+		// does, except for the first unlock after a restart, and a lock
+		// that asks for nothing is opened, unless that just failed
+		// (openlock.go).
+		opens := d.opensLocked() && !d.openFailed && g.mayUnlockLocked(d.lease, "")
+		if l := d.lease; l != nil && d.locked && d.online && l.bg == nil && !opens && (g.windowForLocked(l, "") == nil || d.firstUnlock) {
 			out = append(out, NeedView{ID: unlockNeedPrefix + d.id, Kind: NeedUnlock, DeviceID: d.id, DeviceName: d.name(),
 				Agent: l.session.agent.Name, TaskID: l.task.id, Title: "Unlock " + d.name(),
 				Detail:  fmt.Sprintf("%s is waiting for the phone to unlock · %s", l.session.agent.Name, l.task.title),
@@ -327,7 +346,8 @@ func (g *Gateway) History(ctx context.Context, q HistoryQuery) ([]TaskView, erro
 			State: TaskState(t.State), Started: t.Started, Ended: t.Ended}
 		for _, st := range steps {
 			v.Steps = append(v.Steps, StepView{Index: st.Index, Text: st.Text, Tool: st.Tool, Args: st.Args, Status: st.Status,
-				At: st.Started, Elapsed: st.Elapsed, Before: st.Before, After: st.After, Target: st.Target, Point: st.Point})
+				At: st.Started, Elapsed: st.Elapsed, Before: st.Before, After: st.After, Target: st.Target, Point: st.Point, Screen: st.Screen,
+				Quotes: quotesOf(st.Tool, st.Args)})
 		}
 		out = append(out, v)
 	}
@@ -388,14 +408,56 @@ func (g *Gateway) Decide(needID string, d Decision, note string) error {
 		case TakeOver:
 			return g.TakeOver(info.Binding.Device)
 		case Deny:
-			return g.decide(needID, approval.Deny, note)
+			g.mu.Lock()
+			dev := g.devices[info.Binding.Device]
+			var l *lease
+			if dev != nil && dev.lease != nil && dev.lease.id == info.Binding.Lease {
+				l = dev.lease
+			}
+			g.mu.Unlock()
+			if l == nil {
+				return g.decide(needID, approval.Deny, note)
+			}
+			if err := g.answerHandoff(l, needID, approval.Deny, note); err != nil {
+				return ErrUnknownNeed
+			}
+			return nil
 		}
 		return g.HandBack(info.Binding.Device, note)
 	case approval.KindAgent:
 		if d == TakeOver {
 			dec = approval.Deny
 		}
-		return g.decide(needID, dec, note)
+		if err := g.decide(needID, dec, note); err != nil {
+			return err
+		}
+		// Allowed from now on, not only once a call picks up the answer:
+		// an agent that ended its turn, as one in a chat does, may come
+		// back after the answer was kept for it (approval.Options.Keep),
+		// and is then let in without asking again. A scope the client set
+		// right before (SetAgentScope) stays. The cards its other sessions
+		// opened ask the same question, so they are answered too.
+		if dec.Allows() {
+			g.allowAgent(AgentInfo{Name: info.Agent})
+			for _, o := range g.approvals.List(false) {
+				if o.Kind == approval.KindAgent && o.Agent == info.Agent {
+					_ = g.decide(o.ID, dec, note) // gone if its session just closed
+				}
+			}
+		}
+		return nil
+	case approval.KindAfterStop:
+		// Nothing on the phone waits on it: taking over answers no.
+		if d == TakeOver {
+			dec = approval.Deny
+		}
+		if err := g.decide(needID, dec, note); err != nil {
+			return err
+		}
+		// Kept from now on, as for a new agent: the agent may have ended
+		// its turn and come back later (afterstop.go).
+		g.afterStopDecided(info, dec)
+		return nil
 	}
 	if d == TakeOver {
 		if info.Rule == recordingsRule {
@@ -515,7 +577,7 @@ func (g *Gateway) takeOver(d *device, byInput bool) {
 		g.noteWorkLocked(d)
 		if l != nil {
 			l.tookOverSeen = false
-			l.handedBack, l.handBackNote = false, ""
+			l.answer = nil
 			l.task.state = TaskPaused
 			g.recordTaskLocked(l.task)
 		}
@@ -532,7 +594,7 @@ func (g *Gateway) takeOver(d *device, byInput bool) {
 	// one may have opened in the meantime. A Recordings card stays: it asks
 	// about files on this computer, not about the phone.
 	gone := g.approvals.WithdrawWhere(func(i approval.Info) bool {
-		return i.Binding.Device == d.id && i.Kind != approval.KindHandoff && i.Rule != recordingsRule
+		return i.Binding.Device == d.id && i.Kind != approval.KindHandoff && i.Kind != approval.KindAfterStop && i.Rule != recordingsRule
 	}, reasonTookOver)
 	g.closePendingSteps(gone, string(StatusTookOver))
 	if changed {
@@ -576,12 +638,14 @@ func (g *Gateway) HandBack(deviceID, note string) error {
 		}
 	}
 	if len(handoffs) == 0 {
-		l.handedBack, l.handBackNote = true, note
+		// The agent's next phone_handoff returns at once, with the note.
+		l.answer = &handoffAnswer{note: note}
+		l.lastUsed = time.Now()
 	}
 	g.wakeLocked(d)
 	g.mu.Unlock()
 	for _, id := range handoffs {
-		_ = g.approvals.Decide(id, approval.AllowOnce, note)
+		_ = g.answerHandoff(l, id, approval.AllowOnce, note)
 	}
 	g.emit(Event{Kind: EventDevices, DeviceID: d.id})
 	g.emit(Event{Kind: EventTasks, DeviceID: d.id, TaskID: l.task.id})
@@ -589,7 +653,8 @@ func (g *Gateway) HandBack(deviceID, note string) error {
 }
 
 // Stop implements API: the device's lease ends, its pending actions are
-// cancelled, and the session may not use the device again.
+// cancelled, and the session's next phone_connect to the device asks the
+// person first (afterstop.go).
 func (g *Gateway) Stop(deviceID string) error {
 	d, err := g.device(deviceID)
 	if err != nil {
@@ -606,12 +671,24 @@ func (g *Gateway) Stop(deviceID string) error {
 // StopAll implements API: the emergency stop.
 func (g *Gateway) StopAll() error {
 	g.mu.Lock()
+	var leases []*lease
+	tasksBySession := map[*Session]map[string]string{}
 	for _, d := range g.devices {
-		if d.lease != nil {
-			d.lease.session.stopped = true
-			g.noteStopLocked(d.lease.session, "")
-			g.endLeaseLocked(d.lease, OutcomeStopped, "")
+		if l := d.lease; l != nil {
+			leases = append(leases, l)
+			if tasksBySession[l.session] == nil {
+				tasksBySession[l.session] = map[string]string{}
+			}
+			tasksBySession[l.session][d.id] = l.task.title
 		}
+	}
+	// One Stop all has one approval binding per agent and phone.
+	at := stamp()
+	for s, tasks := range tasksBySession {
+		g.addStopLocked(&stopNote{session: s, tasks: tasks, at: at})
+	}
+	for _, l := range leases {
+		g.finishLeaseLocked(l, OutcomeStopped, "", false)
 	}
 	g.mu.Unlock()
 	gone := g.approvals.WithdrawWhere(func(approval.Info) bool { return true }, OutcomeStopped)
@@ -677,9 +754,17 @@ func (g *Gateway) Touch(deviceID string, a driver.TouchAction, p screen.Point) e
 	return dev.Swipe(ctx, start.from, p, held)
 }
 
-// Key implements API.
+// Key implements API. Home on a locked phone a task holds only wakes it
+// (wakeKey); every other key, and Home on an unlocked phone, takes over.
 func (g *Gateway) Key(deviceID string, k driver.Key) error {
-	_, dev, err := g.personInput(deviceID)
+	var dev driver.Device
+	var err error
+	if k == driver.KeyHome {
+		dev, err = g.wakeKey(deviceID)
+	}
+	if dev == nil && err == nil {
+		_, dev, err = g.personInput(deviceID)
+	}
 	if err != nil {
 		return err
 	}
@@ -710,6 +795,42 @@ func (g *Gateway) PersonTouched(deviceID string) error {
 	}
 	g.takeOver(d, true)
 	return nil
+}
+
+// wakeKey returns the phone's driver when Home pressed on the mirror only
+// wakes a locked phone that an agent's task holds on its own screen, and
+// nil, with no error, when the press is the person's input like any other
+// (personInput). A task cannot act on a locked phone, and the person
+// presses Home to light its lock screen so they, or the face it sees,
+// can unlock it: the press changes nothing the agent works on, so it does
+// not pause the agent, whose next action got user_took_over while
+// phone_observe saw nothing amiss (GitHub issue #379). The cached lock
+// state may be seconds old, so the phone is asked again: Home on a phone
+// unlocked meanwhile leaves the app in front and takes over as before.
+func (g *Gateway) wakeKey(deviceID string) (driver.Device, error) {
+	d, err := g.device(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	l, dev := d.lease, d.dev
+	maybe := l != nil && l.bg == nil && !d.person && d.locked && dev != nil
+	g.mu.Unlock()
+	if !maybe {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(g.ctx, freshLockTimeout)
+	defer cancel()
+	if locked, known := g.lockedNow(ctx, dev); !known || !locked {
+		return nil, nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if d.lease != l || d.dev != dev || d.person || !d.locked {
+		return nil, nil // it changed while the phone answered
+	}
+	g.inputLocked(d) // the lock screen lights up
+	return dev, nil
 }
 
 // personInput takes over for the person and returns the driver.
@@ -959,7 +1080,8 @@ type AgentView struct {
 	Scope    Scope
 }
 
-// Agents lists the agents that connected.
+// Agents lists the agents that connected, but not those the person removed
+// (RemoveAgent) unless they allowed them again.
 func (g *Gateway) Agents(ctx context.Context) ([]AgentView, error) {
 	seen := map[string]bool{}
 	var out []AgentView
@@ -975,13 +1097,19 @@ func (g *Gateway) Agents(ctx context.Context) ([]AgentView, error) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for i, a := range out {
+	kept := out[:0]
+	for _, a := range out {
 		if st, ok := g.agents[a.Name]; ok {
-			out[i].Approved, out[i].Scope = st.approved, st.scope
+			if st.gone() {
+				continue // removed: its row is being deleted
+			}
+			a.Approved, a.Scope = st.approved, st.scope
 		}
+		kept = append(kept, a)
 	}
+	out = kept
 	for name, st := range g.agents {
-		if !seen[name] {
+		if !seen[name] && !st.gone() {
 			out = append(out, AgentView{Name: name, Approved: st.approved, Scope: st.scope})
 		}
 	}

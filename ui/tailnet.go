@@ -51,10 +51,13 @@ type tailnetState struct {
 	connecting map[string]bool
 	connErr    map[string]string // what went wrong, in the person's words
 	refused    map[string]bool   // its adb does not listen there
+	noNet      map[string]bool   // the adb server cannot reach the network (driver.ErrPairNoNetwork)
 	port       map[string]string // the Wireless debugging port typed
 
 	// Use away from home, by phone.
 	away        map[string]driver.Away
+	awayFor     map[string]awayKey // the phone as it was when away was read
+	awaySeen    map[string]awayKey // the phone as awayOf last saw it
 	awayAt      map[string]time.Time
 	awayLoading map[string]bool
 	awayBusy    map[string]bool
@@ -66,7 +69,8 @@ type tailnetState struct {
 	askOpen bool
 
 	// The dialog that turns it on at a tailnet address entered by hand,
-	// for a computer that reaches the tailnet without Tailscale's app.
+	// for a computer that reaches the tailnet without Tailscale's app, or
+	// a phone that runs Tailscale without Android's VPN.
 	hand       string // the phone
 	handName   string
 	handOpen   bool
@@ -81,7 +85,9 @@ func (s *tailnetState) init() {
 		return
 	}
 	s.connecting, s.connErr, s.refused, s.port = map[string]bool{}, map[string]string{}, map[string]bool{}, map[string]string{}
+	s.noNet = map[string]bool{}
 	s.away, s.awayAt, s.awayLoading = map[string]driver.Away{}, map[string]time.Time{}, map[string]bool{}
+	s.awayFor, s.awaySeen = map[string]awayKey{}, map[string]awayKey{}
 	s.awayBusy, s.awayErr = map[string]bool{}, map[string]string{}
 }
 
@@ -248,10 +254,15 @@ func (a *app) tailnetPhoneRow(c *mg.Context, ph driver.TailnetPhone) {
 			}
 		})
 		if msg := s.connErr[ph.Addr]; msg != "" {
-			if s.refused[ph.Addr] {
+			switch {
+			case s.refused[ph.Addr]:
 				guideProblem(c, locales.TailnetNotListening(name), locales.TailnetNotListeningDetail())
 				a.tailnetPortForm(c, ph, name)
-			} else {
+			case s.noNet[ph.Addr]:
+				// Restart adb server…, and Connect again (adbserver.go).
+				guideProblem(c, msg, "")
+				a.serverRestartAt(c, "tailnet-"+ph.Addr)
+			default:
 				guideProblem(c, msg, "")
 			}
 		}
@@ -285,7 +296,7 @@ func (a *app) connectTailnetAt(key, addr, name string) {
 	if !ok || s.connecting[key] {
 		return
 	}
-	s.connecting[key], s.connErr[key], s.refused[key] = true, "", false
+	s.connecting[key], s.connErr[key], s.refused[key], s.noNet[key] = true, "", false, false
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 45*time.Second)
 		defer cancel()
@@ -299,6 +310,7 @@ func (a *app) connectTailnetAt(key, addr, name string) {
 			s.at = time.Time{} // read the tailnet again
 			if err != nil {
 				s.refused[key] = errors.Is(err, driver.ErrNotListening)
+				s.noNet[key] = errors.Is(err, driver.ErrPairNoNetwork)
 				s.connErr[key] = tailnetError(err, name)
 				return
 			}
@@ -337,15 +349,37 @@ func tailnetError(err error, name string) string {
 // home again while it shows.
 const awayEvery = 10 * time.Second
 
+// awayKey is what a reading of a phone's Use away from home depends on that
+// the client sees of the phone: whether it is offline, when Away has nothing
+// to ask, and whether it is reached through Tailscale (Info.Via). Not its
+// whole status, which changes with every task.
+type awayKey struct {
+	offline bool
+	via     string
+}
+
+func awayKeyOf(d *gateway.DeviceView) awayKey {
+	if d == nil {
+		return awayKey{offline: true}
+	}
+	return awayKey{offline: d.Status == gateway.DeviceOffline, via: d.Info.Via}
+}
+
 // awayOf returns what the gateway last said about a phone's Use away from
-// home, and reads it again off the main thread when it is old.
-func (a *app) awayOf(c *mg.Context, id string) (driver.Away, bool) {
+// home, and reads it again off the main thread when it is old, and at once
+// when the phone came online, went offline or moved to or from Tailscale
+// since (awayKey). fresh is false until that reading is in.
+func (a *app) awayOf(c *mg.Context, id string) (aw driver.Away, have, fresh bool) {
 	tn, ok := a.api.(tailnetter)
 	s := &a.tn
 	if !ok {
-		return driver.Away{}, false
+		return driver.Away{}, false, false
 	}
 	s.init()
+	key := awayKeyOf(a.device(id))
+	if key != s.awaySeen[id] {
+		s.awaySeen[id], s.awayAt[id] = key, time.Time{}
+	}
 	if !s.awayLoading[id] && !s.awayBusy[id] && time.Since(s.awayAt[id]) >= awayEvery {
 		s.awayLoading[id] = true
 		go func() {
@@ -353,16 +387,19 @@ func (a *app) awayOf(c *mg.Context, id string) (driver.Away, bool) {
 			defer cancel()
 			aw, err := tn.Away(ctx, id)
 			a.post(func() {
-				s.awayLoading[id], s.awayAt[id] = false, time.Now()
+				s.awayLoading[id] = false
+				if s.awaySeen[id] == key {
+					s.awayAt[id] = time.Now()
+				} // else the phone changed while it was read: again at once
 				if err == nil {
-					s.away[id] = aw
+					s.away[id], s.awayFor[id] = aw, key
 				}
 			})
 		}()
 	}
 	c.After(awayEvery)
-	aw, have := s.away[id]
-	return aw, have
+	aw, have = s.away[id]
+	return aw, have, have && s.awayFor[id] == key
 }
 
 // awayRow is a phone's Use away from home in Settings › Phones.
@@ -373,11 +410,11 @@ func (a *app) awayRow(c *mg.Context, d gateway.DeviceView) {
 	p := pal(c)
 	s := &a.tn
 	id, name := d.Info.ID, d.Info.Name
-	aw, have := a.awayOf(c, id)
+	aw, have, fresh := a.awayOf(c, id)
 	if !have {
 		return
 	}
-	var desc, note string
+	var desc, note, offer string
 	var action func()
 	// setUp opens Add phone › Android › Use Tailscale, the steps for
 	// Tailscale on both sides.
@@ -387,16 +424,36 @@ func (a *app) awayRow(c *mg.Context, d gateway.DeviceView) {
 			a.add.snapshot(a)
 		}
 	}
+	// orByHand is setUp with Enter address… next to it, which starts from
+	// addr.
+	orByHand := func(addr string) func() {
+		return func() {
+			mg.Row(c).Gap(sp2).AlignItems(mg.Center).Children(func() {
+				setUp()
+				if button(c, locales.AwayByHandButton(), btnOpt{small: true}).Clicked() {
+					s.hand, s.handName, s.handOpen = id, name, true
+					s.handAddr, s.handErr, s.handErrFor = addr, "", ""
+				}
+			})
+		}
+	}
 	onDesc := locales.AwayOnDesc(name, aw.Addr)
 	if aw.Manual {
-		// Pinky cannot see the route, nor encrypt adb: say so for as
+		// Pinky does not check the route, nor encrypt adb: say so for as
 		// long as it is on.
 		onDesc, note = locales.AwayOnByHandDesc(name, aw.Addr), locales.AwayByHandPrivacy()
 	}
 	switch {
 	case s.awayBusy[id]:
 		desc, note = locales.AwayBusy(), ""
-	case aw.On && (aw.Listening || d.Info.Via == driver.ViaTailscale):
+	case aw.On && (aw.Listening || !fresh):
+		// Not any connection through Tailscale: one at the port Wireless
+		// debugging shows says nothing of adb listening at 5555, which
+		// stops when the phone restarts. Nor a reading from before the
+		// phone came online, went offline or moved: one taken while it was
+		// offline says adb doesn't listen. Until awayOf has read it again,
+		// the phone shows on, as a kept phone shows while offline, and
+		// the row stays.
 		desc = onDesc
 		action = func() {
 			if button(c, locales.AwayTurnOff(), btnOpt{small: true}).Clicked() {
@@ -421,21 +478,19 @@ func (a *app) awayRow(c *mg.Context, d gateway.DeviceView) {
 		// Or this computer reaches the tailnet another way: the
 		// phone's address, entered by hand.
 		desc, note = locales.AwayNoTailscaleHere(), locales.AwayByHandOffer(name)
-		action = func() {
-			mg.Row(c).Gap(sp2).AlignItems(mg.Center).Children(func() {
-				setUp()
-				if button(c, locales.AwayByHandButton(), btnOpt{small: true}).Clicked() {
-					s.hand, s.handName, s.handOpen = id, name, true
-					s.handAddr, s.handErr, s.handErrFor = aw.Addr, "", ""
-				}
-			})
-		}
+		action = orByHand(aw.Addr)
 	case aw.Missing == driver.AwayNoTailscaleHere:
 		desc, action = locales.AwayNoTailscaleHere(), setUp
 	case aw.Missing == driver.AwayNoTailscaleThere:
 		// Tailscale may be installed and signed in, and off because
 		// another VPN took its place.
 		desc, note, action = locales.AwayNoTailscalePhone(name), locales.AwayOneVPN(), setUp
+		if d.Status != gateway.DeviceOffline && d.Info.Via != driver.ViaTailscale {
+			// Or it runs Tailscale without the VPN, which nothing on the
+			// phone shows: its address, entered by hand over the cable or
+			// this network. aw.Addr is another VPN's here: start empty.
+			offer, action = locales.AwayByHandPhoneOffer(name), orByHand("")
+		}
 	case aw.Missing == driver.AwayOtherTailnet:
 		desc, action = locales.AwayOtherTailnet(name), setUp
 	case aw.Missing == driver.AwayNotConnected:
@@ -453,8 +508,10 @@ func (a *app) awayRow(c *mg.Context, d gateway.DeviceView) {
 			mg.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 				mg.Text(c, locales.AwayTitle()).FontWeight(fwMedium)
 				mg.Text(c, desc).FontSize(fsSmall).LineHeight(1.4).TextColor(p.ink2)
-				if note != "" {
-					mg.Text(c, note).FontSize(fsCaption).LineHeight(1.4).TextColor(p.ink3)
+				for _, n := range []string{note, offer} {
+					if n != "" {
+						mg.Text(c, n).FontSize(fsCaption).LineHeight(1.4).TextColor(p.ink3)
+					}
 				}
 			})
 			if s.awayBusy[id] {
@@ -479,6 +536,7 @@ func (a *app) setAway(d gateway.DeviceView, on bool) {
 	}
 	s.init()
 	s.awayBusy[id], s.awayErr[id] = true, ""
+	key := awayKeyOf(&d)
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, time.Minute)
 		defer cancel()
@@ -490,7 +548,7 @@ func (a *app) setAway(d gateway.DeviceView, on bool) {
 				s.awayErr[id] = locales.AwayFailed(name, err.Error())
 				return
 			}
-			s.away[id] = aw
+			s.away[id], s.awayFor[id] = aw, key
 			if on {
 				a.toasts = append(a.toasts, locales.AwayTurnedOn(name))
 			} else {
@@ -537,8 +595,9 @@ func (a *app) awayDialog(c *mg.Context) {
 
 // awayByHandDialog turns Use away from home on at a tailnet address the
 // person enters, for a computer that reaches the tailnet without
-// Tailscale's app (a proxy with a Tailscale outbound, say). It says
-// plainly what Pinky cannot vouch for: the route, and adb's own
+// Tailscale's app (a proxy with a Tailscale outbound, say), or a phone
+// that runs Tailscale without Android's VPN. It says plainly what Pinky
+// cannot vouch for: the route, and adb's own
 // connection, which is not encrypted.
 func (a *app) awayByHandDialog(c *mg.Context) {
 	s := &a.tn
@@ -640,6 +699,7 @@ func (a *app) setAwayAt(d gateway.DeviceView, addr string) {
 	typed := addr
 	addr = strings.TrimSpace(addr)
 	s.awayBusy[id], s.awayErr[id], s.handBusy, s.handErr = true, "", true, ""
+	key := awayKeyOf(&d)
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, time.Minute)
 		defer cancel()
@@ -656,7 +716,7 @@ func (a *app) setAwayAt(d gateway.DeviceView, addr string) {
 				}
 				return
 			}
-			s.away[id] = aw
+			s.away[id], s.awayFor[id] = aw, key
 			if s.hand == id {
 				s.handOpen = false
 			}
@@ -668,7 +728,7 @@ func (a *app) setAwayAt(d gateway.DeviceView, addr string) {
 // byHandAway returns the tailnet address a phone is set up at by hand, ""
 // when it is not.
 func (a *app) byHandAway(c *mg.Context, id string) string {
-	if aw, have := a.awayOf(c, id); have && aw.On && aw.Manual {
+	if aw, have, _ := a.awayOf(c, id); have && aw.On && aw.Manual {
 		return aw.Addr
 	}
 	return ""

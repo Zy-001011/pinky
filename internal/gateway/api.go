@@ -106,6 +106,15 @@ type DeviceView struct {
 	// or a window opens again: the unlock card says so, as after a wrong
 	// PIN from the computer.
 	UnlockRefused bool
+	// LockOpen is set for a phone whose lock screen asks for nothing, as
+	// Android's Swipe (openlock.go), locked or not: Unlock opens it without
+	// a saved PIN, and so does an agent's step that finds it locked.
+	LockOpen bool
+	// LastSeen is when Pinky last had the phone connected, for a phone
+	// that is offline now: when it disconnected in this run, or, for one
+	// not back since Pinky started, what Pinky recorded before (seen.go).
+	// Zero while it is connected, and when Pinky does not know.
+	LastSeen time.Time
 }
 
 // Features are the optional driver capabilities the client has controls for.
@@ -168,6 +177,18 @@ type StepView struct {
 	// Both are zero for steps without a position.
 	Target screen.Rect
 	Point  screen.Point
+	// Screen is the size of the screen they are on, as it was turned then:
+	// a picture of it, live or recorded, may be smaller. Zero when unknown,
+	// as for steps recorded before it was kept.
+	Screen screen.Size `json:",omitzero"`
+	// Quotes are, on the step of a message from the person (PersonStep),
+	// the passages of Pinky's reply they quoted with it, in order
+	// (Gateway.PersonSaidQuoting); nil on every other step. The client
+	// shows them with the step, in a quote's style. Text reads right
+	// without them: "You said: “…”" with the person's own words only, or
+	// "You quoted Pinky's reply" when they wrote nothing else. Args keeps
+	// them too, as "quotes", so they come back from the history.
+	Quotes []string `json:",omitempty"`
 }
 
 // NeedKind is what a Needs you card asks for.

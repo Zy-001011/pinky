@@ -48,6 +48,14 @@ type extraDev struct {
 	bgs            []*bgDisplay
 	refuse         map[string]bool // apps that will not run on a background display
 	bgErr          error           // OpenBackground fails with it
+	// foldable makes it a foldable phone (fold_test.go): fold is how far it
+	// is open, folds what SetFold set.
+	foldable bool
+	fold     string
+	folds    []string
+	foldErr  error // SetFold fails with it, after folding
+	bootLocked bool
+	bootErr    error
 	// bgOpening, when set, runs while OpenBackground opens a display, as
 	// the person may touch the phone during the seconds that takes.
 	bgOpening func()
@@ -57,6 +65,12 @@ type extraDev struct {
 	devBuilds map[string]bool           // DevBuild: development builds, by app id
 	devErr    error                     // DevBuild fails with it
 	devAsked  []string                  // DevBuild: the app ids asked about
+
+	// bootLocked is set while the phone has not been unlocked since it
+	// started (UnlockedSinceBoot); bootErr, when set, is UnlockedSinceBoot's
+	// error instead.
+	bootLocked bool
+	bootErr    error
 
 	conn atomic.Value // string: Info's Connection, when set
 }
@@ -106,6 +120,9 @@ func (x *extraDev) Unlock(_ context.Context, pin string) error {
 	x.mu.Lock()
 	x.entered = append(x.entered, pin)
 	ok := pin == x.pin
+	if ok {
+		x.bootLocked = false
+	}
 	x.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("still locked: %w", driver.ErrLocked)
@@ -180,6 +197,25 @@ func (x *extraDev) Observe(ctx context.Context, opt driver.ObserveOptions) (*scr
 		s.App = screen.App{ID: app.ID, Name: app.Name}
 	}
 	return s, nil
+
+func (x *extraDev) UnlockedSinceBoot(context.Context) (bool, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return !x.bootLocked, x.bootErr
+}
+
+func (x *extraDev) setBootErr(err error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.bootErr = err
+}
+
+func (x *extraDev) setBootLocked(on bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.bootLocked = on
+}
+
 }
 
 func (x *extraDev) ListFiles(context.Context) ([]driver.FileInfo, error) {
@@ -260,6 +296,74 @@ type bgDisplay struct {
 
 	mu     sync.Mutex
 	closed bool
+	gone   error // Ended: it closed by itself
+	// goneOnRead makes the next read find the display gone, as when it
+	// closes during a call.
+	goneOnRead error
+	// moveErr makes MoveAppsToMain fail without moving anything; moves
+	// counts its calls.
+	moveErr error
+	moves   int
+}
+
+// MoveAppsToMain implements driver.AppMover: the app open on the display,
+// if any, moves to the phone's own screen, and the display is left with
+// none.
+func (b *bgDisplay) MoveAppsToMain(context.Context) (int, error) {
+	b.mu.Lock()
+	b.moves++
+	err := b.moveErr
+	b.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	app := b.Current()
+	if app == "home" {
+		return 0, nil // no app open
+	}
+	b.x.Show(app)
+	b.Show("home")
+	return 1, nil
+}
+
+func (b *bgDisplay) failMoves(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.moveErr = err
+}
+
+func (b *bgDisplay) moveCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.moves
+}
+
+// end closes the display by itself, as when its session ends.
+func (b *bgDisplay) end(why error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.gone = why
+}
+
+// Ended implements driver.Ender.
+func (b *bgDisplay) Ended() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.gone
+}
+
+// Observe fails once the display is gone, as the Android driver's does.
+func (b *bgDisplay) Observe(ctx context.Context, opt driver.ObserveOptions) (*screen.Screen, error) {
+	b.mu.Lock()
+	if b.goneOnRead != nil && b.gone == nil {
+		b.gone, b.goneOnRead = b.goneOnRead, nil
+	}
+	gone := b.gone
+	b.mu.Unlock()
+	if gone != nil {
+		return nil, fmt.Errorf("android: background display 98 is gone: %w", driver.ErrNotFound)
+	}
+	return b.Device.Observe(ctx, opt)
 }
 
 func (b *bgDisplay) Launch(ctx context.Context, app string) error {
@@ -287,7 +391,11 @@ func (b *bgDisplay) isClosed() bool {
 
 // The demo's LockReporter would report the background display's own
 // (never set) lock; a background display has none of its own.
-var _ driver.LockReporter = (*bgDisplay)(nil)
+var (
+	_ driver.LockReporter = (*bgDisplay)(nil)
+	_ driver.Ender        = (*bgDisplay)(nil)
+	_ driver.AppMover     = (*bgDisplay)(nil)
+)
 
 type extraProvider struct {
 	*demo.Provider

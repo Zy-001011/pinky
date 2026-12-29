@@ -110,6 +110,10 @@ type Display struct {
 	Height     int `json:"height"`
 	DensityDPI int `json:"density_dpi"`
 	Rotation   int `json:"rotation"` // degrees: 0, 90, 180 or 270
+	// Off means the display is off or dozing: its apps draw nothing and
+	// Android lists next to no windows, so the tree is as good as empty.
+	// Builds before 2026-12-13 do not send it.
+	Off bool `json:"off"`
 }
 
 // Window types as the protocol names them.
@@ -177,6 +181,10 @@ type Node struct {
 	Invisible     bool    `json:"invisible,omitempty"` // only with DumpOptions.Invisible
 	Handle        int64   `json:"node"`                // stable while the view lives
 	Children      []*Node `json:"children,omitempty"`
+	// DrawingOrder is the node's place among its siblings in the order its
+	// parent draws them (getDrawingOrder): 1 for the first, so the highest
+	// lies on top. 0 when unknown, and from apps built before 2026-12-04.
+	DrawingOrder int `json:"drawing_order,omitempty"`
 }
 
 // SetTextResult is the set_text result.

@@ -11,6 +11,7 @@ import (
 	mg "github.com/egoist/mygo/ui"
 
 	"github.com/DIYgod/pinky/cmd/pinky/locales"
+	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/mcp"
 	"github.com/DIYgod/pinky/internal/pilot"
@@ -47,11 +48,6 @@ func (f *schedFakePilot) end(device string, end pilot.End, summary string, met *
 	s := f.status[device]
 	s.Ended, s.End, s.Summary, s.Met = time.Now(), end, summary, met
 	f.status[device] = s
-}
-
-func (f *schedFakePilot) running(device string) bool {
-	s, ok := f.Status(device)
-	return ok && s.Running()
 }
 
 // newSchedApp is newAskApp with scheduled tasks in a temporary file.
@@ -170,6 +166,21 @@ func TestScheduleCheck(t *testing.T) {
 	if got := checkOn("gone"); got != schedule.SkipNoPhone {
 		t.Errorf("no phone: %q", got)
 	}
+	for _, c := range []struct {
+		name string
+		step driver.Info
+		want string
+	}{
+		{"connecting", driver.Info{State: driver.StateNeedsSetup, Setup: driver.SetupPreparing}, schedule.SkipOffline},
+		{"to be unlocked", driver.Info{State: driver.StateNeedsSetup, Setup: driver.SetupUnlock}, schedule.SkipLocked},
+		{"offline", driver.Info{State: driver.StateOffline}, schedule.SkipOffline},
+		{"back", driver.Info{State: driver.StateOnline}, ""},
+	} {
+		ta.api.SetIPhone(id, c.step)
+		if got := check(); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
 	_ = sp.Start(pilot.Config{}, id, "Open Clock")
 	if got := check(); got != schedule.SkipBusy {
 		t.Errorf("Ask Pinky busy: %q", got)
@@ -194,10 +205,18 @@ func TestScheduleRun(t *testing.T) {
 	s.Runs = []schedule.Run{{Due: due.Add(-24 * time.Hour), End: "done", Summary: "Sunny."}}
 	out := make(chan schedule.Run, 1)
 	go func() { out <- h.Run(context.Background(), s, schedule.Run{Due: due, End: schedule.Running}) }()
-	ta.waitFor(t, "the scheduled task", func() bool { return sp.running(id) })
-	sp.smu.Lock()
-	got := sp.scheduled[0]
-	sp.smu.Unlock()
+	// StartScheduled shows the task running before it records the
+	// schedule, so wait for the record, which also means it runs.
+	var got pilot.Scheduled
+	ta.waitFor(t, "the scheduled task", func() bool {
+		sp.smu.Lock()
+		defer sp.smu.Unlock()
+		if len(sp.scheduled) == 0 {
+			return false
+		}
+		got = sp.scheduled[0]
+		return true
+	})
 	if !got.Unattended || got.Condition != "it will rain" || got.Last == nil || got.Last.Summary != "Sunny." || got.Zone == nil {
 		t.Errorf("scheduled: %+v", got)
 	}

@@ -3,7 +3,7 @@
 //	iosctl devices
 //	iosctl mux
 //	iosctl [-udid U] rsd
-//	iosctl [-udid U] observe [-ocr] [-n 1]
+//	iosctl [-udid U] observe [-ocr] [-n 1] [-every 35s] [-trace]
 //	iosctl [-udid U] tap X Y [-long]
 //	iosctl [-udid U] swipe X1 Y1 X2 Y2 [-ms 300]
 //	iosctl [-udid U] key home|back|enter|delete|...
@@ -78,7 +78,10 @@ commands:
   devices                       list iPhones and what they need
   mux                           list usbmuxd's entries without contacting any phone
   rsd                           open a tunnel and list the device's services
-  observe [-ocr] [-n N]         print the screen as agents read it
+  observe [-ocr] [-n N] [-every D] [-trace]
+                                print the screen as agents read it; -every
+                                spaces the reads, -trace prints what each
+                                waited for
   tap X Y [-long]               tap at screenshot pixels
   swipe X1 Y1 X2 Y2 [-ms 300]   swipe
   key KEY                       home, back, enter, delete, tab, escape, dpad_*
@@ -94,6 +97,12 @@ commands:
   launch APP                    open an app by bundle id or name
   apps                          list installed apps
   locked                        report whether the phone needs its passcode
+  fold [closed|half|open]       read how far a foldable is open, or fold it
+  rotation [portrait|landscape|upside_down|reverse_landscape]
+                                read which way the phone is turned, or turn
+                                it, over CoreDevice
+  displays [-seconds 30]        print the displays each time the phone says
+                                they changed (fold a foldable meanwhile)
   orient [-out DIR] [-seconds 3]
                                 what the phone says about its orientation: the
                                 display info, the app's frame, a few elements,
@@ -146,8 +155,18 @@ func run(ctx context.Context, cmd, udid string, args []string) error {
 		fmt.Fprintf(os.Stderr, "%s session open in %v\n", d.Info().Backend, time.Since(start).Round(time.Millisecond))
 		return generic(ctx, d, cmd, args)
 	}
+	// The model and system say whether the device asks for a hinge
+	// (Foldable), as Pinky gives them.
+	info := driver.Info{ID: id, Platform: driver.IOS}
+	if list, err := p.List(ctx); err == nil {
+		for _, e := range list {
+			if e.ID == id {
+				info.Model, info.OSVersion = e.Model, e.OSVersion
+			}
+		}
+	}
 	start := time.Now()
-	d, err := pios.Open(ctx, driver.Info{ID: id, Platform: driver.IOS})
+	d, err := pios.Open(ctx, info)
 	if err != nil {
 		return err
 	}
@@ -241,6 +260,12 @@ func run(ctx context.Context, cmd, udid string, args []string) error {
 		return stream(ctx, d, args)
 	case "orient":
 		return orient(ctx, d, args)
+	case "fold":
+		return fold(ctx, d, args)
+	case "rotation":
+		return rotation(ctx, d, args)
+	case "displays":
+		return displays(ctx, d, args)
 	case "latency":
 		return latency(ctx, d, args)
 	case "screenshot":
@@ -591,20 +616,37 @@ func observe(ctx context.Context, d *pios.Device, args []string) error {
 	fs := flag.NewFlagSet("observe", flag.ContinueOnError)
 	ocr := fs.Bool("ocr", false, "add OCR text the tree misses")
 	n := fs.Int("n", 1, "observations")
+	every := fs.Duration("every", 0, "from the start of one observation to the next (the app list is read again after 30s)")
+	trace := fs.Bool("trace", false, "print what each observation waited for")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	refs := screen.NewRefs()
+	next := time.Now()
 	for i := 0; i < *n; i++ {
+		if i > 0 {
+			select {
+			case <-time.After(time.Until(next)):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		next = time.Now().Add(*every)
 		s, st, err := d.ObserveWithStats(ctx, driver.ObserveOptions{OCR: *ocr})
 		if err != nil {
 			return err
 		}
 		refs.Assign(s)
 		fmt.Println(s.Render())
-		fmt.Fprintf(os.Stderr, "source %s: elements %d (with bounds %d), OCR lines %d, walk %v, screenshot %v, OCR %v, total %v, complete %v\n",
+		fmt.Fprintf(os.Stderr, "source %s: elements %d (with bounds %d), OCR lines %d, walk %v, screenshot %v, OCR %v, process list %v, app list %v, total %v, complete %v\n",
 			st.Source, st.Elements, st.Placed, st.OCRLines, st.Walk.Round(time.Millisecond), st.Shot.Round(time.Millisecond),
-			st.OCR.Round(time.Millisecond), st.Total.Round(time.Millisecond), st.Complete)
+			st.OCR.Round(time.Millisecond), st.ProcessList.Round(time.Millisecond), st.AppList.Round(time.Millisecond),
+			st.Total.Round(time.Millisecond), st.Complete)
+		if *trace {
+			for _, t := range st.Trace {
+				fmt.Fprintln(os.Stderr, "  "+t)
+			}
+		}
 		if st.RAXError != nil {
 			fmt.Fprintf(os.Stderr, "remoteax not used: %v\n", st.RAXError)
 		}
@@ -789,4 +831,65 @@ func orient(ctx context.Context, d *pios.Device, args []string) error {
 		fmt.Printf("RTP header extension % x\n", e)
 	}
 	return nil
+}
+
+// fold reads a foldable's posture, or folds it and reads it back.
+func fold(ctx context.Context, d *pios.Device, args []string) error {
+	if !d.Foldable() {
+		return errors.New("this phone does not fold")
+	}
+	if len(args) > 0 {
+		start := time.Now()
+		if err := d.SetFold(ctx, args[0]); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "folded in %v\n", time.Since(start).Round(time.Millisecond))
+	}
+	v, err := d.Fold(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Println(v)
+	return nil
+}
+
+// rotation reads which way the phone is turned, or turns it, over CoreDevice.
+func rotation(ctx context.Context, d *pios.Device, args []string) error {
+	// The device asks whether it turns this way in the background once
+	// open; wait for the answer.
+	for end := time.Now().Add(3 * time.Second); !d.HasSwitch(driver.SwitchRotation) && time.Now().Before(end); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if len(args) > 0 {
+		start := time.Now()
+		if err := d.SetSwitch(ctx, driver.SwitchRotation, args[0]); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "turned in %v\n", time.Since(start).Round(time.Millisecond))
+	}
+	v, err := d.Switch(ctx, driver.SwitchRotation)
+	if err != nil {
+		return err
+	}
+	fmt.Println(v)
+	return nil
+}
+
+// displays prints the phone's displays on every push of displayinfoupdates.
+func displays(ctx context.Context, d *pios.Device, args []string) error {
+	fs := flag.NewFlagSet("displays", flag.ContinueOnError)
+	secs := fs.Int("seconds", 30, "how long to follow them")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(*secs)*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := d.FollowDisplays(ctx, func(desc string) {
+		fmt.Printf("%7.3fs %s\n", time.Since(start).Seconds(), desc)
+	})
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
 }

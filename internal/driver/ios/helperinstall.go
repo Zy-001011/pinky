@@ -542,8 +542,9 @@ func parsePhones(b []byte) ([]helperPhone, error) {
 					DeveloperMode string `json:"developerModeStatus"`
 				} `json:"deviceProperties"`
 				Connection struct {
-					Pairing string `json:"pairingState"`
-					Tunnel  string `json:"tunnelState"`
+					Pairing   string `json:"pairingState"`
+					Tunnel    string `json:"tunnelState"`
+					Transport string `json:"transportType"`
 				} `json:"connectionProperties"`
 			} `json:"devices"`
 		} `json:"result"`
@@ -553,7 +554,12 @@ func parsePhones(b []byte) ([]helperPhone, error) {
 	}
 	var out []helperPhone
 	for _, d := range doc.Result.Devices {
-		if d.Hardware.Platform != "iOS" || d.Hardware.Reality != "physical" || d.Hardware.UDID == "" {
+		// Some Xcode versions omit reality for physical devices. Their
+		// transport still distinguishes a cable or network phone from a
+		// Simulator on the same machine.
+		physical := d.Hardware.Reality == "physical" || d.Hardware.Reality == "" &&
+			(d.Connection.Transport == "wired" || d.Connection.Transport == "localNetwork")
+		if d.Hardware.Platform != "iOS" || !physical || d.Hardware.UDID == "" {
 			continue
 		}
 		if d.Connection.Pairing != "" && d.Connection.Pairing != "paired" {
@@ -831,8 +837,13 @@ func needsProvisioning(out string) bool {
 	l := strings.ToLower(out)
 	return containsAny(l, "no profiles for", "requires a provisioning profile",
 		"doesn't include the currently selected device", "does not include the currently selected device",
-		"no provisioning profile", "provisioning profile doesn't include", "to register the device")
+		"no provisioning profile", "to register the device") || profileLacks.MatchString(l)
 }
+
+// profileLacks matches Xcode's word that a profile lacks something, such as
+// a paid team's wildcard profile the Network Extensions capability: Xcode
+// names the profile in quotes before "doesn't include" (#334).
+var profileLacks = regexp.MustCompile(`provisioning profile (?:"[^"]*" )?doesn't include`)
 
 // helperFix is what the person can do about a failure that Xcode's output
 // shows, as a driver.HelperFix* code, or "".

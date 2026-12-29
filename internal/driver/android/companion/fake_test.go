@@ -36,6 +36,11 @@ type fakePhone struct {
 	// error and changes nothing, as vivo's OriginOS 6 does with
 	// enabled_accessibility_services (issue #94).
 	ignoreWrites bool
+	// userLocked reports RUNNING_LOCKED for `am get-started-user-state 0`,
+	// as an FBE phone does after a reboot before its first unlock;
+	// userUnlocking reports RUNNING_UNLOCKING, as it does for a moment once
+	// the PIN went in.
+	userLocked, userUnlocking bool
 	// deaf closes every connection at once, even while Pinky's service is
 	// listed: a service that never starts.
 	deaf bool
@@ -52,6 +57,11 @@ type fakePhone struct {
 	// claim answers claim; nil gives the claim. An error with code
 	// fakeHangUp closes the connection instead of answering.
 	claim func(req map[string]any) (any, *Error)
+	// overlay answers overlay_display and launch; nil answers ok with
+	// nothing.
+	overlay func(req map[string]any) (any, *Error)
+	// tree answers tree; nil answers sampleTree.
+	tree *Tree
 }
 
 // fakeHangUp, as the code of an answer's error, makes the fake phone close
@@ -170,6 +180,9 @@ func (p *fakePhone) answer(req map[string]any) (any, *Error) {
 		p.mu.Unlock()
 		return map[string]any{"protocol": 1, "version": "0.1.0", "sdk": 29, "time": time.Now().Add(skew).UnixMilli(), "displays": []int{0}}, nil
 	case "tree":
+		if p.tree != nil {
+			return p.tree, nil
+		}
 		return json.RawMessage(sampleTree), nil
 	case "set_text":
 		if p.setText != nil {
@@ -189,6 +202,14 @@ func (p *fakePhone) answer(req map[string]any) (any, *Error) {
 		return map[string]any{"took_ms": 12}, nil
 	case "events":
 		return map[string]any{"kinds": req["kinds"]}, nil
+	case "overlay_display", "launch":
+		p.mu.Lock()
+		overlay := p.overlay
+		p.mu.Unlock()
+		if overlay != nil {
+			return overlay(req)
+		}
+		return map[string]any{}, nil
 	case "claim":
 		p.mu.Lock()
 		claim := p.claim
@@ -220,6 +241,14 @@ func (p *fakePhone) Shell(_ context.Context, cmd string) (string, error) {
 	p.shell = append(p.shell, cmd)
 	f := strings.Fields(cmd)
 	switch {
+	case cmd == UserStateCmd:
+		switch {
+		case p.userLocked:
+			return "[UserState: id=0, state=RUNNING_LOCKED, lastState=BOOTING, switching=false]\n", nil
+		case p.userUnlocking:
+			return "[UserState: id=0, state=RUNNING_UNLOCKING, lastState=RUNNING_LOCKED, switching=false]\n", nil
+		}
+		return "[UserState: id=0, state=RUNNING_UNLOCKED, lastState=RUNNING_UNLOCKING, switching=false]\n", nil
 	case len(f) == 4 && f[0] == "settings" && f[1] == "get" && f[2] == "secure":
 		v, ok := p.settings[f[3]]
 		if !ok {

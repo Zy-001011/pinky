@@ -161,11 +161,11 @@ func TestUnlockWindowOpenAndEnd(t *testing.T) {
 		t.Fatal("the window does not hold the PIN")
 	}
 	// Opening again replaces the window, and zeroes the PIN it held.
-	if err := g.OpenUnlockWindow("pixel", 8*time.Hour); err != nil {
+	if err := g.OpenUnlockWindow("pixel", 24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if left := time.Until(unlockUntil(g)); left < 8*time.Hour-time.Minute || left > 8*time.Hour {
-		t.Fatalf("8 hours: %s left", left)
+	if left := time.Until(unlockUntil(g)); left < 24*time.Hour-time.Minute || left > 24*time.Hour {
+		t.Fatalf("24 hours: %s left", left)
 	}
 	if !zeroed(first) {
 		t.Fatal("the replaced window's PIN was not zeroed")
@@ -180,7 +180,7 @@ func TestUnlockWindowOpenAndEnd(t *testing.T) {
 	if err := g.EndUnlockWindow("pixel"); err != nil {
 		t.Fatalf("ending no window: %v", err)
 	}
-	if len(asked) != 2 || asked[0] != time.Hour || asked[1] != 8*time.Hour {
+	if len(asked) != 2 || asked[0] != time.Hour || asked[1] != 24*time.Hour {
 		t.Fatalf("asked for %v", asked)
 	}
 
@@ -488,6 +488,116 @@ func TestUnlockWindowEndsWithAWrongManualUnlock(t *testing.T) {
 	if !zeroed(pin) || !unlockUntil(g).IsZero() {
 		t.Fatal("the window stays")
 	}
+}
+
+// The first unlock after the phone restarts is the person's (#287): the
+// window enters nothing then and stays open, the agent hears why, the task
+// gets one step for it and the unlock card shows. Once the person has
+// unlocked the phone, the window unlocks it again at the next lock.
+func TestUnlockWindowLeavesTheFirstUnlockAfterARestart(t *testing.T) {
+	ctx := context.Background()
+	const restarted = "Did not unlock without asking: the phone has not been unlocked since it restarted, and that first unlock is yours"
+	g, x := windowGateway(t, fakePIN)
+	s, _ := connect(t, g, "Lunch")
+	if err := g.OpenUnlockWindow("pixel", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	pin := windowPIN(g, "pixel")
+	x.setBootLocked(true)
+	lockPhone(t, g, x)
+	res := s.Act(ctx, Call{}, Action{Tool: "launch", App: "Dinely"})
+	mustStatus(t, res, StatusLocked)
+	if !strings.HasPrefix(res.Message, windowRestartNote) {
+		t.Fatalf("message %q", res.Message)
+	}
+	if n := len(x.enteredPINs()); n != 0 {
+		t.Fatalf("entered %d times", n)
+	}
+	if windowPIN(g, "pixel") == nil || zeroed(pin) || unlockUntil(g).IsZero() {
+		t.Fatal("the window ended")
+	}
+	waitNeedKind(t, g, NeedUnlock)
+	steps := windowSteps(g, s)
+	if len(steps) != 1 || steps[0].Status != string(StatusLocked) || steps[0].Text != restarted {
+		t.Fatalf("steps %+v", steps)
+	}
+	// Every way to the lock leaves it to the person, with no step more.
+	mustStatus(t, s.Observe(ctx, ObserveRequest{}), StatusLocked)
+	mustStatus(t, s.Act(ctx, Call{}, Action{Tool: "launch", App: "Dinely"}), StatusLocked)
+	if n := len(x.enteredPINs()); n != 0 || len(windowSteps(g, s)) != 1 {
+		t.Fatalf("again: %d PINs, %d steps", n, len(windowSteps(g, s)))
+	}
+	if !hasNeed(g, NeedUnlock) {
+		t.Fatal("the unlock card went")
+	}
+
+	// The person unlocks the phone on it; locked again, it is the window's.
+	x.setBootLocked(false)
+	x.SetLocked(false)
+	waitUntil(t, "the unlock", func() bool { return !gatewaySeesLocked(g, "pixel") })
+	lockPhone(t, g, x)
+	if hasNeed(g, NeedUnlock) {
+		t.Fatalf("an unlock card: %+v", g.Needs())
+	}
+	mustStatus(t, s.Act(ctx, Call{}, Action{Tool: "launch", App: "Dinely"}), StatusSettled)
+	if got := x.enteredPINs(); len(got) != 1 || got[0] != fakePIN {
+		t.Fatalf("PINs entered: %d, want the window's once", len(got))
+	}
+	if steps := windowSteps(g, s); len(steps) != 2 || !strings.HasPrefix(steps[1].Text, "Unlocked without asking (until ") {
+		t.Fatalf("steps %+v", steps)
+	}
+}
+
+// After a restart a handoff that asks only for the unlock goes to the
+// person, who may unlock the phone from the computer, which ends it.
+func TestUnlockWindowHandoffAfterARestart(t *testing.T) {
+	ctx := context.Background()
+	g, x := windowGateway(t, fakePIN, func(o *Options) {
+		o.PIN = func(context.Context, string) (string, error) { return fakePIN, nil }
+	})
+	s, _ := connect(t, g, "Lunch")
+	if err := g.OpenUnlockWindow("pixel", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	x.setBootLocked(true)
+	lockPhone(t, g, x)
+	done := make(chan *Result, 1)
+	go func() { done <- s.Handoff(ctx, HandoffRequest{Reason: "Please unlock the phone"}) }()
+	waitNeedKind(t, g, NeedHandoff)
+	if n := len(x.enteredPINs()); n != 0 {
+		t.Fatalf("entered %d times", n)
+	}
+	if err := g.Unlock("pixel"); err != nil {
+		t.Fatalf("unlock from the computer: %v", err)
+	}
+	select {
+	case res := <-done:
+		mustStatus(t, res, StatusSettled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handoff did not end with the unlock")
+	}
+	if hasNeed(g, NeedHandoff) || hasNeed(g, NeedUnlock) {
+		t.Fatalf("needs %+v", g.Needs())
+	}
+	if windowPIN(g, "pixel") == nil {
+		t.Fatal("the window ended")
+	}
+}
+
+// A phone that cannot tell whether it was unlocked since it started is
+// unlocked without asking as before.
+func TestUnlockWindowUnlocksWhenThePhoneCannotTell(t *testing.T) {
+	ctx := context.Background()
+	g, x := windowGateway(t, fakePIN)
+	s, _ := connect(t, g, "Lunch")
+	if err := g.OpenUnlockWindow("pixel", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	x.setBootLocked(true)
+	x.setBootErr(errors.New("no answer"))
+	lockPhone(t, g, x)
+	mustStatus(t, s.Act(ctx, Call{}, Action{Tool: "launch", App: "Dinely"}), StatusSettled)
+	mustUnlockedOnce(t, g, x, s)
 }
 
 func TestUnlockWindowRunsOut(t *testing.T) {
@@ -834,4 +944,24 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.b.String()
+}
+
+// TestWindowEnd (#251): the step of an unlock without asking says the date
+// of the window's end only when that is another day than the unlock's, as
+// the end of a 12 or 24 hour window often is.
+func TestWindowEnd(t *testing.T) {
+	start := time.Date(2026, 11, 26, 14, 30, 0, 0, time.Local)
+	for _, c := range []struct {
+		length time.Duration
+		want   string
+	}{
+		{time.Hour, "15:30"},
+		{8 * time.Hour, "22:30"},
+		{12 * time.Hour, "2026-11-27 02:30"},
+		{24 * time.Hour, "2026-11-27 14:30"},
+	} {
+		if got := windowEnd(start, start.Add(c.length)); got != c.want {
+			t.Errorf("%s: %q, want %q", c.length, got, c.want)
+		}
+	}
 }

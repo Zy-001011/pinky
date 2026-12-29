@@ -36,6 +36,7 @@ var ruleNames = map[string]func() string{
 	"App logs":           locales.RuleAppLogs,
 	"Network traffic":    locales.RuleNetworkTraffic,
 	"Agent request":      locales.RuleAgentRequest,
+	"After Stop":         locales.RuleAfterStop,
 
 	"Installing from the computer": locales.RuleInstallFromComputer,
 	"Uninstalling apps":            locales.RuleUninstallApps,
@@ -69,7 +70,7 @@ func joinAnd(s []string) string {
 // becomes "tap “Pay”".
 func imperative(s string) string {
 	for _, v := range [][2]string{
-		{"Long-pressed ", "long-press "}, {"Tapped ", "tap "}, {"Typed ", "type "}, {"Swiped ", "swipe "},
+		{"Long-pressed ", "long-press "}, {"Double-tapped ", "double-tap "}, {"Triple-tapped ", "triple-tap "}, {"Tapped ", "tap "}, {"Typed ", "type "}, {"Swiped ", "swipe "},
 		{"Pressed ", "press "}, {"Opened ", "open "}, {"Zoomed ", "zoom "}, {"Turned ", "turn "},
 		{"Dragged ", "drag "},
 	} {
@@ -94,6 +95,19 @@ func scopeLine(s gateway.Scope) string {
 		return locales.ScopeLineWatchOnly()
 	}
 	return locales.ScopeLineEverything()
+}
+
+// agentGives finds the scope a new agent's card offers: from the gateway's
+// words ("can only watch"), or from the mode itself ("watch_only") on cards
+// written before the words. A scope of chosen apps reports none, since the
+// card does not name the apps.
+func agentGives(words, mode string) (gateway.ScopeMode, bool) {
+	for _, m := range []gateway.ScopeMode{gateway.ScopeEverything, gateway.ScopeReadOnly, gateway.ScopeWatchOnly} {
+		if words == gateway.ScopeWords(m) || mode == string(m) {
+			return m, true
+		}
+	}
+	return "", false
 }
 
 // newAgentNeed reports an agent's first-connection approval.

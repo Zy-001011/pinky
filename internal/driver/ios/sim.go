@@ -221,11 +221,7 @@ func simctlMessage(s string) string {
 		}
 		parts = append(parts, l)
 	}
-	msg := strings.Join(parts, " ")
-	if len(msg) > 400 {
-		msg = msg[:400] + "…"
-	}
-	return msg
+	return clip(strings.Join(parts, " "), 400)
 }
 
 // simEntry is one Simulator device, as simctl lists it.
@@ -351,7 +347,7 @@ const (
 )
 
 // devices returns the iOS Simulators, read again when the device set
-// changed.
+// changed, or with force.
 func (p *SimProvider) devices(ctx context.Context, x xcode, force bool) ([]simEntry, error) {
 	stamp := setStamp(p.deviceSet())
 	p.mu.Lock()
@@ -411,11 +407,16 @@ func (p *SimProvider) typeNames(ctx context.Context, x xcode, devs []simEntry) m
 // online once WebDriverAgent is built for the Mac's Xcode; until then it
 // needs setup, preparing while Pinky builds it.
 func (p *SimProvider) List(ctx context.Context) ([]driver.Info, error) {
+	return p.list(ctx, false)
+}
+
+// list is List, with force asking simctl anew.
+func (p *SimProvider) list(ctx context.Context, force bool) ([]driver.Info, error) {
 	x, err := p.xcodeNow()
 	if err != nil {
 		return nil, nil
 	}
-	devs, err := p.devices(ctx, x, false)
+	devs, err := p.devices(ctx, x, force)
 	if err != nil {
 		return nil, err
 	}
@@ -530,7 +531,10 @@ func (p *SimProvider) retryBuild() {
 // Open implements driver.Provider: it starts WebDriverAgent's test run on
 // the Simulator and connects to it.
 func (p *SimProvider) Open(ctx context.Context, id string) (driver.Device, error) {
-	infos, err := p.List(ctx)
+	// Asked anew: a Simulator that is shutting down writes that to its
+	// device.plist only once it is off, some seconds after its helper ended,
+	// and xcodebuild would boot it again.
+	infos, err := p.list(ctx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -577,7 +581,15 @@ func (p *SimProvider) Open(ctx context.Context, id string) (driver.Device, error
 		case <-octx.Done():
 		}
 	}()
-	d, err := openWDA(octx, info, newWDAURL(run.url(), run.mjpegURL()), goios.DeviceEntry{}, nil)
+	// The Simulator's language is the first of its preferred languages,
+	// which the person may change in its Settings (simLanguages).
+	lang := func(context.Context) (string, error) {
+		if langs := simLanguages(p.deviceSet(), id); len(langs) > 0 {
+			return langs[0], nil
+		}
+		return "", errors.New("the simulator names no language")
+	}
+	d, err := openWDA(octx, info, newWDAURL(run.url(), run.mjpegURL()), goios.DeviceEntry{}, nil, lang)
 	if err != nil {
 		if ended, why := run.exited(); ended {
 			err = why
@@ -586,6 +598,7 @@ func (p *SimProvider) Open(ctx context.Context, id string) (driver.Device, error
 		p.logger().Warn("ios simulator: WebDriverAgent did not start", "udid", id, "err", err)
 		return nil, err
 	}
+	go run.watch()
 	d.log = p.logger()
 	apps := &simApps{p: p, x: x, udid: id}
 	d.appsFn = apps.list

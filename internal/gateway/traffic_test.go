@@ -46,6 +46,7 @@ type routeProvider struct {
 	mu      sync.Mutex
 	setting string
 	routes  int
+	reverse int  // the port that reaches the computer, 0 for none
 	away    bool // the phone cannot be reached
 }
 
@@ -59,8 +60,29 @@ func (p *routeProvider) RouteProxy(_ context.Context, _ string, port int) error 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.setting = "127.0.0.1:" + strconv.Itoa(port)
+	p.reverse = port
 	p.routes++
 	return nil
+}
+
+func (p *routeProvider) KeepProxy(_ context.Context, _ string, port int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reverse = port
+	return nil
+}
+
+// dropReverse is the phone's connection dropping: adb forgets the port.
+func (p *routeProvider) dropReverse() {
+	p.mu.Lock()
+	p.reverse = 0
+	p.mu.Unlock()
+}
+
+func (p *routeProvider) reversed() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reverse
 }
 
 func (p *routeProvider) UnrouteProxy(_ context.Context, _ string, port int, prev string) error {
@@ -72,6 +94,7 @@ func (p *routeProvider) UnrouteProxy(_ context.Context, _ string, port int, prev
 	if p.setting == "127.0.0.1:"+strconv.Itoa(port) {
 		p.setting = prev
 	}
+	p.reverse = 0
 	return nil
 }
 
@@ -81,24 +104,33 @@ func (p *routeProvider) now() string {
 	return p.setting
 }
 
-func freePort(t *testing.T) int {
+// freePorts returns two distinct ports nothing listens on at 127.0.0.1
+// now. Keeping the first open until the second is bound stops Linux from
+// handing out the same ephemeral port twice in a row.
+func freePorts(t *testing.T) (int, int) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
+	defer ln1.Close()
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+	return ln1.Addr().(*net.TCPAddr).Port, ln2.Addr().(*net.TCPAddr).Port
 }
 
 var loopback = netip.MustParseAddr("127.0.0.1")
 
 func trafficOptions(t *testing.T, p driver.Provider, dir string) Options {
+	port, setupPort := freePorts(t)
 	return Options{
 		Providers: []driver.Provider{p}, Policy: testPolicy(t), TrustNewAgents: true, DataDir: dir,
 		ApprovalTimeout: 3 * time.Second, MaxBlock: 2 * time.Second, SettleMax: 200 * time.Millisecond,
 		PollInterval: 5 * time.Millisecond, DiscoverEvery: 20 * time.Millisecond, NoScreenshots: true,
-		TrafficPort: freePort(t), TrafficSetupPort: freePort(t),
+		TrafficPort: port, TrafficSetupPort: setupPort,
 		// The test's servers are on this computer, which the proxy's own
 		// dial refuses.
 		TrafficDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -207,6 +239,11 @@ func TestPhoneTraffic(t *testing.T) {
 	}
 
 	get("POST", "/v1/login?client=ios&access_token=abc", `{"user":"amy","password":"hunter2"}`, "Authorization", "Bearer abcdefghijklmnop")
+	// Ids follow the order requests are kept in, as each one ends, and the
+	// phone can read the login's response and send the next request on a
+	// new connection before the proxy keeps the login: wait for it, so
+	// that the login is #1.
+	waitUntil(t, "the login", func() bool { n, _ := g.cap.store.Len(); return n == 1 })
 	get("GET", "/v1/feed", "")
 	waitUntil(t, "the requests", func() bool { n, _ := g.cap.store.Len(); return n == 2 })
 
@@ -368,6 +405,43 @@ func TestTrafficFirstReadWithBodies(t *testing.T) {
 	mustStatus(t, s.Traffic(ctx, TrafficRequest{}), StatusSettled)
 	if len(g.Needs()) != 0 {
 		t.Fatalf("asked again: %+v", g.Needs())
+	}
+}
+
+// A body in an encoding Pinky cannot decode (br, zstd) is not shown: its
+// compressed bytes would read as noise.
+func TestTrafficUndecodedBody(t *testing.T) {
+	ctx := context.Background()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "br")
+		w.Write([]byte("\x1b\x0f\x00\xf8\x25\xa2\x92\x6a\x6b\x0c\x87\x11\x49\x9e"))
+	}))
+	defer upstream.Close()
+	g, np := newTrafficGateway(t)
+	np.setAddrs(loopback)
+	if err := g.SetTraffic("pixel", true); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := connect(t, g, "Look at requests")
+	var setup TrafficSetup
+	waitUntil(t, "the proxy", func() bool { setup, _ = g.TrafficSetup("pixel"); return len(setup.Proxies) == 1 })
+	resp, err := phoneClient(setup.Proxies[0]).Get(upstream.URL + "/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	waitUntil(t, "the request", func() bool { n, _ := g.cap.store.Len(); return n == 1 })
+	done := make(chan *Result, 1)
+	go func() { done <- s.Traffic(ctx, TrafficRequest{ID: "1", Bodies: true}) }()
+	n := waitNeedKind(t, g, NeedApproval)
+	if err := g.Decide(n.ID, AllowTask, ""); err != nil {
+		t.Fatal(err)
+	}
+	res := <-done
+	if res.Status != StatusSettled || !strings.Contains(res.Log, "Response body:\n(14 B of br-encoded application/json data, not shown)") ||
+		strings.Contains(res.Log, "\x1b") {
+		t.Fatalf("bodies: %q", res.Log)
 	}
 }
 
@@ -564,6 +638,8 @@ func TestTrafficRoute(t *testing.T) {
 	s, _ := connect(t, g, "Look at requests")
 	port := g.trafficPort()
 	waitUntil(t, "the route", func() bool { return rp.now() == "127.0.0.1:"+strconv.Itoa(port) })
+	// The phone's setting changes a moment before Pinky notes the route.
+	waitUntil(t, "the route noted", func() bool { st, _ := g.TrafficSetup("pixel"); return st.Routed })
 	if st, _ := g.TrafficSetup("pixel"); !st.CanRoute || !st.Route || !st.Routed {
 		t.Fatalf("setup %+v", st)
 	}
@@ -587,6 +663,39 @@ func TestTrafficRoute(t *testing.T) {
 	g.Close()
 	if rp.now() != "10.0.0.8:3128" {
 		t.Fatalf("after Close: %q", rp.now())
+	}
+}
+
+// A phone whose connection drops for a moment in a task, or moves from its
+// cable to Wi-Fi, loses the port that leads to Pinky while its proxy still
+// points there: the route is made whole again, and a proxy the person set
+// meanwhile stays.
+func TestTrafficRouteAfterReconnect(t *testing.T) {
+	g, rp := newRouteGateway(t, t.TempDir())
+	defer g.Close()
+	if err := g.SetTraffic("pixel", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetTrafficRoute("pixel", true); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := connect(t, g, "Look at requests")
+	waitUntil(t, "the route", func() bool { st, _ := g.TrafficSetup("pixel"); return st.Routed })
+	port := g.trafficPort()
+	rp.dropReverse()
+	waitUntil(t, "the port back", func() bool { return rp.reversed() == port })
+
+	rp.mu.Lock()
+	rp.setting, rp.reverse = "10.0.0.9:8080", 0
+	rp.mu.Unlock()
+	waitUntil(t, "the port back", func() bool { return rp.reversed() == port })
+	if rp.now() != "10.0.0.9:8080" {
+		t.Fatalf("the person's own proxy was overwritten: %q", rp.now())
+	}
+	mustStatus(t, s.Release(context.Background(), ReleaseRequest{Outcome: "done"}), StatusSettled)
+	waitUntil(t, "the port gone", func() bool { return rp.reversed() == 0 })
+	if rp.now() != "10.0.0.9:8080" {
+		t.Fatalf("the person's own proxy was overwritten after the task: %q", rp.now())
 	}
 }
 

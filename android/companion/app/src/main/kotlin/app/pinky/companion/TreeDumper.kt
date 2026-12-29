@@ -52,6 +52,8 @@ class TreeDumper(private val service: PinkyAccessibilityService) {
             j.field("height", metrics.heightPixels)
             j.field("density_dpi", metrics.densityDpi)
             j.field("rotation", display.rotation * 90)
+            // Off or dozing (an always-on clock): its apps draw nothing.
+            j.flag("off", display.state in OFF)
         }
         j.endObject()
         // The phone's keyguard, which covers the main display only.
@@ -209,6 +211,10 @@ class TreeDumper(private val service: PinkyAccessibilityService) {
         roleDescription(n)?.let { j.fieldIfNotEmpty("role", it) }
         n.getBoundsInScreen(st.rect)
         j.rect("bounds", st.rect.left, st.rect.top, st.rect.right, st.rect.bottom)
+        // What the app draws over what (GitHub issue #267): a row of a list
+        // keeps its whole bounds under the app's own bottom bar.
+        val order = n.drawingOrder
+        if (order != 0) j.field("drawing_order", order)
         j.flag("clickable", n.isClickable)
         j.flag("long_clickable", n.isLongClickable)
         j.flag("checkable", n.isCheckable)
@@ -261,6 +267,9 @@ class TreeDumper(private val service: PinkyAccessibilityService) {
     companion object {
         private const val MAX_DEPTH = 256
         private const val MAX_REGION_RECTS = 32
+
+        // The states of a display that shows no app.
+        private val OFF = setOf(Display.STATE_OFF, Display.STATE_DOZE, Display.STATE_DOZE_SUSPEND)
 
         // Set by AccessibilityNodeInfoCompat.setRoleDescription and Compose.
         private const val ROLE_DESCRIPTION_KEY = "AccessibilityNodeInfo.roleDescription"

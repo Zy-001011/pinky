@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"image/png"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/DIYgod/pinky/internal/demo"
 	"github.com/DIYgod/pinky/internal/gateway"
-	"github.com/DIYgod/pinky/internal/video"
 	"github.com/DIYgod/pinky/ui/demogw"
 )
 
@@ -164,15 +162,15 @@ func TestGatewayLunch(t *testing.T) {
 	// The first connection asks.
 	ga.waitFor(t, "the New agent approval", func() bool { _, ok := ga.need(newAgentNeed); return ok })
 	tt.Frame()
-	for _, want := range []string{"Let Claude Code use your phones?", "First connection", "Let Claude Code", "All apps except blocked ones", "Approve"} {
+	for _, want := range []string{"Let Claude Code use your phones?", "First connection", "Let Claude Code", "All apps except blocked ones", "Allow"} {
 		if !hasText(tt, want) {
 			t.Errorf("no %q in %q", want, tt.Texts())
 		}
 	}
-	if hasText(tt, "Allowing gives it") {
+	if hasText(tt, "If allowed, it") {
 		t.Errorf("the scope sentence shows next to the scope picker: %q", tt.Texts())
 	}
-	if err := tt.Click("Approve"); err != nil {
+	if err := tt.Click("Allow"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -219,6 +217,7 @@ func TestGatewayLunch(t *testing.T) {
 	}
 	ga.waitFor(t, "the payment approval again", func() (ok bool) { pay, ok = ga.need(isPayment); return })
 	tt.Frame()
+	tt.Advance(pastGuard)
 	if err := tt.Click("Allow"); err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +312,7 @@ func TestGatewayAgentScope(t *testing.T) {
 	if !hasText(tt, "Only the apps I choose") {
 		t.Fatalf("no scope picker: %q", tt.Texts())
 	}
-	if err := tt.Click("Approve"); err != nil {
+	if err := tt.Click("Allow"); err != nil {
 		t.Fatal(err)
 	}
 	ga.waitFor(t, "the agent to connect", func() bool {
@@ -459,7 +458,7 @@ func TestGatewayAgentAppsPicker(t *testing.T) {
 	ga.agents.find[n.ID] = ""
 	frames()
 
-	click("Approve")
+	click("Allow")
 	want := gateway.Scope{Mode: gateway.ScopeApps, Apps: []string{"Dinely", "Chatter", "Calendar"}}
 	ga.waitFor(t, "the answer", func() bool {
 		rec.mu.Lock()
@@ -516,7 +515,7 @@ func TestGatewayAgentAppsWait(t *testing.T) {
 // asks again gets another: what the person chose on the first goes to it.
 // A card the person answered is forgotten.
 func TestGatewayAgentCardKeepsChoice(t *testing.T) {
-	ga := newGatewayApp(t, false, func(o *demogw.Options) { o.ApprovalTimeout = time.Second })
+	ga := newGatewayApp(t, false, func(o *demogw.Options) { o.ApprovalTimeout, o.NewAgentTimeout = time.Second, time.Second })
 	n := firstConnection(t, ga, "Dinely")
 	pickerApps(ga)
 	tt := mg.NewTester(ga.view, 1280, 820)
@@ -539,6 +538,7 @@ func TestGatewayAgentCardKeepsChoice(t *testing.T) {
 	if ga.agents.choice[again.ID] != string(gateway.ScopeApps) || ga.agents.apps[again.ID] != "Dinely, Notes" || !hasText(tt, "2 apps chosen") {
 		t.Fatalf("the second card: choice %q, chosen %q: %q", ga.agents.choice[again.ID], ga.agents.apps[again.ID], tt.Texts())
 	}
+	tt.Advance(pastGuard)
 	if err := tt.Click("Deny"); err != nil {
 		t.Fatal(err)
 	}
@@ -924,55 +924,43 @@ func TestGatewayScreenshots(t *testing.T) {
 // does not build it, and a still phone sends nothing else that would, so
 // "Connecting…" stayed over the live picture.
 func TestMirrorFirstPicture(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("needs the ffmpeg command")
-	}
-	if err := video.Load(); err != nil {
-		t.Skip(err)
-	}
-	w, err := demogw.New(demogw.Options{Video: true, TrustNewAgents: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ga := &gwApp{w: w}
-	ga.app = newApp(w.Gateway, Options{NoTray: true, Shortcut: "-"})
-	testHooks(t, ga.app)
-	ga.app.postHook = func(fn func()) {
-		ga.mu.Lock()
-		ga.q = append(ga.q, fn)
-		ga.mu.Unlock()
-	}
-	t.Cleanup(func() {
-		ga.closeMirrors()
-		ga.app.end()
-		w.Gateway.Close()
-	})
-	ga.waitFor(t, "the phones", func() bool { return ga.device(pixel).Status == gateway.DeviceIdle })
-	ga.selectPhone(pixel)
-	tt := mg.NewTester(ga.view, 1280, 820)
-	ga.waitFor(t, "the stream", func() bool {
-		tt.Frame()
-		m := ga.mirrors[pixel]
-		return m != nil && m.state == "playing"
-	})
+	// The stream hands over nothing before send: on a slow computer the
+	// first picture was there before the test looked.
+	ta, tt, m, send := gatedMirror(t, recordTestStream(t, "testsrc2", 1))
+	tt.Frame()
 	if !hasText(tt, "Connecting…") {
 		t.Fatalf("no Connecting before the first picture: %q", tt.Texts())
 	}
-	m := ga.mirrors[pixel]
-	for i := 0; m.bitmap == nil; i++ {
+	if !m.asleep.Load() {
+		t.Fatal("the mirror still paints without a picture")
+	}
+	posted := func() int {
+		ta.mu.Lock()
+		defer ta.mu.Unlock()
+		return len(ta.q)
+	}
+	ta.sync()
+	send()
+	// The picture wakes the mirror, which builds the view before a paint
+	// has taken the picture: that build still says Connecting.
+	for i := 0; posted() == 0; i++ {
 		if i > 400 {
 			t.Fatalf("no picture: %+v", m.player.Stats())
 		}
 		time.Sleep(25 * time.Millisecond)
-		tt.Frame() // paints, and takes the picture once there is one
 	}
-	ga.mu.Lock()
-	posted := len(ga.q)
-	ga.mu.Unlock()
-	if posted == 0 {
+	ta.sync()
+	if m.bitmap != nil {
+		t.Fatal("the picture was taken without a paint")
+	}
+	tt.Frame() // paints, and takes the picture
+	if m.bitmap == nil {
+		t.Fatalf("the paint took no picture: %+v", m.player.Stats())
+	}
+	if posted() == 0 {
 		t.Fatal("the first picture did not ask for the view to be built again")
 	}
-	ga.sync()
+	ta.sync()
 	tt.Frame()
 	if hasText(tt, "Connecting…") {
 		t.Errorf("Connecting… over the live picture: %q", tt.Texts())

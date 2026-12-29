@@ -70,7 +70,13 @@ type Options struct {
 	// BackgroundTouch sends the person's finger on the floating window to
 	// the background display the task works on.
 	BackgroundTouch func(ctx context.Context, a driver.TouchAction, p screen.Point) error
-	Log             *slog.Logger
+	// Agents offers the MCP tools over HTTP to agents on the phone itself,
+	// such as Claude Code in Termux, while the person has them on
+	// (agents.go). AgentsAddr is where they connect, a loopback address;
+	// empty is DefaultAgentsAddr.
+	Agents     bool
+	AgentsAddr string
+	Log        *slog.Logger
 }
 
 // Core is Pinky on the phone.
@@ -101,6 +107,10 @@ type Core struct {
 	sc        *schedule.Scheduler
 	notices   []Notice
 	noticeSeq int64
+
+	// local serves agents on the phone (agents.go); nil without
+	// Options.Agents.
+	local *localAgents
 }
 
 // Errors of the control commands.
@@ -153,6 +163,16 @@ func New(o Options) (*Core, error) {
 		cancel()
 		g.Close()
 		return nil, err
+	}
+	if o.Agents {
+		a, err := newLocalAgents(c, o.DataDir, o.AgentsAddr)
+		if err != nil {
+			cancel()
+			c.sc.Close()
+			g.Close()
+			return nil, err
+		}
+		c.local = a
 	}
 	popt := o.Pilot
 	popt.Server, popt.Version, popt.Notify = c.MCP, o.Version, c.changed
@@ -207,6 +227,9 @@ func New(o Options) (*Core, error) {
 
 // Close stops the task and the gateway.
 func (c *Core) Close() {
+	if c.local != nil {
+		c.local.close()
+	}
 	c.cancel()
 	c.sc.Close()
 	c.pilot.Close()
@@ -271,9 +294,10 @@ type StartRequest struct {
 	// What the person gave with the task besides its words (pilot.Extra):
 	// a question about the screen the phone shows as it starts (Pinky's
 	// floating entry), and what they shared into Pinky from another app.
-	Screen bool         `json:"screen,omitempty"`
-	Shared string       `json:"shared,omitempty"`
-	Images []StartImage `json:"images,omitempty"`
+	Screen    bool         `json:"screen,omitempty"`
+	Shared    string       `json:"shared,omitempty"`
+	SharedCut bool         `json:"shared_cut,omitempty"` // shared is only the beginning of it
+	Images    []StartImage `json:"images,omitempty"`
 	// NoMemory leaves the person's notes out of the task (pilot.Config).
 	NoMemory bool `json:"no_memory"`
 }
@@ -287,7 +311,7 @@ type StartImage struct {
 }
 
 func (r StartRequest) extra() pilot.Extra {
-	x := pilot.Extra{Screen: r.Screen, Shared: r.Shared}
+	x := pilot.Extra{Screen: r.Screen, Shared: r.Shared, SharedCut: r.SharedCut}
 	for _, im := range r.Images {
 		x.Images = append(x.Images, pilot.Image{Data: im.Data, MIME: im.MIME})
 	}

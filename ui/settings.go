@@ -404,11 +404,14 @@ func (a *app) settingsPhones(c *mg.Context) {
 			// Each phone is a group: its name and state, then what can be
 			// set for it, then Checkup and Remove at its foot.
 			group(c.Key(d.Info.ID)).Label(d.Info.Name).Children(func() {
-				if foundOnWiFi(d) {
-					// Found on Wi-Fi: nothing to set until the person says
-					// it is theirs (wifi.go).
+				if waitsForUse(d) {
+					// Found on Wi-Fi, or new: nothing to set until the
+					// person says it is theirs (wifi.go).
 					groupRow(c, mg.Row(c).Gap(sp4).AlignItems(mg.Center), true).Children(func() {
 						line := locales.SettingsPhonesFound()
+						if newPhone(d) {
+							line = locales.SettingsPhonesNew()
+						}
 						if l := foundLine(d); l != "" {
 							line = l + " · " + line
 						}
@@ -488,6 +491,11 @@ func (a *app) settingsPhones(c *mg.Context) {
 		}
 		if keepAwake {
 			a.awayKeepAwakeRow(c)
+		}
+	})
+	group(c).Children(func() {
+		if a.toggleRow(c, "auto-add", locales.SettingsPhonesAutoAdd(), locales.SettingsPhonesAutoAddDesc(), true, &a.settings.AutoAddPhones) {
+			a.applyAutoAdd(a.settings.AutoAddPhones)
 		}
 	})
 	a.webMirrorSettings(c)
@@ -570,6 +578,7 @@ type agentsState struct {
 	done    map[string]bool     // the first-connection needs the person answered
 	left    map[string]leftCard // by agent, its card that went unanswered, for its next one
 	sorted  appsSorted          // the phones' apps in the order the list shows them
+	rm      agentRemoval        // Remove (removeagent.go)
 }
 
 func (s *agentsState) load(a *app) {
@@ -783,6 +792,9 @@ func (a *app) settingsAgents(c *mg.Context) {
 							}
 						}
 					}
+					if r.known && r.state != "waiting" {
+						a.removeAgentButton(c, r.name)
+					}
 				})
 				if st.editing == r.name && canScope {
 					mg.Column(c).Gap(8).Padding(0, 0, 0, 44).Children(func() {
@@ -809,6 +821,7 @@ func (a *app) settingsAgents(c *mg.Context) {
 			})
 		}
 	})
+	a.removeAgentDialog(c)
 	if !canList {
 		mg.Text(c, locales.SettingsAgentsUnlisted()).FontSize(fsCaption).TextColor(p.ink3)
 	}

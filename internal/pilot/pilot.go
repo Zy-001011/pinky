@@ -28,6 +28,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/DIYgod/pinky/internal/gateway"
 	"github.com/DIYgod/pinky/internal/mcp"
 	"github.com/DIYgod/pinky/internal/screen"
 	"github.com/DIYgod/pinky/internal/secret"
@@ -248,6 +249,9 @@ type Step struct {
 	// From is, for a message, the agent that sent it; empty for the
 	// person's (Message.From).
 	From string
+	// Quoted is, for a message, how many passages of Pinky's reply it
+	// quoted (Message.Quotes). The passages stay out of the log.
+	Quoted int
 }
 
 // maxLog is how many steps Status.Log keeps.
@@ -279,6 +283,12 @@ type Message struct {
 	// From is the agent that handed Pinky the task when it sent the
 	// message (Runner.SteerFor); empty for the person.
 	From string
+	// Quotes are the passages of Pinky's reply the person quoted to
+	// continue the task (ContinueQuoting), in the order they quoted them:
+	// what Text is about. Text may be empty when they wrote nothing else.
+	// The passages are Pinky's own words, which may hold text from the
+	// phone's screen, never the person's: a said note cannot quote them.
+	Quotes []string
 }
 
 // Errors of Start.
@@ -410,7 +420,7 @@ func (r *Runner) start(cfg Config, req Request) (*run, error) {
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
 	now := time.Now()
-	ru := &run{r: r, cancel: cancel, req: req, read: map[string]bool{}, changed: make(chan struct{}),
+	ru := &run{r: r, cancel: cancel, req: req, owner: req.Agent.Owner, read: map[string]bool{}, changed: make(chan struct{}),
 		st: Status{Device: req.Device, Task: task, Config: cfg, Started: now, Resumed: now, ID: newID(), By: req.Agent.Name, Scheduled: req.Scheduled}}
 	_, ru.st.Priced = priceOf(cfg)
 	r.runs[req.Device] = ru
@@ -474,7 +484,7 @@ func (ru *run) steer(text, from string) (Message, error) {
 		ru.mu.Unlock()
 		return Message{}, ErrNotRunning
 	}
-	m := ru.addLocked(text, from)
+	m := ru.addLocked(text, from, nil)
 	ru.mu.Unlock()
 	ru.r.notify()
 	return m, nil
@@ -538,9 +548,18 @@ func (r *Runner) pending(device, id string, f func(p []Message, i int) []Message
 // and limits; Status's steps, cost and time keep counting the whole task.
 // The API key is asked for again, as at Start.
 func (r *Runner) Continue(device, text string) error {
-	text = strings.TrimSpace(text)
+	return r.ContinueQuoting(device, text, nil)
+}
+
+// ContinueQuoting continues the task on a phone as Continue does, with
+// passages of Pinky's reply that the person quoted (Message.Quotes): the
+// model reads them inside the person's message as what it is about, never
+// as the person's words. text may be empty when they quoted something and
+// wrote nothing else; empty passages count as none.
+func (r *Runner) ContinueQuoting(device, text string, quotes []string) error {
+	text, quotes = strings.TrimSpace(text), cleanQuotes(quotes)
 	r.mu.Lock()
-	if err := r.continueLocked(device, text); err != nil {
+	if err := r.continueLocked(device, text, quotes); err != nil {
 		r.mu.Unlock()
 		return err
 	}
@@ -549,7 +568,19 @@ func (r *Runner) Continue(device, text string) error {
 	return nil
 }
 
-func (r *Runner) continueLocked(device, text string) error {
+// cleanQuotes trims the passages the person quoted and leaves out the
+// empty ones: nil when none is left.
+func cleanQuotes(quotes []string) []string {
+	var out []string
+	for _, q := range quotes {
+		if q = strings.TrimSpace(q); q != "" {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+func (r *Runner) continueLocked(device, text string, quotes []string) error {
 	if r.closed {
 		return ErrClosed
 	}
@@ -557,13 +588,14 @@ func (r *Runner) continueLocked(device, text string) error {
 	if ru == nil {
 		return ErrCannotContinue
 	}
-	return r.continueRunLocked(ru, text, "")
+	return r.continueRunLocked(ru, text, gateway.AgentInfo{}, quotes)
 }
 
 // continueRunLocked continues ru, the last task on its phone (Continue),
-// with a message from the person or from the agent that handed Pinky the
-// task (Message.From). The caller holds r.mu.
-func (r *Runner) continueRunLocked(ru *run, text, from string) error {
+// with a message from the person, with the passages of Pinky's reply they
+// quoted, or from the agent that handed Pinky the task (Message.From);
+// agent is zero for the person. The caller holds r.mu.
+func (r *Runner) continueRunLocked(ru *run, text string, agent gateway.AgentInfo, quotes []string) error {
 	ru.mu.Lock()
 	switch {
 	case ru.st.Running():
@@ -572,12 +604,17 @@ func (r *Runner) continueRunLocked(ru *run, text, from string) error {
 	case !ru.st.Continuable:
 		ru.mu.Unlock()
 		return ErrCannotContinue
-	case text == "" && len(ru.st.Pending) == 0:
+	case text == "" && len(quotes) == 0 && len(ru.st.Pending) == 0:
 		ru.mu.Unlock()
 		return ErrEmpty
 	}
-	if text != "" {
-		ru.addLocked(text, from)
+	if text != "" || len(quotes) > 0 {
+		ru.addLocked(text, agent.Name, quotes)
+	}
+	// The stretch is the person's own doing, or its agent's session's.
+	ru.byPerson = agent.Name == ""
+	if !ru.byPerson {
+		ru.owner = agent.Owner
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
 	now := time.Now()
@@ -630,7 +667,7 @@ func (r *Runner) Memories() *Memories { return r.opt.Memories }
 // Keep keeps the i-th note the task on a phone suggested.
 func (r *Runner) Keep(device string, i int) error {
 	return r.decide(device, i, func(s *Suggestion) error {
-		m, err := r.opt.Memories.Add(s.Kind, s.Text, s.App)
+		m, err := r.opt.Memories.add(s.Kind, s.Text, screen.App{Name: s.App, ID: s.AppID})
 		if err != nil {
 			return err
 		}
@@ -725,24 +762,29 @@ type run struct {
 	base Status
 	seq  int             // numbers the person's messages
 	read map[string]bool // the messages the model has read, by id
-	// said are the words of the messages the model has read: with the
-	// task, what a said note may quote.
+	// said are the words the person wrote in the messages the model has
+	// read, without the passages they quoted: with the task, what a said
+	// note may quote.
 	said []string
 
 	// The conversation, kept after the task ends for Continue; carry are
 	// the answers to the calls of the model's last turn that never ran,
-	// for its next request, and carryGuide the guides that were to follow
-	// them.
+	// for its next request, and carryGuide the guides and notes that were
+	// to follow them.
 	m          model
 	tools      []tool
 	carry      []result
 	carryGuide string
 
-	// Of the work goroutine alone, which one stretch at a time runs: the
-	// app of the last screen, and the guides the task has had, in any of
-	// its stretches.
+	// Of the work goroutine alone, which one stretch at a time runs, for
+	// all of the task's stretches: the app of the last screen, the latest
+	// apps it showed with their ids (noteApp), the guides it has had, and
+	// the person's notes that still wait for the first screen of their
+	// app (notesFor).
 	app    screen.App
+	seen   []screen.App
 	guided map[string]bool
+	later  []Memory
 
 	// cancelled is set when the agent that handed Pinky the task
 	// cancelled it: it ends as Cancelled, released as cancelled.
@@ -751,6 +793,11 @@ type run struct {
 	changed chan struct{}
 	// note is what the model wrote before its next call (Step.Note).
 	note string
+	// owner is the MCP session that handed Pinky the task, or carried it on
+	// last (gateway.AgentInfo.Owner); byPerson says that the person
+	// continued it since (gateway.AgentInfo.PersonContinued).
+	owner    *gateway.Session
+	byPerson bool
 	// attended is what the model is told when the person continues a
 	// scheduled task that nobody watched (attendLocked).
 	attended string
@@ -776,9 +823,9 @@ func (ru *run) stop() {
 
 // addLocked adds a message from the person to those the model has not
 // read. The caller holds ru.mu.
-func (ru *run) addLocked(text, from string) Message {
+func (ru *run) addLocked(text, from string, quotes []string) Message {
 	ru.seq++
-	m := Message{ID: fmt.Sprintf("m%d", ru.seq), Text: text, At: time.Now(), From: from}
+	m := Message{ID: fmt.Sprintf("m%d", ru.seq), Text: text, At: time.Now(), From: from, Quotes: quotes}
 	ru.st.Pending = append(slices.Clone(ru.st.Pending), m)
 	ru.changedLocked()
 	return m
@@ -792,9 +839,10 @@ func (ru *run) takePending() []Message {
 	ru.st.Pending = nil
 	for _, m := range msgs {
 		ru.read[m.ID] = true
-		if m.From == "" {
+		if m.From == "" && m.Text != "" {
 			// The person's own words, which a said note may quote; an
-			// agent's message is not.
+			// agent's message is not, nor are the passages of Pinky's
+			// reply they quoted (Message.Quotes).
 			ru.said = append(ru.said, m.Text)
 		}
 	}
@@ -807,7 +855,7 @@ func (ru *run) takePending() []Message {
 		if m.From != "" {
 			_ = ru.r.opt.Server.AgentSaid(device, m.From, m.Text)
 		} else {
-			_ = ru.r.opt.Server.PersonSaid(device, m.Text)
+			_ = ru.r.opt.Server.PersonSaidQuoting(device, m.Text, m.Quotes)
 		}
 	}
 	ru.logMessages(msgs)
@@ -849,7 +897,7 @@ var leftOut = map[string]bool{
 	"phone_files": true, "phone_logs": true,
 	// Pinky's own agent hands no task to itself.
 	"phone_task_run": true, "phone_task_status": true, "phone_task_wait": true, "phone_task_cancel": true,
-	"phone_task_list": true, "phone_task_steer": true,
+	"phone_task_list": true, "phone_task_steer": true, "phone_task_export": true,
 }
 
 // waits are the tools that wait for the person: their time does not count
@@ -862,6 +910,7 @@ func (ru *run) work(ctx context.Context) (End, string) {
 	cfg, device, task, taskID, m, sch := ru.st.Config, ru.st.Device, ru.st.Task, ru.st.TaskID, ru.m, ru.st.Scheduled
 	attended := ru.attended
 	ru.attended = ""
+	owner, byPerson := ru.owner, ru.byPerson
 	ru.mu.Unlock()
 	key, err := ru.r.opt.Key(ctx, cfg.KeyName())
 	if cfg.KeyOptional() && (errors.Is(err, secret.ErrNotFound) || err == nil) {
@@ -910,7 +959,7 @@ func (ru *run) work(ctx context.Context) (End, string) {
 			// that keeps it off the phone.
 			connect = func(ctx context.Context, t sdk.Transport) error {
 				agent := ru.req.Agent
-				agent.Unattended = unattended
+				agent.Unattended, agent.Owner, agent.PersonContinued = unattended, owner, byPerson
 				return ru.r.opt.Server.ConnectFor(ctx, t, agent, taskID)
 			}
 		}
@@ -995,13 +1044,22 @@ func (ru *run) work(ctx context.Context) (End, string) {
 		}
 	}
 	switch {
-	case ctx.Err() != nil || res.status == "stopped":
+	case ctx.Err() != nil:
 		return ru.stoppedEnd()
+	case res.status == "stopped":
+		end, why := ru.stoppedEnd()
+		if ru.req.Agent.Name != "" {
+			// A Stop the person has not allowed the agent back from: the
+			// agent learns when it may ask again.
+			why = res.message()
+		}
+		return end, why
 	case res.isError:
 		return Error, res.message()
 	case res.status == "approval_denied":
-		// An agent's first connection the person did not allow.
-		return Error, res.message()
+		// An agent's first connection, or its return after a Stop, that
+		// the person did not allow.
+		return Error, res.denial()
 	}
 	if taskID == "" {
 		taskID = ru.r.opt.Server.TaskOf(device, ru.req.Agent.Name)
@@ -1017,12 +1075,17 @@ func (ru *run) work(ctx context.Context) (End, string) {
 		ru.mu.Lock()
 		ru.m, ru.tools = m, tools
 		ru.mu.Unlock()
-		// The notes go once, in the task's first message: a continued
-		// task has them in its conversation already.
+		// The notes are those the person keeps as the task starts, and go
+		// once: those about an app with its first screen (notesFor), the
+		// others in the first message. A continued task has them in its
+		// conversation already.
 		var kept string
 		if memory {
-			kept = notes(ru.r.opt.Memories.List())
+			var first []Memory
+			first, ru.later = splitNotes(ru.r.opt.Memories.List())
+			kept = notes(first)
 		}
+		waiting := len(ru.later) > 0
 		text = firstMessage(task, device, res.text, time.Now().In(zone(sch)), kept, ru.guideFor(res.text))
 		if extra := scheduledMessage(sch); extra != "" {
 			text = strings.Replace(text, "</task>\n\n", "</task>\n\n"+extra, 1)
@@ -1030,7 +1093,7 @@ func (ru *run) work(ctx context.Context) (End, string) {
 		text += ru.req.Extra.prompt()
 		if ru.req.Agent.Name != "" {
 			text += "\n\n" + fromAgent(ru.req.Agent.Name)
-			if kept != "" {
+			if kept != "" || waiting {
 				text += "\n\n" + agentNotes
 			}
 		}
@@ -1039,8 +1102,8 @@ func (ru *run) work(ctx context.Context) (End, string) {
 		}
 	} else {
 		m.setKey(key)
-		// Guides the last stretch had no request left to send, then the
-		// guide of the screen now, if the task has not had it.
+		// Guides and notes the last stretch had no request left to send,
+		// then those of the screen now, if the task has not had them.
 		ru.mu.Lock()
 		carried := ru.carryGuide
 		ru.carryGuide = ""
@@ -1065,11 +1128,11 @@ func (ru *run) loop(ctx context.Context, cs *sdk.ClientSession, m model, tools [
 	// rest are the calls of the model's last turn without an answer: when
 	// the task ends before they run, they get one with the next request.
 	var rest []call
-	// guide are the guides of the screens of the last turn, which go
-	// after their results as Pinky's own text: not a tool's result, so
-	// they stay when old results are cleared. A guide is marked sent as
-	// it is found: one the stretch had no request left for goes with the
-	// next stretch's first.
+	// guide are the guides and notes of the screens of the last turn
+	// (guideFor), which go after their results as Pinky's own text: not a
+	// tool's result, so they stay when old results are cleared. They are
+	// marked sent as they are found: those the stretch had no request left
+	// for go with the next stretch's first.
 	var guide []string
 	defer func() {
 		carry := append([]result(nil), results...)
@@ -1094,10 +1157,10 @@ func (ru *run) loop(ctx context.Context, cs *sdk.ClientSession, m model, tools [
 		mctx, mcancel := ru.budget(ctx)
 		t, err := m.send(mctx, results, text)
 		mcancel()
-		results, text = nil, ""
-		if err == nil {
-			guide = nil
-		}
+		// The results and the text, with the guides and notes in it, are in
+		// the conversation now even when the request failed: a continued
+		// task's next request adds to it.
+		results, text, guide = nil, "", nil
 		if t != nil {
 			ru.count(t.usage, cfg)
 		}
@@ -1127,14 +1190,20 @@ func (ru *run) loop(ctx context.Context, cs *sdk.ClientSession, m model, tools [
 			text = nudge
 			continue
 		}
+		dropped := false
 		for i, c := range t.calls {
 			rest = t.calls[i:]
 			switch {
-			case c.name == finishName:
-				return ru.finish(ctx, cs, c)
+			case dropped:
+				// The model chose it before it knew.
+				results = append(results, result{id: c.id, text: "error: not_run\nThe phone went offline during an earlier call, " +
+					"so Pinky did not run this one. Read that call's result first.", isError: true})
+				continue
 			case c.bad != "":
 				results = append(results, result{id: c.id, text: "error: invalid_argument\n" + c.bad, isError: true})
 				continue
+			case c.name == finishName:
+				return ru.finish(ctx, cs, c)
 			case leftOut[c.name] || !has(tools, c.name):
 				results = append(results, result{id: c.id, text: "error: unknown_tool\nThere is no tool " + c.name + ".", isError: true})
 				continue
@@ -1154,6 +1223,7 @@ func (ru *run) loop(ctx context.Context, cs *sdk.ClientSession, m model, tools [
 				return ru.stoppedEnd()
 			}
 			results = append(results, result{id: c.id, text: res.text, images: res.images, isError: res.isError})
+			dropped = res.dropped
 			if g := ru.guideFor(res.text); g != "" {
 				guide = append(guide, g)
 			}
@@ -1268,6 +1338,7 @@ type phoneResult struct {
 	isError    bool
 	status     string // settled, approval_pending, …, or the error's code
 	approvalID string
+	dropped    bool // the phone was offline, and call waited for it
 }
 
 // message is what a result says after its status line.
@@ -1278,6 +1349,18 @@ func (p phoneResult) message() string {
 		return line
 	}
 	return p.status
+}
+
+// denial is what an approval_denied result says, with the person's note
+// after it, which has a line of its own before the message.
+func (p phoneResult) denial() string {
+	_, rest, _ := strings.Cut(p.text, "\n")
+	note, msg, ok := strings.Cut(rest, "\n")
+	if !ok || !strings.HasPrefix(note, "note: ") {
+		return p.message()
+	}
+	msg, _, _ = strings.Cut(msg, "\n")
+	return msg + " (" + note + ")"
 }
 
 // call calls a tool, waiting on by itself while the person decides on an
@@ -1304,6 +1387,20 @@ func (ru *run) call(ctx context.Context, cs *sdk.ClientSession, name string, arg
 			return phoneResult{text: "error: internal\n" + err.Error(), isError: true, status: "internal"}
 		}
 		p := parse(res)
+		if p.status == string(gateway.ErrDeviceOffline) && name != "phone_connect" {
+			// A phone on Wi-Fi may drop off for a moment. The model cannot
+			// wait, only call again and again, and soon gives up.
+			p.dropped = true
+			back, step := ru.r.opt.Server.WaitBack(ctx, ru.req.Device)
+			switch {
+			case back:
+				p.text += "\nPinky waited, and the phone is back. Look at the screen, then go on."
+			case step:
+				p.text += "\nPinky waited, and the phone is connected again, but waits for the person to do a step first. Look at the screen: the result says which step. Then ask for it with phone_handoff."
+			default:
+				p.text += "\nPinky waited, but the phone did not come back. End the task with finish: say what you did and that the phone went offline."
+			}
+		}
 		if p.status != "approval_pending" {
 			return p
 		}

@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -178,6 +180,49 @@ func TestCheckFallsBackToResponses(t *testing.T) {
 	}
 	if got := f.paths(); len(got) != 5 || got[3] != "/v1/chat/completions" {
 		t.Fatalf("requests: %v", got)
+	}
+}
+
+// OpenAI's newer models write their prompt cache by themselves and charge
+// more for those tokens than for other input: both APIs count them apart,
+// at their own price.
+func TestOpenAICacheWrites(t *testing.T) {
+	const chatCall = `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function",` +
+		`"function":{"name":"ready","arguments":"{\"word\":\"ready\"}"}}]},"finish_reason":"tool_calls"}],` +
+		`"usage":{"prompt_tokens":10000,"prompt_tokens_details":{"cached_tokens":8000,"cache_write_tokens":1900},"completion_tokens":50}}`
+	const respCall = `{"status":"completed","output":[{"type":"function_call","call_id":"c1","name":"ready","arguments":"{\"word\":\"ready\"}"}],` +
+		`"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000,"cache_write_tokens":1900,` +
+		`"cache_write_tokens_details":{"ttl_30m_tokens":1900,"ttl_12h_tokens":0}},"output_tokens":50}}`
+	f := newFakeOpenAI(t,
+		func(map[string]any) (int, string) { return 200, chatCall },
+		func(map[string]any) (int, string) { return 200, respCall })
+	for _, c := range []struct {
+		model, path string
+		cost        float64 // in millionths of a dollar
+	}{
+		{"gpt-5.6-terra", "/chat/completions", 100*2 + 8000*0.20 + 1900*2.50 + 50*12},
+		{"gpt-6.1-sol", "/responses", 100*2 + 8000*0.10 + 1900*2.50 + 50*10},
+	} {
+		cfg := Config{Service: OpenAI, Model: c.model, BaseURL: f.srv.URL}
+		apis := OpenAPIs("")
+		if c.path == "/responses" {
+			apis.setResponses(cfg.Normalize())
+		}
+		r := New(Options{HTTPClient: f.srv.Client(), APIs: apis, Usage: OpenUsage("")})
+		if res := r.CheckWith(context.Background(), cfg, "k"); !res.OK {
+			t.Fatalf("%s: %+v", c.model, res)
+		}
+		if got := f.paths(); got[len(got)-1] != c.path {
+			t.Fatalf("%s: requests %v", c.model, got)
+		}
+		rows := r.Usage("")
+		r.Close()
+		if len(rows) != 1 || rows[0].Input != 100 || rows[0].CacheRead != 8000 || rows[0].CacheWrite != 1900 || rows[0].Output != 50 {
+			t.Errorf("%s: usage %+v", c.model, rows)
+		}
+		if len(rows) == 1 && (rows[0].Tokens() != 10_050 || math.Abs(rows[0].Cost*1e6-c.cost) > 1e-6) {
+			t.Errorf("%s: %d tokens cost %v millionths, want 10050 and %v", c.model, rows[0].Tokens(), rows[0].Cost*1e6, c.cost)
+		}
 	}
 }
 
@@ -449,5 +494,70 @@ func TestChatFirstFallback(t *testing.T) {
 	}
 	if got := f.paths(); len(got) != 1 {
 		t.Fatalf("requests: %v", got)
+	}
+}
+
+func TestResponsesClearOldByBytes(t *testing.T) {
+	shot := make([]byte, 300_000) // ~400 KB base64 each
+	r := newResponses(Config{Provider: OpenAI, Model: "m"}, "k", http.DefaultClient, "s", nil)
+	r.history = append(r.history, rItem{Role: "user", Content: "collect beans"})
+	for i := range 12 {
+		r.history = append(r.history,
+			rItem{Type: "function_call_output", CallID: strconv.Itoa(i), Output: "settled"},
+			rItem{Role: "user", Content: append([]rPart{{Type: "input_text", Text: shotLabel}}, rImageParts([]image{{data: shot}})...)},
+		)
+	}
+	r.clearOld()
+	total, keptShots := 0, 0
+	for _, it := range r.history {
+		total += rItemBytes(it)
+		if parts, ok := it.Content.([]rPart); ok {
+			for _, p := range parts {
+				if p.Type == "input_image" {
+					keptShots++
+				}
+			}
+		}
+	}
+	if keptShots != keepResults {
+		t.Fatalf("responses batch trim kept %d screenshots, want %d", keptShots, keepResults)
+	}
+	if total > keepBytes {
+		t.Fatalf("responses batch trim left %d bytes, want <= %d", total, keepBytes)
+	}
+
+	// Fallback when the last keepResults alone exceed keepBytes, with
+	// parallel function_call_output items in the latest turn.
+	huge := make([]byte, 750_000) // ~1 MiB base64 each
+	r2 := newResponses(Config{Provider: OpenAI, Model: "m"}, "k", http.DefaultClient, "s", nil)
+	r2.history = append(r2.history, rItem{Role: "user", Content: append(rImageParts([]image{{data: huge}}), rPart{Type: "input_text", Text: "start task"})})
+	for i := range 4 {
+		r2.history = append(r2.history,
+			rItem{Type: "function_call_output", CallID: strconv.Itoa(i), Output: "old-" + strconv.Itoa(i)},
+			rItem{Role: "user", Content: append([]rPart{{Type: "input_text", Text: shotLabel}}, rImageParts([]image{{data: huge}})...)},
+		)
+	}
+	r2.history = append(r2.history,
+		rItem{Type: "function_call_output", CallID: "last-a", Output: "latest-a"},
+		rItem{Type: "function_call_output", CallID: "last-b", Output: "latest-b"},
+		rItem{Role: "user", Content: append([]rPart{{Type: "input_text", Text: shotLabel}}, rImageParts([]image{{data: huge}})...)},
+	)
+	r2.clearOld()
+	total2 := 0
+	for _, it := range r2.history {
+		total2 += rItemBytes(it)
+	}
+	if total2 > keepBytes {
+		t.Fatalf("responses fallback left %d bytes, want <= %d", total2, keepBytes)
+	}
+	n := len(r2.history)
+	if r2.history[n-3].Output != "latest-a" || r2.history[n-2].Output != "latest-b" {
+		t.Fatalf("latest parallel outputs cleared: %q, %q", r2.history[n-3].Output, r2.history[n-2].Output)
+	}
+	if _, ok := r2.history[n-1].Content.([]rPart); !ok {
+		t.Fatalf("latest screenshot cleared: %T", r2.history[n-1].Content)
+	}
+	if got, ok := r2.history[0].Content.(string); !ok || !strings.Contains(got, "start task") {
+		t.Fatalf("first turn task text lost: %#v", r2.history[0].Content)
 	}
 }

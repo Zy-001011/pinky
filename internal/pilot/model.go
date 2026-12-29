@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -82,16 +84,25 @@ func newModel(cfg Config, key string, hc *http.Client, system string, tools []to
 	return newClaude(cfg, key, hc, system, tools), nil
 }
 
-// Old screens leave the conversation when it grows past keepChars: the
-// results of all but the last keepResults calls become cleared, all at
-// once, so that a prompt cache keeps working until the next time. It is
-// for APIs that do not clear them themselves (Anthropic's own API does,
-// with context editing). About 4 characters make a token, so this keeps
-// a conversation near 40k tokens.
+// Old screens leave the conversation when it grows past keepChars, or
+// past keepBytes of encoded history so base64 screenshots do not push a
+// request over an API gateway's body limit (such as Azure Application
+// Gateway's 5 MiB limit) before keepChars is reached. The results of all
+// but the last keepResults calls become cleared, all at once, so that a
+// prompt cache keeps working until the next time; if the remaining
+// history is still larger than keepBytes, older results before the latest
+// turn are cleared too, and last the pictures the person shared. It is for
+// APIs that do not clear them themselves (Anthropic's own API does, with
+// context editing). About 4 characters make a token, so keepChars keeps a
+// conversation near 40k tokens.
 const (
 	keepChars   = 160_000
+	keepBytes   = 3 << 20
 	keepResults = 5
 	cleared     = "[Removed to save space. Call phone_observe to see the screen again.]"
+	// sharedGone stands for pictures the person shared, which no call brings
+	// back: they go last, only when the history is still over keepBytes.
+	sharedGone = "[The pictures the person shared were removed to save space. They cannot be shown again.]"
 )
 
 // imageChars is what a screenshot counts as against keepChars: about the
@@ -176,8 +187,11 @@ func marshal(v any) ([]byte, error) {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
-// errorMessage is the message of an error's body: error.message, or the
-// start of the body.
+// errorMessage is the message of an error's body: error.message, the
+// title of a web page, or the start of the body. A firewall or a proxy in
+// front of the API answers with a web page, such as Cloudflare's "Access
+// denied" page, whose start is only markup and whose title says what
+// happened.
 func errorMessage(data []byte) string {
 	var e struct {
 		Error json.RawMessage `json:"error"`
@@ -195,8 +209,27 @@ func errorMessage(data []byte) string {
 		}
 	}
 	s := strings.TrimSpace(string(data))
+	if t := pageTitle(s); t != "" {
+		s = t
+	}
 	if r := []rune(s); len(r) > 300 {
 		s = string(r[:300]) + "…"
 	}
 	return s
+}
+
+// titleTag finds the title of a web page.
+var titleTag = regexp.MustCompile(`(?is)<title(?:\s[^>]*)?>(.*?)</title\s*>`)
+
+// pageTitle is the title of the web page s, its words on one line; empty
+// when s is no web page or its title is empty.
+func pageTitle(s string) string {
+	if !strings.HasPrefix(s, "<") {
+		return ""
+	}
+	m := titleTag.FindStringSubmatch(s)
+	if m == nil {
+		return ""
+	}
+	return strings.Join(strings.Fields(html.UnescapeString(m[1])), " ")
 }

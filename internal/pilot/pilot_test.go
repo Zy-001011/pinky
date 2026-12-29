@@ -2,6 +2,7 @@ package pilot
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -762,7 +763,8 @@ func TestCustomAnthropicAddress(t *testing.T) {
 
 func TestFallbacksOnlyWhereSupported(t *testing.T) {
 	for model, want := range map[string]bool{"claude-opus-5-5": true, "claude-opus-5": true, "claude-fable-5-2": true,
-		"claude-sonnet-5-5": true, "claude-fable-5-1": true, "claude-sonnet-5": false, "claude-haiku-5-5": false, "claude-opus-5-5-20261101": true} {
+		"claude-sonnet-5-5": true, "claude-fable-5-1": true, "claude-sonnet-5": false, "claude-haiku-5-5": false, "claude-opus-5-5-20261101": true,
+		"claude-opus-5-6": true, "claude-sonnet-5-6": true} {
 		c := newClaude(Config{Provider: Anthropic, Model: model}.Normalize(), testKey, http.DefaultClient, "s", nil)
 		got := len(c.betas) == 2
 		if got != want {
@@ -856,6 +858,30 @@ func TestOpenAI(t *testing.T) {
 	tm, _ := msgs[3].(map[string]any)
 	if asst["role"] != "assistant" || asst["reasoning_content"] != "thinking…" || tm["role"] != "tool" || tm["tool_call_id"] != "c1" {
 		t.Fatalf("messages: %v", msgs)
+	}
+}
+
+// A finish whose arguments break off is no end of the task: the model
+// hears of it and finishes again.
+func TestOpenAIBrokenFinish(t *testing.T) {
+	h := newHarness(t)
+	finish := func(id, args string) any {
+		return map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant",
+			"tool_calls": []any{map[string]any{"id": id, "type": "function", "function": map[string]any{"name": finishName, "arguments": args}}}},
+			"finish_reason": "length"}}}
+	}
+	h.api.turns = []func(string, *http.Request) any{
+		func(string, *http.Request) any { return finish("c1", `{"outcome":"done","summary":"The alarm is`) },
+		func(last string, _ *http.Request) any {
+			if !strings.HasPrefix(last, "error: invalid_argument\n") {
+				t.Errorf("tool result: %q", last)
+			}
+			return finish("c2", `{"outcome":"done","summary":"The alarm is set."}`)
+		},
+	}
+	st := h.run(t, Config{Provider: OpenAI, Model: "gpt-6", BaseURL: anthropicURL + "/v1"}, "Set an alarm")
+	if st.End != Done || st.Summary != "The alarm is set." {
+		t.Fatalf("status: %+v", st)
 	}
 }
 
@@ -1012,6 +1038,232 @@ func TestClearOld(t *testing.T) {
 	}
 }
 
+// Screenshots are small in token count (imageChars) but large in base64
+// bytes: clearOld trims before the encoded history grows past keepBytes,
+// so gateways with a body limit (such as Azure Application Gateway's
+// 5 MiB limit) do not answer with 403 or 413 mid-task.
+func TestClearOldByBytes(t *testing.T) {
+	shot := make([]byte, 300_000) // ~400 KB base64 each
+
+	// OpenAI Chat Completions: 12 screenshots total ~4.8 MiB (> keepBytes)
+	// while token estimate is only ~72k (<= keepChars). Oldest 7 turns are
+	// cleared in one batch and the last keepResults remain intact.
+	o := newOpenAI(Config{Provider: OpenAI, Model: "m"}, "k", http.DefaultClient, "s", nil)
+	o.history = append(o.history, oaMessage{Role: "user", Content: "collect beans"})
+	for i := range 12 {
+		o.history = append(o.history,
+			oaMessage{Role: "assistant"},
+			oaMessage{Role: "tool", ToolCallID: strconv.Itoa(i), Content: "settled"},
+			oaMessage{Role: "user", Content: append([]oaPart{{Type: "text", Text: shotLabel}}, imageParts([]image{{data: shot}})...)},
+		)
+	}
+	o.clearOld()
+	total, keptShots := 0, 0
+	for _, m := range o.history {
+		total += oaMessageBytes(m)
+		if parts, ok := m.Content.([]oaPart); ok {
+			for _, p := range parts {
+				if p.ImageURL != nil {
+					keptShots++
+				}
+			}
+		}
+	}
+	if keptShots != keepResults {
+		t.Fatalf("openai batch trim kept %d screenshots, want %d", keptShots, keepResults)
+	}
+	if total > keepBytes {
+		t.Fatalf("openai batch trim left %d bytes, want <= %d", total, keepBytes)
+	}
+
+	// OpenAI fallback when the last keepResults alone exceed keepBytes,
+	// with two parallel tool calls in the latest turn: both of the latest
+	// turn's results and its screenshot must survive.
+	huge := make([]byte, 750_000) // ~1 MiB base64 each
+	o2 := newOpenAI(Config{Provider: OpenAI, Model: "m"}, "k", http.DefaultClient, "s", nil)
+	o2.history = append(o2.history, oaMessage{Role: "user", Content: append(imageParts([]image{{data: huge}}), oaPart{Type: "text", Text: "start task"})})
+	for i := range 4 {
+		o2.history = append(o2.history,
+			oaMessage{Role: "assistant"},
+			oaMessage{Role: "tool", ToolCallID: strconv.Itoa(i), Content: "old-" + strconv.Itoa(i)},
+			oaMessage{Role: "user", Content: append([]oaPart{{Type: "text", Text: shotLabel}}, imageParts([]image{{data: huge}})...)},
+		)
+	}
+	o2.history = append(o2.history,
+		oaMessage{Role: "assistant"},
+		oaMessage{Role: "tool", ToolCallID: "last-a", Content: "latest-a"},
+		oaMessage{Role: "tool", ToolCallID: "last-b", Content: "latest-b"},
+		oaMessage{Role: "user", Content: append([]oaPart{{Type: "text", Text: shotLabel}}, imageParts([]image{{data: huge}})...)},
+	)
+	o2.clearOld()
+	total2 := 0
+	for _, m := range o2.history {
+		total2 += oaMessageBytes(m)
+	}
+	if total2 > keepBytes {
+		t.Fatalf("openai fallback left %d bytes, want <= %d", total2, keepBytes)
+	}
+	n := len(o2.history)
+	if o2.history[n-3].Content != "latest-a" || o2.history[n-2].Content != "latest-b" {
+		t.Fatalf("latest parallel tool results cleared: %v, %v", o2.history[n-3].Content, o2.history[n-2].Content)
+	}
+	if _, ok := o2.history[n-1].Content.([]oaPart); !ok {
+		t.Fatalf("latest screenshot cleared: %T", o2.history[n-1].Content)
+	}
+	if got, ok := o2.history[1].Content.(string); !ok || !strings.Contains(got, "start task") {
+		t.Fatalf("first turn task text lost: %#v", o2.history[1].Content)
+	}
+
+	// Non-Claude model on an Anthropic-compatible endpoint trims by bytes too.
+	c := newClaude(Config{Provider: Anthropic, Model: "glm-5", BaseURL: "http://example.invalid"}, "k", http.DefaultClient, "s", nil)
+	c.history = append(c.history, anMessage{Role: "user", Content: append(imageBlocks([]image{{data: huge}}), anText{Type: "text", Text: "start"})})
+	for i := range 12 {
+		c.history = append(c.history, anthropicUser(result{id: strconv.Itoa(i), text: "settled", images: []image{{data: shot}}}))
+	}
+	c.clearOld()
+	cTotal, cKept := 0, 0
+	for _, m := range c.history {
+		cTotal += anMessageBytes(m)
+		for _, b := range m.Content {
+			if tr, ok := b.(*anToolResult); ok {
+				for _, p := range tr.Content {
+					if _, ok := p.(anImage); ok {
+						cKept++
+					}
+				}
+			}
+		}
+	}
+	if cKept != keepResults {
+		t.Fatalf("claude-compat trim kept %d screenshots, want %d", cKept, keepResults)
+	}
+	if cTotal > keepBytes {
+		t.Fatalf("claude-compat trim left %d bytes, want <= %d", cTotal, keepBytes)
+	}
+
+	// End-to-end send against a gateway with a 5 MiB body limit returning
+	// an Azure Application Gateway HTML 403 page: 20 screenshot turns must
+	// all succeed without crossing 5 MiB.
+	const gatewayLimit = 5 << 20
+	maxSeen := 0
+	step := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if len(body) > maxSeen {
+			maxSeen = len(body)
+		}
+		if len(body) > gatewayLimit {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte("<html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1></body></html>"))
+			return
+		}
+		step++
+		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c%d","type":"function","function":{"name":"phone_observe","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`, step)
+	}))
+	defer srv.Close()
+	client := newOpenAI(Config{Provider: OpenAI, Model: "DeepSeek-V4.1-Flash", BaseURL: srv.URL}, "k", srv.Client(), "sys", nil)
+	var results []result
+	text := "collect beans"
+	for i := range 20 {
+		tr, err := client.send(context.Background(), results, text)
+		if err != nil {
+			t.Fatalf("turn %d failed: %v (max body seen: %d)", i+1, err, maxSeen)
+		}
+		results = []result{{id: tr.calls[0].id, text: "settled", images: []image{{data: shot}}}}
+		text = ""
+	}
+	if maxSeen > gatewayLimit {
+		t.Fatalf("request body reached %d bytes, want <= %d", maxSeen, gatewayLimit)
+	}
+}
+
+// However many calls the latest turn made, their results stay: the model has
+// not seen them yet.
+func TestClaudeClearOldKeepsLatestTurn(t *testing.T) {
+	c := newClaude(Config{Provider: Anthropic, Model: "glm-5", BaseURL: "http://example.invalid"}, "k", http.DefaultClient, "s", nil)
+	shot := []image{{data: make([]byte, 400_000)}}
+	c.history = append(c.history, anthropicUser(result{id: "old", text: "old", images: shot}))
+	var latest []any
+	for i := range keepResults + 3 {
+		latest = append(latest, toolResult(result{id: strconv.Itoa(i), text: "new", images: shot}))
+	}
+	c.history = append(c.history, anMessage{Role: "user", Content: latest})
+	c.clearOld()
+	if tr := c.history[0].Content[0].(*anToolResult); len(tr.Content) != 1 || tr.Content[0].(anText).Text != cleared {
+		t.Errorf("the older result was kept: %d parts", len(tr.Content))
+	}
+	for i, b := range c.history[1].Content {
+		if tr := b.(*anToolResult); len(tr.Content) != 2 {
+			t.Errorf("result %d of the latest turn was cleared", i)
+		}
+	}
+}
+
+// Pictures the person shared outlast the screenshots, as no call brings them
+// back, and go only when the history is over keepBytes without those too.
+func TestSharedPicturesGoLast(t *testing.T) {
+	shot := []image{{data: make([]byte, 250_000)}}
+	for _, tc := range []struct {
+		size int // of each of two shared pictures
+		keep bool
+	}{{400_000, true}, {1_300_000, false}} {
+		pics := []image{{data: make([]byte, tc.size)}, {data: make([]byte, tc.size)}}
+		var bodies [][]byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, b)
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+				io.WriteString(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"phone_observe","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`)
+			case strings.HasSuffix(r.URL.Path, "/responses"):
+				io.WriteString(w, `{"status":"completed","output":[{"type":"function_call","call_id":"c","name":"phone_observe","arguments":"{}"}]}`)
+			default:
+				io.WriteString(w, `{"model":"glm-5","content":[{"type":"tool_use","id":"c","name":"phone_observe","input":{}}],"stop_reason":"tool_use"}`)
+			}
+		}))
+		cfg := Config{Provider: OpenAI, Model: "m", BaseURL: srv.URL}
+		for name, m := range map[string]interface {
+			model
+			attacher
+		}{
+			"chat":      newOpenAI(cfg, "k", srv.Client(), "sys", nil),
+			"responses": newResponses(cfg, "k", srv.Client(), "sys", nil),
+			"messages":  newClaude(Config{Provider: Anthropic, Model: "glm-5", BaseURL: srv.URL}, "k", srv.Client(), "sys", nil),
+		} {
+			bodies = nil
+			m.attach(pics)
+			if _, err := m.send(context.Background(), nil, "start task"); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			for range 30 {
+				if _, err := m.send(context.Background(), []result{{id: "c", text: "settled", images: shot}}, ""); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+			}
+			pic := base64.StdEncoding.EncodeToString(pics[0].data)
+			last := string(bodies[len(bodies)-1])
+			// A screenshot is shorter than a shared picture, all of zeros.
+			if got := strings.Count(last, pic); (got == 2) != tc.keep {
+				t.Errorf("%s, %d bytes each: %d shared pictures left, want kept %v", name, tc.size, got, tc.keep)
+			}
+			if strings.Contains(last, "They cannot be shown again") == tc.keep || !strings.Contains(last, "start task") {
+				t.Errorf("%s, %d bytes each: the message with the pictures is wrong", name, tc.size)
+			}
+			if !strings.Contains(last, "Call phone_observe to see the screen again") {
+				t.Errorf("%s, %d bytes each: no old screen was cleared", name, tc.size)
+			}
+			for i, b := range bodies {
+				// Right after the first step nothing older is left to drop.
+				if i > 1 && len(b) > 5<<20 {
+					t.Errorf("%s, %d bytes each: request %d has %d bytes", name, tc.size, i, len(b))
+				}
+			}
+		}
+		srv.Close()
+	}
+}
+
 func TestPrices(t *testing.T) {
 	for model, want := range map[string]float64{"claude-opus-5-5": 4, "claude-opus-5": 5, "claude-sonnet-5-5-20261001": 2, "claude-haiku-5-5": 0.10} {
 		// Per million tokens, counted on 10,000.
@@ -1019,6 +1271,18 @@ func TestPrices(t *testing.T) {
 		if got := p.cost(usage{input: 10_000}) * 100; !ok || math.Abs(got-want) > 1e-9 {
 			t.Errorf("%s: %v %v", model, got, ok)
 		}
+	}
+	// Most of a task's tokens are cache reads, which the 5.6 models charge
+	// as the 5.5 ones do, not as Opus 5 and Sonnet 5.
+	for model, want := range map[string]float64{"claude-opus-5-6": 0.20, "claude-opus-5-5": 0.20, "claude-opus-5": 0.50,
+		"claude-sonnet-5-6": 0.10, "claude-sonnet-5-5": 0.10, "claude-sonnet-5": 0.20} {
+		p, ok := priceOf(Config{Provider: Anthropic, Model: model})
+		if got := p.cost(usage{cacheRead: 10_000}) * 100; !ok || math.Abs(got-want) > 1e-9 {
+			t.Errorf("%s: a cache read costs %v, want %v", model, got, want)
+		}
+	}
+	if p, _ := priceOf(Config{Provider: Anthropic, Model: "claude-opus-5-6"}); p.input != 4 || p.output != 20 || p.cacheWrite != 5 {
+		t.Errorf("Opus 5.6: %+v", p)
 	}
 	// Haiku 5.5 costs 5 times as much once a prompt is over 100K tokens.
 	p, _ := priceOf(Config{Provider: Anthropic, Model: "claude-haiku-5-5"})

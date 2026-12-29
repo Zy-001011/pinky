@@ -13,9 +13,10 @@ import (
 	"github.com/DIYgod/pinky/internal/secret"
 )
 
-// Unlock without asking (#231): for 1, 4 or 8 hours, Pinky enters a phone's
-// saved PIN whenever an agent's step finds the phone locked, rather than
-// asking the person to confirm each unlock (internal/gateway/unlockwindow.go).
+// Unlock without asking (#231): for 1, 4, 8, 12 or 24 hours, Pinky enters a
+// phone's saved PIN whenever an agent's step finds the phone locked, rather
+// than asking the person to confirm each unlock
+// (internal/gateway/unlockwindow.go).
 // It is per phone and off by default. The person turns it on in Settings ›
 // Phones or in ⋯ under the mirror, picks how long, and confirms once with
 // Touch ID, Windows Hello or the keyring's password, which the gateway asks
@@ -87,7 +88,7 @@ func (a *app) windowSwitch(c *mg.Context, d gateway.DeviceView, where string) (o
 		return false, false, locales.UnlockWindowDesc()
 	case windowOn(d):
 		left := windowLeft(c, d)
-		return true, true, locales.UnlockWindowUntil(d.UnlockUntil.Local().Format("15:04"), left)
+		return true, true, locales.UnlockWindowUntil(untilWords(d.UnlockUntil, timeNow()), left)
 	case a.uw.choosing == id && a.uw.where == where:
 		return true, true, locales.UnlockWindowDesc()
 	}
@@ -117,6 +118,28 @@ func leftWords(mins int) string {
 		return locales.UnlockWindowWholeHours(h)
 	}
 	return locales.UnlockWindowHours(h, m)
+}
+
+// untilWords says when an unlock window ends, seen at now: "18:30" today,
+// "09:30 tomorrow", as a 12 or 24 hour window often ends, and its day
+// before the time later on, which only a clock change makes of 24 hours.
+func untilWords(until, now time.Time) string {
+	until, now = until.Local(), now.Local()
+	at := until.Format("15:04")
+	switch {
+	case sameDay(until, now):
+		return at
+	case sameDay(until, now.AddDate(0, 0, 1)):
+		return locales.UnlockWindowTomorrow(at)
+	}
+	return dayLabel(until, now) + " " + at
+}
+
+// sameDay says whether a and b fall on the same date.
+func sameDay(a, b time.Time) bool {
+	y1, m1, d1 := a.Date()
+	y2, m2, d2 := b.Date()
+	return y1 == y2 && m1 == m2 && d1 == d2
 }
 
 // flipWindow follows the person's flip of the phone's switch at where: on
@@ -165,7 +188,7 @@ func (a *app) openWindow(d gateway.DeviceView, length time.Duration) {
 			if dv := a.device(id); dv != nil && windowOn(*dv) {
 				until = dv.UnlockUntil
 			}
-			a.toasts = append(a.toasts, locales.UnlockWindowOnToast(until.Local().Format("15:04"), name))
+			a.toasts = append(a.toasts, locales.UnlockWindowOnToast(untilWords(until, timeNow()), name))
 		})
 	}()
 }

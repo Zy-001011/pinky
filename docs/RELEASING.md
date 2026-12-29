@@ -37,6 +37,7 @@ Go modules read a `v2026…` tag as major version 2026, which the module path do
 | `pinky-android.apk` | Pinky for Android on its own, without the version in its name so that `releases/latest/download/pinky-android.apk` always has the newest: the feed's `android-arm64`, which the app updates itself from, and a download that needs no computer. Each desktop package carries the same APK |
 | `pinky-<version>.mcpb` | People with Claude Desktop: an [MCP bundle](https://github.com/modelcontextprotocol/mcpb) that a double-click installs as the extension Pinky, which starts the Pinky installed on the computer (`go run ./scripts/release mcpb`, see [mcp.md](mcp.md#claude-desktop-extension)) |
 | `pinky-iphone-<version>.tar.gz` | Desktop Pinky on a Mac with Xcode, when it installs Pinky's iPhone app to host WebDriverAgent: the iPhone app kit, the Xcode project, the Swift sources and the Go core built for phones, from which it builds the app with the person's team (`ios/build.sh kit`, see [notes/iphone-app.md](notes/iphone-app.md#hosting-webdriveragent)) |
+| `changelog.json` | The updater: bounded multi-version release notes (up to 512 KiB) in English and each changelog translation, so older apps can show every change since their running version before updating |
 | `latest.json` | The updater: the release's manifest, below |
 | `pinky.rb` | The Homebrew tap: the cask of this release |
 | `SHA256SUMS` | Everyone: every other file's SHA-256, as `sha256sum` writes it |
@@ -79,7 +80,7 @@ It also runs on the platform session's branches (`claude/platform-*`), when they
 
 Every package carries the release build of Pinky for Android (called Pinky Companion before November 2026), `app.pinky.companion`, signed with Pinky's private release key. Android installs an update of an app only when it is signed with the installed app's key, and an update keeps the accessibility service that was on: with the key private, nobody else can ship an update of a released Pinky for Android. The key lives only in the secrets `COMPANION_KEYSTORE` and `COMPANION_KEYSTORE_PASSWORD` (and the owner's backup, below); the release workflow decodes the keystore into a temporary file for the build and deletes it afterwards, and prints the certificate the APK is signed with.
 
-Every release must be signed with this key. An APK signed with another one cannot update the installed copies of Pinky for Android; Pinky then replaces them by itself (it compares the installed build's signer, which `dumpsys package` shows, with the bundled APK's, and uninstalls and installs it while the phone is free), but phones where Google Play Protect checks USB installs wait for the person's Update, and each replacement shows the person a notice.
+Every release must be signed with this key. An APK signed with another one cannot update the installed copies of Pinky for Android; Pinky then replaces them by itself (it compares the installed build's signer, which `dumpsys package` shows, with the bundled APK's, and uninstalls and installs it while the phone is free), but phones where Google Play Protect checks USB installs wait for the person's Update, and each replacement shows the person a notice and deletes all of the app's data on the phone: the model keys they saved, schedules, past tasks ([android.md](notes/android.md)).
 
 The key's certificate has the SHA-256 `7A:0F:AA:EF:34:62:6E:B2:9B:88:99:55:8E:A2:FE:49:13:40:12:59:1F:43:8D:6C:B9:4B:6B:9F:16:D6:19:EF`, and `dumpsys package app.pinky.companion` names its signer `a9ed84e0`; the workflow's log shows the certificate of each release's APK.
 
@@ -174,7 +175,7 @@ To build a tag on GitHub and publish nothing, to check the workflow say, run it 
 
 ## When something fails
 
-- **The release workflow failed:** open the run in [Actions](https://github.com/DIYgod/pinky/actions/workflows/release.yml) and choose "Re-run failed jobs". Running it again for the same tag is safe: a draft release gets its files replaced, a published one keeps its files.
+- **The release workflow failed:** open the run in [Actions](https://github.com/DIYgod/pinky/actions/workflows/release.yml) and choose "Re-run failed jobs". Running it again for the same tag is safe: a draft release gets its files replaced, a published one keeps its files. A re-run uses the workflow as it was at the tag, so when the fix is in the workflow itself, push it to main and run `scripts/release.sh trigger <tag>`, which runs main's workflow on the tag's code (as for v2026.1128.4, whose Windows job looked for an FFmpeg archive that FFmpeg-Builds had renamed).
 - **The tag was pushed but no release came:** the run says why (often a missing or expired secret). Fix it and re-run, or `scripts/release.sh trigger <tag>`, or `scripts/release.sh publish <tag>` from the Mac.
 - **The cask is behind:** the tap's [workflow](https://github.com/DIYgod/homebrew-tap/actions) runs every 15 minutes; "Run workflow" runs it now. GitHub turns its schedule off after 60 days without a commit to the tap, and "Run workflow" turns it on again.
 - **A release is broken:** release a fix. Do not delete or move a published tag; installed apps and the cask follow the newest version.

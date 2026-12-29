@@ -32,8 +32,10 @@ import (
 // recording_removals, version 7 traffic_devices, traffic_routes and
 // traffic_blocklist, version 8 nothing new but steps whose typed passwords
 // and codes are masked (scrubbedVersion), version 9 nothing new but a file
-// rebuilt without them (clearedVersion); all versions open the same way.
-const schemaVersion = 9
+// rebuilt without them (clearedVersion), version 10 the devices table's
+// connection and virtual columns (deviceColumns), version 11 the steps
+// table's screen_w and screen_h; all versions open the same way.
+const schemaVersion = 11
 
 const schema = `
 CREATE TABLE IF NOT EXISTS devices (
@@ -44,7 +46,9 @@ CREATE TABLE IF NOT EXISTS devices (
 	os_version  TEXT NOT NULL DEFAULT '',
 	backend     TEXT NOT NULL DEFAULT '',
 	pairing_ref TEXT NOT NULL DEFAULT '',
-	last_seen   INTEGER NOT NULL DEFAULT 0
+	last_seen   INTEGER NOT NULL DEFAULT 0,
+	connection  TEXT NOT NULL DEFAULT '',
+	virtual     INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS agents (
 	name        TEXT PRIMARY KEY,
@@ -98,8 +102,12 @@ CREATE TABLE IF NOT EXISTS steps (
 	target_h     INTEGER NOT NULL DEFAULT 0,
 	point_x      INTEGER NOT NULL DEFAULT 0,
 	point_y      INTEGER NOT NULL DEFAULT 0,
+	screen_w     INTEGER NOT NULL DEFAULT 0,
+	screen_h     INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (task_id, idx)
 );
+CREATE INDEX IF NOT EXISTS steps_before ON steps(before_media);
+CREATE INDEX IF NOT EXISTS steps_after ON steps(after_media);
 CREATE TABLE IF NOT EXISTS approvals (
 	id         TEXT PRIMARY KEY,
 	task_id    TEXT NOT NULL DEFAULT '',
@@ -208,6 +216,17 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("history schema: %w", err)
 	}
+	if err := addColumns(db, "steps", []column{
+		{"screen_w", "INTEGER NOT NULL DEFAULT 0"},
+		{"screen_h", "INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("history schema: %w", err)
+	}
+	if err := addDeviceColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("history schema: %w", err)
+	}
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		db.Close()
@@ -265,18 +284,27 @@ func NewID(prefix string) string {
 // Device is a phone Pinky has seen.
 type Device struct {
 	ID, Platform, Name, Model, OSVersion, Backend, PairingRef string
-	LastSeen                                                  time.Time
+	// LastSeen is when Pinky last had the phone: when it connected, when
+	// it disconnected, or when Pinky quit while it was connected
+	// (SeenDevicesAt).
+	LastSeen time.Time
+	// Connection is the way Pinky last reached it ("usb", "wifi"), as
+	// driver.Info has it; "" in records from before version 10.
+	Connection string
+	// Virtual is set for an iOS Simulator or an Android emulator.
+	Virtual bool
 }
 
 // SaveDevice inserts or updates a device.
 func (s *Store) SaveDevice(ctx context.Context, d Device) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO devices (id, platform, name, model, os_version, backend, pairing_ref, last_seen)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO devices (id, platform, name, model, os_version, backend, pairing_ref, last_seen, connection, virtual)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET platform=excluded.platform, name=excluded.name, model=excluded.model,
-			os_version=excluded.os_version, backend=excluded.backend, pairing_ref=excluded.pairing_ref, last_seen=excluded.last_seen`,
-		d.ID, d.Platform, d.Name, d.Model, d.OSVersion, d.Backend, d.PairingRef, ms(d.LastSeen))
+			os_version=excluded.os_version, backend=excluded.backend, pairing_ref=excluded.pairing_ref, last_seen=excluded.last_seen,
+			connection=excluded.connection, virtual=excluded.virtual`,
+		d.ID, d.Platform, d.Name, d.Model, d.OSVersion, d.Backend, d.PairingRef, ms(d.LastSeen), d.Connection, d.Virtual)
 	return err
 }
 
@@ -339,6 +367,16 @@ func (s *Store) SaveAgent(ctx context.Context, a Agent) error {
 		ON CONFLICT(name) DO UPDATE SET client=excluded.client, token_hash=excluded.token_hash, scope=excluded.scope,
 			approved_at=excluded.approved_at, last_seen=excluded.last_seen`,
 		a.Name, a.Client, a.TokenHash, a.Scope, ms(a.ApprovedAt), ms(a.CreatedAt), ms(a.LastSeen))
+	return err
+}
+
+// DeleteAgent deletes an agent's row, with its approval and scope; the
+// person removed it. Its sessions and tasks stay in the history. Deleting
+// an agent that has no row does nothing.
+func (s *Store) DeleteAgent(ctx context.Context, name string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, err := s.db.ExecContext(ctx, `DELETE FROM agents WHERE name = ?`, name)
 	return err
 }
 
@@ -467,6 +505,7 @@ type Step struct {
 	ScreenText string // the screen after the step, as the agent read it
 	Target     screen.Rect
 	Point      screen.Point
+	Screen     screen.Size // the screen Target and Point are on
 }
 
 // SaveStep inserts or updates a step.
@@ -477,16 +516,18 @@ func (s *Store) SaveStep(ctx context.Context, st Step) error {
 		st.Args = "{}"
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO steps (task_id, idx, tool, args, intent, text, status, started_at, elapsed_ms,
-			before_media, after_media, screen_text, target_x, target_y, target_w, target_h, point_x, point_y)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			before_media, after_media, screen_text, target_x, target_y, target_w, target_h, point_x, point_y, screen_w, screen_h)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(task_id, idx) DO UPDATE SET tool=excluded.tool, args=excluded.args, intent=excluded.intent,
 			text=excluded.text, status=excluded.status, elapsed_ms=excluded.elapsed_ms,
 			before_media=CASE WHEN excluded.before_media != '' THEN excluded.before_media ELSE steps.before_media END,
 			after_media=CASE WHEN excluded.after_media != '' THEN excluded.after_media ELSE steps.after_media END,
 			screen_text=excluded.screen_text, target_x=excluded.target_x, target_y=excluded.target_y,
-			target_w=excluded.target_w, target_h=excluded.target_h, point_x=excluded.point_x, point_y=excluded.point_y`,
+			target_w=excluded.target_w, target_h=excluded.target_h, point_x=excluded.point_x, point_y=excluded.point_y,
+			screen_w=excluded.screen_w, screen_h=excluded.screen_h`,
 		st.TaskID, st.Index, st.Tool, st.Args, st.Intent, st.Text, st.Status, ms(st.Started), st.Elapsed.Milliseconds(),
-		st.Before, st.After, st.ScreenText, st.Target.X, st.Target.Y, st.Target.W, st.Target.H, st.Point.X, st.Point.Y)
+		st.Before, st.After, st.ScreenText, st.Target.X, st.Target.Y, st.Target.W, st.Target.H, st.Point.X, st.Point.Y,
+		st.Screen.W, st.Screen.H)
 	return err
 }
 
@@ -586,7 +627,7 @@ func (s *Store) Steps(ctx context.Context, taskID string) ([]Step, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.db.QueryContext(ctx, `SELECT task_id, idx, tool, args, intent, text, status, started_at, elapsed_ms, before_media,
-			after_media, screen_text, target_x, target_y, target_w, target_h, point_x, point_y
+			after_media, screen_text, target_x, target_y, target_w, target_h, point_x, point_y, screen_w, screen_h
 		FROM steps WHERE task_id = ? ORDER BY idx`, taskID)
 	if err != nil {
 		return nil, err
@@ -597,7 +638,8 @@ func (s *Store) Steps(ctx context.Context, taskID string) ([]Step, error) {
 		var st Step
 		var started, elapsed int64
 		if err := rows.Scan(&st.TaskID, &st.Index, &st.Tool, &st.Args, &st.Intent, &st.Text, &st.Status, &started, &elapsed,
-			&st.Before, &st.After, &st.ScreenText, &st.Target.X, &st.Target.Y, &st.Target.W, &st.Target.H, &st.Point.X, &st.Point.Y); err != nil {
+			&st.Before, &st.After, &st.ScreenText, &st.Target.X, &st.Target.Y, &st.Target.W, &st.Target.H, &st.Point.X, &st.Point.Y,
+			&st.Screen.W, &st.Screen.H); err != nil {
 			return nil, err
 		}
 		st.Started, st.Elapsed = fromMS(started), time.Duration(elapsed)*time.Millisecond

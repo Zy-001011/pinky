@@ -31,7 +31,8 @@ const anthropicVersion = "2026-10-21"
 // At an address of the person's, a service that speaks the Messages API
 // may know none of the betas, so it gets the plain API with the cache
 // markers alone; Pinky clears old screens itself, unless the model is a
-// Claude model, whose thinking an edited history would lose.
+// Claude model (isClaude), whose thinking belongs to the history as it was:
+// since Opus 5.6 the API refuses an edited one.
 type claude struct {
 	url      string
 	key      string
@@ -45,7 +46,8 @@ type claude struct {
 }
 
 // fallbackModels are the models that take server-side fallbacks.
-var fallbackModels = []string{"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"}
+var fallbackModels = []string{"claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-6", "claude-sonnet-5-5",
+	"claude-fable-5-2", "claude-fable-5-1"}
 
 // The request and the blocks Pinky sends.
 type (
@@ -119,6 +121,7 @@ var ephemeral = &anCache{Type: "ephemeral"}
 
 // anResponse is the part of the API's answer Pinky reads.
 type anResponse struct {
+	Model      string            `json:"model"`
 	Content    []json.RawMessage `json:"content"`
 	StopReason string            `json:"stop_reason"`
 	Usage      struct {
@@ -166,11 +169,16 @@ func newClaude(cfg Config, key string, hc *http.Client, system string, tools []t
 			c.betas = append(c.betas, "server-side-fallback-2026-07-01")
 		}
 	} else {
-		c.trim = !strings.HasPrefix(strings.ToLower(cfg.Model), "claude")
+		c.trim = !isClaude(cfg.Model)
 	}
 	c.req = r
 	return c
 }
+
+// isClaude reports whether a model's name is a Claude model's, as Anthropic
+// or another service writes it (anthropic/claude-opus-5.6,
+// global.anthropic.claude-opus-5-6).
+func isClaude(model string) bool { return strings.Contains(strings.ToLower(model), "claude") }
 
 func (c *claude) setKey(key string) { c.key = key }
 
@@ -227,8 +235,9 @@ func (c *claude) send(ctx context.Context, results []result, text string) (*turn
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, fmt.Errorf("the API's answer is not JSON: %w", err)
 	}
-	if content := echo(resp.Content); len(content) > 0 {
-		c.history = append(c.history, anMessage{Role: "assistant", Content: content})
+	if isClaude(resp.Model) {
+		// The service calls it something else, as a deployment's name.
+		c.trim = false
 	}
 
 	t := &turn{usage: usage{
@@ -237,6 +246,8 @@ func (c *claude) send(ctx context.Context, results []result, text string) (*turn
 		cacheRead:  resp.Usage.CacheReadInputTokens,
 		cacheWrite: resp.Usage.CacheCreationInputTokens,
 	}}
+	// What the model wrote before it stopped like this stays out of the
+	// history: a call in it would have no result, which the API refuses.
 	switch resp.StopReason {
 	case "refusal":
 		t.refused = true
@@ -244,8 +255,11 @@ func (c *claude) send(ctx context.Context, results []result, text string) (*turn
 	case "model_context_window_exceeded":
 		return t, errors.New("the task outgrew what the model can read at once")
 	}
+	if content := echo(resp.Content); len(content) > 0 {
+		c.history = append(c.history, anMessage{Role: "assistant", Content: content})
+	}
 	var texts []string
-	for _, raw := range resp.Content {
+	for i, raw := range resp.Content {
 		var b struct {
 			Type  string          `json:"type"`
 			Text  string          `json:"text"`
@@ -265,6 +279,10 @@ func (c *claude) send(ctx context.Context, results []result, text string) (*turn
 				if err := json.Unmarshal(b.Input, &cl.args); err != nil {
 					cl.bad = "The arguments are not a JSON object: " + err.Error()
 				}
+			}
+			if resp.StopReason == "max_tokens" && i == len(resp.Content)-1 {
+				// Its arguments may read as whole and still lack their end.
+				cl.bad = "Your answer reached its length limit in the middle of this call, so it did not run. Make the call again, with less text before it."
 			}
 			t.calls = append(t.calls, cl)
 		}
@@ -352,11 +370,14 @@ func imageBlocks(images []image) []any {
 	return out
 }
 
-// clearOld clears old tool results once the history grows past keepChars.
+// clearOld clears old tool results once the history grows past keepChars
+// or keepBytes.
 func (c *claude) clearOld() {
 	var trs []*anToolResult
-	size := 0
-	for _, m := range c.history {
+	var trMsg []int
+	size, rawBytes := 0, 0
+	for i, m := range c.history {
+		rawBytes += anMessageBytes(m)
 		if m.Role != "user" {
 			continue
 		}
@@ -366,6 +387,7 @@ func (c *claude) clearOld() {
 				continue
 			}
 			trs = append(trs, tr)
+			trMsg = append(trMsg, i)
 			for _, p := range tr.Content {
 				switch p := p.(type) {
 				case anText:
@@ -376,10 +398,95 @@ func (c *claude) clearOld() {
 			}
 		}
 	}
-	if size <= keepChars {
+	if size <= keepChars && rawBytes <= keepBytes {
 		return
 	}
-	for _, tr := range trs[:max(0, len(trs)-keepResults)] {
+	clearTR := func(tr *anToolResult) {
+		before := anToolResultBytes(tr)
 		tr.Content = []any{anText{Type: "text", Text: cleared}}
+		rawBytes -= before - anToolResultBytes(tr)
 	}
+	// The latest message's results stay, however many: the model has not
+	// seen them yet.
+	lastMsg := len(c.history) - 1
+	clearedTo := max(0, len(trs)-keepResults)
+	for clearedTo > 0 && trMsg[clearedTo-1] == lastMsg {
+		clearedTo--
+	}
+	for _, tr := range trs[:clearedTo] {
+		clearTR(tr)
+	}
+	if rawBytes <= keepBytes {
+		return
+	}
+	// Still over keepBytes: drop older tool results before the latest
+	// message, and last the pictures the person shared, which no call
+	// brings back.
+	for i := clearedTo; i < len(trs) && rawBytes > keepBytes; i++ {
+		if trMsg[i] >= lastMsg {
+			break
+		}
+		clearTR(trs[i])
+	}
+	for i := 0; i < lastMsg && rawBytes > keepBytes; i++ {
+		if c.history[i].Role == "user" {
+			rawBytes -= clearAnImages(&c.history[i])
+		}
+	}
+}
+
+func anMessageBytes(m anMessage) int {
+	n := 0
+	for _, b := range m.Content {
+		switch b := b.(type) {
+		case json.RawMessage:
+			n += len(b)
+		case anText:
+			n += len(b.Text)
+		case anImage:
+			n += len(b.Source.Data)
+		case *anToolResult:
+			n += anToolResultBytes(b)
+		}
+	}
+	return n
+}
+
+func anToolResultBytes(tr *anToolResult) int {
+	n := 0
+	for _, p := range tr.Content {
+		switch p := p.(type) {
+		case anText:
+			n += len(p.Text)
+		case anImage:
+			n += len(p.Source.Data)
+		}
+	}
+	return n
+}
+
+// clearAnImages takes the pictures the person shared out of a message, and
+// returns how many bytes went.
+func clearAnImages(m *anMessage) int {
+	hasImage := false
+	for _, b := range m.Content {
+		if _, ok := b.(anImage); ok {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		return 0
+	}
+	before := anMessageBytes(*m)
+	out := make([]any, 0, len(m.Content))
+	for _, b := range m.Content {
+		if _, ok := b.(anImage); ok {
+			continue
+		}
+		out = append(out, b)
+	}
+	out = append(out, anText{Type: "text", Text: sharedGone})
+	m.Content = out
+	return before - anMessageBytes(*m)
 }

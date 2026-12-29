@@ -290,7 +290,7 @@ func absInt(v int) int {
 func (a *app) windowLive(d gateway.DeviceView) bool {
 	return !d.Paused && d.Status != gateway.DeviceConnecting && d.Status != gateway.DeviceOffline &&
 		d.Info.State == driver.StateOnline && !a.helperRunning(d.Info.ID) && !lockedOnWiFi(d) &&
-		!foundOnWiFi(d) && !lostOnWiFi(d) && !changedOnWiFi(d)
+		!waitsForUse(d) && !lostOnWiFi(d) && !changedOnWiFi(d)
 }
 
 // phoneWindowView builds a phone's own window: its screen, and the bar of
@@ -314,6 +314,7 @@ func (a *app) phoneWindowView(c *mg.Context, id string) {
 	if c.Shortcut(mg.Cmd, mg.KeyW) {
 		a.post(func() { a.closePhoneWindow(id) })
 	}
+	a.quitKey(c)
 	if pw.title != d.Info.Name {
 		pw.title = d.Info.Name
 		if pw.win != nil {

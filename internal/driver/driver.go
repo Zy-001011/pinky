@@ -78,6 +78,11 @@ type Info struct {
 	// VirtualID is the VirtualPhone.ID a virtual phone runs as, to start
 	// it again from its page while it is offline; "" when not known.
 	VirtualID string `json:",omitempty"`
+	// Unread: the phone could not say its name, such as one adb lists as
+	// offline or waiting to be allowed. Name and Model are only what its
+	// connection says (adb's serial, its model code), and the gateway
+	// keeps the ones it knows the phone by.
+	Unread bool `json:",omitempty"`
 }
 
 // WiFiConnection is what an iPhone's provider knows of its Wi-Fi connection:
@@ -153,11 +158,24 @@ const (
 	// network now (Pinky connects again by itself).
 	SetupNetworkOff  = "network_off"
 	SetupNetworkAway = "network_away"
+	// SetupServerNoNetwork: an Android phone on the network that the
+	// computer's adb server cannot reach, though Pinky reaches the phone: on
+	// a Mac, a server without Local Network access, as one another program
+	// started (and uses, else Pinky restarts it by itself). Restarting the
+	// server (ServerRestarter) brings the phone back; Detail says whose
+	// server it is and what else to check.
+	SetupServerNoNetwork = "server_no_network"
 	// SetupConfirmWiFi: the phone is reachable only over Wi-Fi and Pinky
 	// has not used it, so it may not be the person's (a family member's
 	// iPad once paired with this computer): the person says whether it is
 	// theirs. Until then nothing is done on the phone (WiFiFinder).
 	SetupConfirmWiFi = "confirm_wifi"
+	// SetupConfirmNew: the phone is on a cable or on this computer (an
+	// Android phone plugged in, an emulator another tool started), Pinky
+	// has not used it, and the person turned adding new phones
+	// automatically off (NewPhoneHolder): they choose Use or Ignore, as
+	// for SetupConfirmWiFi. Until then nothing is done on the phone.
+	SetupConfirmNew = "confirm_new"
 	// SetupDeviceService: the computer's device service (usbmuxd on a Mac)
 	// lost the phone on Wi-Fi: the phone is on the network, but the service
 	// no longer lists it, and will not for up to an hour. Restarting the
@@ -341,7 +359,29 @@ type ObserveOptions struct {
 // TapOptions tune Tap.
 type TapOptions struct {
 	LongPress bool
+	// Count is how many times the finger taps the point, quick enough for
+	// the phone to take them as one double or triple tap (MaxTapCount at
+	// most); 0 and 1 tap once. A driver sends the taps as one gesture,
+	// with no read of the screen between them, or returns ErrUnsupported
+	// when it cannot tap that fast. With LongPress it is 0 or 1.
+	Count int
 }
+
+// MaxTapCount is the most taps TapOptions.Count asks for.
+const MaxTapCount = 3
+
+// Multi-tap timing: how long each tap of a double or triple tap holds the
+// finger down, and how long the finger stays up between them. Both phones
+// take taps up to about 300 ms apart as one double tap (iOS's
+// UITapGestureRecognizer, Android's ViewConfiguration double-tap timeout);
+// these keep each tap short and the whole gesture well inside that.
+const (
+	MultiTapHold = 60 * time.Millisecond
+	MultiTapGap  = 100 * time.Millisecond
+)
+
+// Taps is how many times opt taps: Count, or 1 when it is 0 or less.
+func (opt TapOptions) Taps() int { return max(opt.Count, 1) }
 
 // TypeOptions tune Type.
 type TypeOptions struct {
@@ -458,6 +498,12 @@ type Stream interface {
 
 // Optional capabilities. The gateway checks for them with type assertions.
 
+// ScreenSizer reports the size in pixels of the screen at the top left of
+// the frame before rotation, or 0, 0 if unknown. Stream.Size includes padding.
+type ScreenSizer interface {
+	ScreenSize() (width, height int)
+}
+
 // TouchAction is a raw touch phase, used for the person's input on the mirror.
 type TouchAction string
 
@@ -499,6 +545,18 @@ type LockReporter interface {
 	Locked(ctx context.Context) (bool, error)
 }
 
+// BootUnlockReporter is a Device that can tell whether the phone has been
+// unlocked since it last started. An Android phone keeps apps and the
+// person's data locked until that first unlock (Direct Boot), and unlocking
+// without asking leaves it to the person (gateway's unlockwindow.go).
+// iPhones need none: one that just restarted is not ready for Pinky until
+// it has been unlocked on it (its developer disk image mounts only then).
+type BootUnlockReporter interface {
+	// UnlockedSinceBoot reports whether the phone has been unlocked since
+	// it last started, or an error when it cannot tell.
+	UnlockedSinceBoot(ctx context.Context) (bool, error)
+}
+
 // TextReader is a Device that can read text from the screen's pixels (OCR)
 // on this computer when ObserveOptions asks it to, also on screens where
 // it has not done so yet. The gateway then checks a tap on a spot the tree
@@ -506,6 +564,15 @@ type LockReporter interface {
 // "Pay"), before any read has returned OCR elements.
 type TextReader interface {
 	ReadsText() bool
+}
+
+// LanguageReporter is a Device that knows the language its phone is set
+// to, as the gateway needs it to read pictures of the screen with OCR in
+// the order the driver reads them (ocr.LanguagesFor). Language returns at
+// once what the driver last read, a tag such as "ja-JP" or "zh-Hans", or
+// "" while it is not known.
+type LanguageReporter interface {
+	Language() string
 }
 
 // FrameShooter is a Device whose screenshots are slow where a frame of its
@@ -535,6 +602,31 @@ type Notification struct {
 	Texts []string
 }
 
+// OverlayChecker looks, just before a tap, at where system windows have
+// come over the app since the last read and take touches, such as a
+// notification banner that arrived after the read the tap was aimed on
+// (GitHub issue #330): the gateway then sends no touch that such a window
+// would take instead of what it was aimed at. A window the last read showed
+// is not new where the read left out the app's elements under it and listed
+// the window's own. An error means the driver could not tell in time:
+// ErrNoOverlayLook when it has no way to look now, and the tap goes ahead;
+// any other error, ctx's deadline among them, when a look was tried and did
+// not answer, and a tap at the top of the screen, where banners come, returns
+// stale once.
+type OverlayChecker interface {
+	// NewOverlays returns the places, in screen pixels as reads give them,
+	// of the system windows over the app that take touches and that the
+	// last read did not show: none while the system's own screen (the
+	// home screen, the lock screen) is in front. It returns by ctx's
+	// deadline.
+	NewOverlays(ctx context.Context) ([]screen.Rect, error)
+}
+
+// ErrNoOverlayLook is the error of OverlayChecker.NewOverlays when the
+// driver has no way to look now, such as no session to look with or no
+// read yet to place what it finds: the tap goes ahead.
+var ErrNoOverlayLook = errors.New("no look at the system's windows")
+
 // Clipboard reads and writes the phone's clipboard.
 type Clipboard interface {
 	SetClipboard(ctx context.Context, text string) error
@@ -546,6 +638,30 @@ type Clipboard interface {
 // events). It returns settled=false when max passed first.
 type Settler interface {
 	WaitSettled(ctx context.Context, max time.Duration) (settled bool, err error)
+}
+
+// Settle says how a wait for the screen to settle ended (LiveSettler).
+type Settle int
+
+const (
+	// SettleTimeout: max passed while the screen still changed.
+	SettleTimeout Settle = iota
+	// Settled: the screen stopped changing.
+	Settled
+	// SettleLive: the screen changes all the time, as a video or a live
+	// page does: it kept changing after the action as it did before.
+	SettleLive
+)
+
+// LiveSettler is a Settler that tells a screen that changes all the time,
+// as a video or a live page does, from one an action still changes.
+// WaitSettle waits as WaitSettled does, but may end the wait before max
+// with SettleLive: when the screen changed all through the moments before
+// since, when the action's input began, and has lately changed as it did
+// then. A zero since waits as WaitSettled does.
+type LiveSettler interface {
+	Settler
+	WaitSettle(ctx context.Context, max time.Duration, since time.Time) (Settle, error)
 }
 
 // Waker turns the screen on. Pinky never keeps a phone awake: the gateway
@@ -571,9 +687,23 @@ type Waker interface {
 // PIN was entered (a wrong PIN: one attempt used), or ErrPINNotEntered when
 // it stopped before entering anything (the PIN pad never appeared, the
 // phone refuses attempts for now). It never retries: phones lock out or
-// wipe after repeated failures.
+// wipe after repeated failures. An empty pin is for a lock screen that asks
+// for nothing (OpenLockReporter): ErrPINNotEntered when it asks after all.
 type Unlocker interface {
 	Unlock(ctx context.Context, pin string) error
+}
+
+// OpenLockReporter tells whether the phone's lock screen asks for anything.
+// Android's Swipe, which a phone has until the person sets a PIN, does not:
+// it protects nothing, as on an iPhone without a passcode, so the gateway
+// opens it without a PIN (Unlocker, with an empty one). Optional: without
+// it a lock counts as one that needs a PIN.
+type OpenLockReporter interface {
+	// LockState reads whether the lock screen shows, as LockReporter.Locked
+	// does, and whether it opens without a PIN, password or pattern, which
+	// it tells while the phone is unlocked too. A phone that does not say
+	// counts as one that needs them.
+	LockState(ctx context.Context) (locked, open bool, err error)
 }
 
 // DiskImageDownloader is a Provider that can download the developer disk
@@ -652,7 +782,7 @@ const (
 	HelperUnlock     HelperStep = "unlock"     // Xcode waits for the phone to be unlocked
 	// HelperLite is news rather than a step: the app Pinky installs is its
 	// lite build, without a VPN of its own (the team cannot sign one, as a
-	// free Apple ID's cannot), which needs LocalDevVPN from the App Store to
+	// free Apple ID's cannot), which needs LocalDevVPN (no longer in the App Store, #383) to
 	// run tasks on the phone itself. It comes once Xcode has built that
 	// app, and the steps go on; clients tell the person once the install
 	// is done, and keep showing the step before it meanwhile.
@@ -942,6 +1072,31 @@ type Backgrounder interface {
 	OpenBackground(ctx context.Context, opt BackgroundOptions) (Device, error)
 }
 
+// Ender is a Device that can end while its phone stays connected, as a
+// background display does when Android removes it or its session ends.
+// Ended returns why it ended, or nil while it works or before that is
+// known; it does not block. A display that went with its phone's
+// connection is not reported: the phone's driver goes offline instead.
+type Ender interface {
+	Ended() error
+}
+
+// AppMover is a background display's Device, as Backgrounder.OpenBackground
+// returns it, that can move the apps open on it to the phone's main screen.
+// The gateway does so when an agent hands the phone to the person
+// (phone_handoff): nothing on a background display is within their reach,
+// as the phone itself does not show it and its mirror takes no input.
+type AppMover interface {
+	// MoveAppsToMain moves every app open on the display to the main
+	// screen, on top of what is open there, in the order they had: the app
+	// in front of the display ends up in front of the main screen. It
+	// returns how many moved. Its error is nil unless the apps could not
+	// be listed, or the app in front is still on the display afterwards;
+	// an app behind it that did not move stays on the display and closes
+	// with it. With no app open it moves nothing and returns 0.
+	MoveAppsToMain(ctx context.Context) (moved int, err error)
+}
+
 // LinkOpener is a Device that opens links: web addresses and app links
 // (deep links) such as myapp://item/42. The gateway asks LinkApp which app
 // opens a link and judges that app by the rules; OpenLink then opens the
@@ -1003,11 +1158,16 @@ const (
 	// turns it on while an agent works on the phone (WorkWatcher).
 	CompanionReady    CompanionState = "ready"
 	CompanionMissing  CompanionState = "missing"  // not installed
-	CompanionOutdated CompanionState = "outdated" // installed, older than the one Pinky bundles or signed with another key
+	CompanionOutdated CompanionState = "outdated" // installed, older than the one Pinky bundles; one signed with another key is CompanionPublicKey or CompanionSignedElsewhere
 	// CompanionPublicKey: installed, but signed with the key of the builds
 	// until 2026-11-08, which is public, so anyone could sign an update of
-	// it. The bundled build, signed with Pinky's private key, replaces it.
-	// Clients treat it as CompanionOutdated and say why.
+	// it. Like any build signed with another key (CompanionSignedElsewhere)
+	// only a reinstall replaces it with the bundled build, signed with
+	// Pinky's private key, which deletes the app's data: clients urge the
+	// person to, say why, and replace it once they confirm
+	// (CompanionReplacer). Clients that do not know CompanionReplacer treat
+	// it as CompanionOutdated and say why; their InstallCompanion then
+	// fails with ErrNeedsReplace and changes nothing.
 	CompanionPublicKey CompanionState = "public_key"
 	CompanionNoAPK     CompanionState = "no_apk" // Pinky has no APK to install (a build without it)
 	// CompanionManual: installed and current, its service is off, and the
@@ -1023,6 +1183,33 @@ const (
 	// the phone. The phone's apps, banking apps among them, can see it
 	// while it is on. Clients that do not know it treat it as CompanionOn.
 	CompanionManualOn CompanionState = "manual_on"
+	// CompanionSignedElsewhere: installed, but signed with another key than
+	// the bundled build, other than the old public one (CompanionPublicKey):
+	// a build from elsewhere, such as one built from the source, or one
+	// whose key Android does not show and which refused an update in place.
+	// Android updates an app only with a build signed with the same key, so
+	// only removing it and installing the bundled build replaces it, which
+	// deletes all of the app's data on the phone: its saved API keys,
+	// scheduled tasks, Activity, Memory and settings. Pinky does that only
+	// once the person confirms it (CompanionReplacer). Clients that do not
+	// know it show what they show for a state they do not know (Pinky's
+	// own until 2026-12-06: no card, and the checkup's Update, from the
+	// check's FixUpdateCompanion); whatever they call, InstallCompanion or
+	// CompanionUpdater, fails with ErrNeedsReplace and changes nothing.
+	CompanionSignedElsewhere CompanionState = "signed_elsewhere"
+	// CompanionNewerElsewhere: installed, signed with another key than the
+	// bundled build (any other, the old public one too), and newer than it:
+	// a higher versionCode, as a build from newer source has. Android
+	// refuses an older build over a newer one before any of its other
+	// checks (INSTALL_FAILED_VERSION_DOWNGRADE), so no install over it can
+	// show that the phone takes the bundled build, and Pinky removes
+	// nothing: InstallCompanion, CompanionUpdater and CompanionReplacer fail
+	// with ErrNewerElsewhere and change nothing. Only the person can switch
+	// to the bundled build, by uninstalling the app on the phone, which
+	// deletes its data, and installing it then; the checkup's item says so
+	// (FixReinstallCompanionByHand). Clients that do not know it show what
+	// they show for a state they do not know.
+	CompanionNewerElsewhere CompanionState = "newer_elsewhere"
 )
 
 // CompanionInstaller installs or updates the phone's companion app from the
@@ -1033,8 +1220,70 @@ type CompanionInstaller interface {
 	// InstallCompanion installs or updates it and checks that its service
 	// comes on, which it then is only while an agent works on the phone.
 	// The phone may ask the person to allow the install (Google Play
-	// Protect); the call waits for that, up to ctx.
+	// Protect); the call waits for that, up to ctx. It never removes an
+	// installed app: one signed with another key (CompanionPublicKey,
+	// CompanionSignedElsewhere, or one Android refuses to update in place)
+	// fails with ErrNeedsReplace, unchanged, and a newer one signed with
+	// another key (CompanionNewerElsewhere) with ErrNewerElsewhere.
 	InstallCompanion(ctx context.Context) error
+}
+
+// ErrNeedsReplace means the installed companion app is signed with another
+// key than the bundled one, so Android does not update it in place: only
+// removing it, which deletes all of its data on the phone, and installing
+// the bundled one replaces it. Nothing was changed; the client asks the
+// person, and replaces it with CompanionReplacer once they confirm.
+var ErrNeedsReplace = errors.New("the companion app on the phone is signed with another key, so only a reinstall, which deletes its data, replaces it")
+
+// ErrNewerElsewhere means the installed companion app is signed with another
+// key than the bundled one and is newer than it (CompanionNewerElsewhere).
+// Android refuses the bundled build over it before any other check, so
+// Pinky cannot make sure the phone takes the bundled build, and removes
+// nothing. Nothing was changed. It does not wrap ErrNeedsReplace: clients
+// offer no reinstall, and say that the person can uninstall the app on the
+// phone, which deletes its data, and then install the bundled one.
+var ErrNewerElsewhere = errors.New("the companion app on the phone is a newer build signed with another key, which Android does not replace with an older build, so Pinky removes nothing; uninstall it on the phone, which deletes its data, to install this one")
+
+// CompanionReplacer replaces an installed companion app signed with another
+// key (CompanionPublicKey, CompanionSignedElsewhere, ErrNeedsReplace) with
+// the bundled one. Clients call it only once the person confirmed that the
+// app's data on the phone will be deleted: its saved API keys, scheduled
+// tasks, Activity, Memory and settings.
+//
+// Before it removes anything, it makes sure the phone accepts the bundled
+// APK over USB: it installs it over the old app, which Android refuses only
+// after its other checks, Google Play Protect's and the phone's own rules
+// for installs over USB (Xiaomi's Install via USB) among them. Any other
+// refusal ends it with nothing removed. So does a newer app signed with
+// another key (CompanionNewerElsewhere), with ErrNewerElsewhere, as Android
+// refuses an older build over it before any other check
+// (INSTALL_FAILED_VERSION_DOWNGRADE), whether Pinky knew it before or the
+// install says so. An app that installs over the old one after all is
+// updated in place, data and all; one that is not installed is installed.
+// Then it checks that the service comes on, as InstallCompanion does. The
+// phone may ask the person to allow the install twice, before and after the
+// removal; the call waits, up to ctx.
+type CompanionReplacer interface {
+	ReplaceCompanion(ctx context.Context) (CompanionReplace, error)
+}
+
+// CompanionReplace says what ReplaceCompanion did.
+type CompanionReplace struct {
+	// From and To are the versions before and after, as people read them:
+	// "0.1.0 (75)". From is "" when no app was installed.
+	From, To string
+	// Replaced: the old app was removed, and all of its data on the phone
+	// with it, and the bundled one installed. False when the app was
+	// updated in place, installed afresh, or left as it was (an error).
+	Replaced bool
+	// OldPublicKey: the app it removed was signed with the public key of
+	// the builds until 2026-11-08 (CompanionPublicKey).
+	OldPublicKey bool
+	// Removed: it removed the old app, and its data with it, and then the
+	// bundled one did not install (the error says why). The phone has no
+	// companion app until the person installs it: InstallCompanion, or by
+	// hand.
+	Removed bool
 }
 
 // CompanionStartError is the error InstallCompanion returns when Pinky
@@ -1070,6 +1319,21 @@ const (
 	// accessibility settings. CompanionState says CompanionManual then.
 	CompanionStartSettingIgnored = "setting_ignored"
 )
+
+// AppsNower is a Device whose app list is slow to read, as an iPhone's over
+// Wi-Fi (the installation proxy and SpringBoard's icon layout through the
+// tunnel: seconds, GitHub issue #276), and that keeps the list it read. The
+// gateway finds the app phone_launch and phone_app name in it, and calls
+// Apps for a name the list does not find, which may be an app installed
+// since.
+type AppsNower interface {
+	// AppsNow returns the apps as Apps does, from the list the driver has,
+	// at once, also when Apps would read the list again first: an old one is
+	// read again in the background, for later calls. It waits only when the
+	// driver has no list, none read yet or one an install or uninstall
+	// dropped.
+	AppsNow(ctx context.Context) ([]App, error)
+}
 
 // AppManager installs, updates, uninstalls and stops apps for agents
 // (phone_app, docs/notes/apps.md). The gateway asks the person first and
@@ -1289,15 +1553,18 @@ type Away struct {
 // tailnet address the person enters, for a computer that reaches the
 // tailnet some other way than Tailscale's own app (a proxy with a
 // Tailscale outbound, say), so that the provider cannot read Tailscale's
-// status here. The provider cannot see how this computer routes the
-// traffic either: the connection is only as private as that route.
+// status here, or for a phone that runs Tailscale in userspace, so that
+// the phone does not show its tailnet address. The provider does not check
+// how this computer routes the traffic: the connection is only as private
+// as that route.
 type TailnetByHand interface {
 	// SetAwayAt sets a phone up as SetAway does, at addr, the phone's
 	// tailnet address. The phone must be connected by cable or Wi-Fi.
 	// The address must be in Tailscale's ranges (else ErrNotTailnetAddr)
 	// and the phone's own on its VPN (else ErrAddrNotOnPhone): on its VPN
-	// interface, or on none of its interfaces while a VPN that runs
-	// Tailscale in userspace is up; this
+	// interface, or on none of its interfaces while a VPN is up or
+	// Tailscale on this computer lists it as an Android device online
+	// (Tailscale in userspace on the phone); this
 	// computer must reach the phone there (else ErrAddrUnreachable, or
 	// ErrNotListening when something answers but not the phone's adb);
 	// and what answers there must be this phone (else ErrNotThePhone).
@@ -1318,7 +1585,7 @@ const (
 	AwayNoTailscaleHere  = "tailscale_here"  // Tailscale does not run on this computer
 	AwayNoTailscaleThere = "tailscale_phone" // Tailscale is not connected on the phone, as when another VPN is on
 	AwayOtherTailnet     = "tailscale_other" // the phone's Tailscale is on another tailnet than this computer's
-	AwayNotConnected     = "not_connected"   // the phone is not connected to set it up (cable or Wi-Fi)
+	AwayNotConnected     = "not_connected"   // the phone is not connected to set it up (cable, Wi-Fi, or Tailscale at the port Wireless debugging shows)
 )
 
 // ErrNotListening is wrapped when a phone does not take connections at
@@ -1487,6 +1754,25 @@ type WiFiUser interface {
 	UseOverWiFi(id string)
 }
 
+// NewPhoneHolder is a WiFiUser that can also leave alone a phone it has
+// not used that it reaches on a cable or on this computer, as the person
+// chooses in Settings › Phones (Android: a phone plugged in, an emulator
+// another tool started). Holding, it lists such a phone with
+// SetupConfirmNew, having read no more than its name, model and OS
+// version, and neither marks, prepares nor opens it until the gateway
+// says the phone is the person's (UseOverWiFi). A virtual phone the person
+// started or used from Add phone (VirtualLauncher.StartVirtual) is theirs.
+type NewPhoneHolder interface {
+	// SetAutoAdd turns adding new phones automatically on, which is how a
+	// provider starts, or off.
+	SetAutoAdd(on bool)
+	// Unuse takes back UseOverWiFi for a phone the gateway forgot by
+	// itself (an emulator that went away, whose next run is likely
+	// another phone under the same id): held, the provider lists it as
+	// new again when it comes back.
+	Unuse(id string)
+}
+
 // PhoneTruster is a Provider that checks that a phone reached over the
 // network is the one Pinky set up under its id, and lists one that is not
 // with SetupPhoneChanged.
@@ -1508,6 +1794,18 @@ type DeviceServiceRestarter interface {
 	// system's request for an administrator's password. It returns
 	// ErrCanceled when the person declines.
 	RestartDeviceService(ctx context.Context, reason string) error
+}
+
+// ServerRestarter is a Provider whose phones go through a server on the
+// computer that the person can have it restart when the server cannot
+// reach the phones on the network (SetupServerNoNetwork): Android's adb
+// server. Every phone on that server, also on a cable, and every other
+// program using it (Android Studio, scrcpy) disconnects.
+type ServerRestarter interface {
+	// RestartServer stops the server, whoever started it, and starts the
+	// provider's own. It returns ErrUnsupported when the server is not one
+	// the provider can start, as one on another computer.
+	RestartServer(ctx context.Context) error
 }
 
 // QuietDeviceServiceRestarter is a DeviceServiceRestarter that the person
@@ -1628,6 +1926,17 @@ var (
 	ErrConnDropped = errors.New("the connection to the phone dropped before it answered")
 )
 
+// RetryAfterError is an error of Observe that says when the driver asks
+// the phone again: a read sooner fails at once, without asking it, as an
+// iPhone's reads do while its accessibility service does not answer
+// (GitHub issues #273 and #381). What reads the screen on its own, with no
+// agent waiting for the answer (the task's recording), waits RetryAfter
+// before it reads again. Find it with errors.As.
+type RetryAfterError interface {
+	error
+	RetryAfter() time.Duration
+}
+
 // BusyError is ErrBusy with who holds the phone: By "phone" for Pinky on
 // the phone running a task of its own, Task that task's name when it has
 // one. A driver returns it from Observe and the actions while an agent
@@ -1741,6 +2050,11 @@ const (
 	// service on in the phone's accessibility settings, by hand: the phone
 	// does not let Pinky do it over USB debugging (CompanionManual).
 	FixTurnOnCompanionByHand = "turn_on_companion_by_hand"
+	// FixReinstallCompanionByHand: uninstall Pinky on the phone by hand,
+	// which deletes its data, then install the version Pinky carries: the
+	// installed one is newer and signed with another key, which Pinky cannot
+	// replace (CompanionNewerElsewhere).
+	FixReinstallCompanionByHand = "reinstall_companion_by_hand"
 )
 
 // Setup steps of Android phones, in Info.Setup with the Setup constants:

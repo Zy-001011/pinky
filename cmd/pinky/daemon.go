@@ -39,7 +39,7 @@ func runDaemon(args []string) error {
 	mirror := fs.Bool("mirror", false, "also show the phones in a web browser at "+webmirror.URL()+"; its secret link is printed to a terminal only")
 	mirrorControl := fs.Bool("mirror-control", false, "with --mirror, also let the browser use the phones; the control link is printed to a terminal only")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return flagError(err)
 	}
 	if err := wordsUsageError(fs); err != nil {
 		return err
@@ -191,6 +191,9 @@ func startGateway(c gatewayConfig) (*runningGateway, error) {
 		}
 		return nil, fmt.Errorf("listen on %s: %w", dirs.Socket(), err)
 	}
+	if ln.DataErr != nil {
+		log.Warn("no second socket in the data folder: agents and commands may not find Pinky after a new login", "data", dirs.Data, "err", ln.DataErr)
+	}
 	pol, err := policy.Load(dirs.Rules(), dirs.Apps())
 	if err != nil {
 		ln.Close()
@@ -211,8 +214,12 @@ func startGateway(c gatewayConfig) (*runningGateway, error) {
 		}
 	}
 
+	// Whether new phones wait for the person's Use reaches the providers
+	// before the gateway's first discovery (gateway.Options).
+	settings := loadSettings(filepath.Join(dirs.Config, "settings.json"), log)
 	g, err := gateway.New(gateway.Options{
 		Providers: providers, DataDir: dataDir, Policy: pol, Logger: log,
+		HoldNewPhones:   !settings.AutoAddPhones,
 		ApprovalTimeout: c.ApprovalTimeout, IdleTimeout: c.IdleTimeout, NoScreenshots: c.NoScreenshots,
 		// Fake phones cannot hurt anything, so agents need no first approval
 		// and socket clients may answer approvals (for scripted tests).
@@ -247,6 +254,24 @@ func startGateway(c gatewayConfig) (*runningGateway, error) {
 // Serve answers agents and clients on the socket until ctx ends.
 func (r *runningGateway) Serve(ctx context.Context) error {
 	return r.srv.Serve(ctx, r.ln)
+}
+
+// NewToken replaces the agent token, as the person asks in Settings ›
+// Agents › Remote agents: the file first, so nothing changes when that
+// fails, then what the socket and the HTTP endpoint take. Remote agents'
+// sessions end; agents connected over the socket stay, and those that
+// connect again read the new token from the file.
+func (r *runningGateway) NewToken() (string, error) {
+	tok, err := api.NewToken(r.Dirs.TokenFile())
+	if err != nil {
+		return "", err
+	}
+	r.srv.SetToken(tok)
+	if r.Remote != nil {
+		r.Remote.SetToken(tok)
+	}
+	r.log.Info("made a new agent token")
+	return tok, nil
 }
 
 // Close stops the gateway and releases the socket.

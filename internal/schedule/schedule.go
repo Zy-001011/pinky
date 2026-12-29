@@ -119,7 +119,8 @@ const (
 	Skipped = "skipped"
 )
 
-// Why a run was skipped. Busy and InUse wait a while first (Host.Check).
+// Why a run was skipped. Busy, InUse and Offline wait a while first
+// (Host.Check).
 const (
 	SkipNotRunning = "not_running" // Pinky was not running when it was due
 	SkipLocked     = "locked"      // the phone was locked, or its screen off
@@ -315,7 +316,7 @@ func (s Schedule) Next(after time.Time, local *time.Location) (time.Time, bool) 
 		return n
 	}
 	if s.Repeat == Once {
-		day, err := time.ParseInLocation(time.DateOnly, s.Date, loc)
+		day, err := time.Parse(time.DateOnly, s.Date)
 		if err != nil {
 			return time.Time{}, false
 		}

@@ -49,7 +49,14 @@ func (p *stepsProvider) list(infos ...driver.Info) {
 // newStepsApp is the client on the real gateway, with phones from ps.
 func newStepsApp(t *testing.T, ps ...driver.Provider) *gwApp {
 	t.Helper()
-	g, err := gateway.New(gateway.Options{Providers: ps, Policy: policy.Default(), TrustNewAgents: true,
+	return newStepsAppIn(t, "", ps...)
+}
+
+// newStepsAppIn is newStepsApp on a gateway that keeps its data in dir,
+// "" for none.
+func newStepsAppIn(t *testing.T, dir string, ps ...driver.Provider) *gwApp {
+	t.Helper()
+	g, err := gateway.New(gateway.Options{Providers: ps, Policy: policy.Default(), DataDir: dir, TrustNewAgents: true,
 		DiscoverEvery: 20 * time.Millisecond, NoScreenshots: true})
 	if err != nil {
 		t.Fatal(err)
@@ -377,6 +384,7 @@ func TestAgentWaitsForSetupStep(t *testing.T) {
 			t.Errorf("%s: the handoff card: %q", lang, tt.Texts())
 		}
 	}
+	tt.Advance(pastGuard)
 	if err := tt.Click(locales.NeedsDone()); err != nil {
 		t.Fatal(err)
 	}

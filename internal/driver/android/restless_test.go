@@ -3,6 +3,7 @@ package android
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/png"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/driver/android/adb"
@@ -28,6 +30,8 @@ type restlessPhone struct {
 	focus   string // the focused activity, "package/.Activity"
 	dumps   int    // uiautomator runs
 	fileDmp bool   // the phone cannot dump to /dev/tty
+	w, h    int    // the screen; 0 is 1080x2340
+	sizes   int    // times the phone said its size
 }
 
 func (p *restlessPhone) set(fn func(p *restlessPhone)) {
@@ -63,6 +67,10 @@ func (p *restlessPhone) run(_, svc string) (string, bool) {
 		}
 		return idle, true // what grep let through; there is no file to cat
 	case svc == "shell:wm size":
+		p.sizes++
+		if p.w > 0 {
+			return fmt.Sprintf("Physical size: %dx%d\n", p.w, p.h), true
+		}
 		return "Physical size: 1080x2340\n", true
 	case strings.HasPrefix(svc, "shell:dumpsys window displays | grep -E ' cur="):
 		return "    cur=1080x2340 app=1080x2214 rng=1080x1017-2214x2151\n", true
@@ -247,5 +255,14 @@ func TestObserveRestlessCompanion(t *testing.T) {
 	}
 	if !d.companionInUse() {
 		t.Error("the companion is not on after the restless read")
+	}
+}
+
+// The first line of what uiautomator said is cut on a character.
+func TestADumpErrorKeepsWholeCharacters(t *testing.T) {
+	for _, pad := range []string{"", "a", "ab"} {
+		if s := firstLine([]byte(pad + strings.Repeat("中", 100))); !utf8.ValidString(s) {
+			t.Errorf("the line ends in half a character: %q", s)
+		}
 	}
 }

@@ -551,12 +551,17 @@ func (g *Gateway) trafficDetail(r traffic.Request, steps []StepView, bodies bool
 				msg += fmt.Sprintf(" Its bodies could not be read: %v.", err)
 				break
 			}
-			writeBody := func(title, ct string, body []byte, cut bool) {
+			writeBody := func(title, ct, enc string, body []byte, cut bool) {
 				if len(body) == 0 {
 					return
 				}
-				text, binary := traffic.RedactBody(ct, body)
 				b.WriteString("\n\n" + title)
+				if enc != "" {
+					// Still compressed: its bytes would read as noise.
+					fmt.Fprintf(&b, "\n(%s of %s-encoded %s, not shown)", sizeText(int64(len(body))), enc, strings.TrimSpace(ct+" data"))
+					return
+				}
+				text, binary := traffic.RedactBody(ct, body)
 				if binary {
 					fmt.Fprintf(&b, "\n(%s of %s, not shown)", sizeText(int64(len(body))), strings.TrimSpace(ct+" data"))
 					return
@@ -566,8 +571,8 @@ func (g *Gateway) trafficDetail(r traffic.Request, steps []StepView, bodies bool
 					fmt.Fprintf(&b, "\n… (cut at %s)", sizeText(trafficBodyMax))
 				}
 			}
-			writeBody("Request body:", got.RequestType, got.Request, got.RequestCut)
-			writeBody("Response body:", got.ResponseType, got.Response, got.ResponseCut)
+			writeBody("Request body:", got.RequestType, got.RequestEncoding, got.Request, got.RequestCut)
+			writeBody("Response body:", got.ResponseType, got.ResponseEncoding, got.Response, got.ResponseCut)
 		}
 	}
 	text := b.String()
@@ -594,9 +599,17 @@ func sizeText(n int64) string {
 	case n < 1024:
 		return fmt.Sprintf("%d B", n)
 	case n < 1024*1024:
-		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+		if s := fmt.Sprintf("%.1f", float64(n)/1024); s != "1024.0" {
+			return s + " KB"
+		}
+		return "1.0 MB"
+	case n < 1024*1024*1024:
+		if s := fmt.Sprintf("%.1f", float64(n)/(1024*1024)); s != "1024.0" {
+			return s + " MB"
+		}
+		return "1.0 GB"
 	}
-	return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	return fmt.Sprintf("%.1f GB", float64(n)/(1024*1024*1024))
 }
 
 // notListening says why Pinky's proxy takes no traffic from a phone;

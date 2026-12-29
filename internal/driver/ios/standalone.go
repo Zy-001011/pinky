@@ -59,7 +59,10 @@ func OpenOverTunnel(ctx context.Context, info driver.Info, conn io.ReadWriteClos
 	l.rsdConn = rc
 	time.AfterFunc(rsdLinger, l.closeRSD)
 
-	d := &Device{info: info, l: l, log: logTo(log), done: make(chan struct{}), two: twoScreens(info.Model)}
+	d := &Device{info: info, l: l, log: logTo(log), done: make(chan struct{}), two: twoScreens(info.Model),
+		stuck: stuckRunOf(info.ID)}
+	raxLogTo(info.ID, log)
+	d.initHinge()
 	d.webDbg = startWebDebugPort(l.entry, info.ID, d.done, d.log)
 	if err := d.readDisplays(ctx); err != nil {
 		l.Close()
@@ -67,6 +70,7 @@ func OpenOverTunnel(ctx context.Context, info driver.Info, conn io.ReadWriteClos
 	}
 	go d.idleLoop()
 	go d.orientLoop()
+	d.startWatch()
 	go func() {
 		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()

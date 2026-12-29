@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/DIYgod/pinky/internal/screen"
 )
@@ -131,6 +132,15 @@ func hasPrefixAny(s string, prefixes []string) bool {
 	return false
 }
 
+func hasSuffixAny(s string, suffixes []string) bool {
+	for _, x := range suffixes {
+		if strings.HasSuffix(s, x) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsAny(s string, subs []string) bool {
 	for _, x := range subs {
 		if strings.Contains(s, x) {
@@ -138,6 +148,54 @@ func containsAny(s string, subs []string) bool {
 		}
 	}
 	return false
+}
+
+// cutLeadIns removes the words before a CJK label's verb that say when or
+// how: "立即免密支付" is "支付".
+func cutLeadIns(core string) string {
+	for {
+		rest := core
+		for _, l := range cjkLeadIns {
+			rest = strings.TrimPrefix(rest, l)
+		}
+		if rest == core {
+			return core
+		}
+		core = rest
+	}
+}
+
+// startsAction reports whether a CJK label's core starts with one of the
+// verbs, also after a lead-in ("继续安装") or, in a label as short as a
+// button's, a conjunction ("同意并支付", "確認して購入").
+func startsAction(core string, verbs []string) bool {
+	if hasPrefixAny(core, verbs) || hasPrefixAny(cutLeadIns(core), verbs) {
+		return true
+	}
+	if len([]rune(core)) > maxCJKRunes {
+		return false // a text that mentions the verb, not a button
+	}
+	for _, v := range verbs {
+		for _, joint := range []string{"并", "並", "して", "하고", "및"} {
+			if strings.Contains(core, joint+v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// afterAffirmative returns what follows an affirmative word and "and" or
+// "to": "pay" in "Yes, pay", "Agree and pay" and "Proceed to pay". It is
+// empty for other labels.
+func afterAffirmative(ws []string) []string {
+	if len(ws) < 2 || !affirmativeWords[ws[0]] {
+		return nil
+	}
+	if len(ws) > 2 && jointWords[ws[1]] {
+		return ws[2:]
+	}
+	return ws[1:]
 }
 
 // isCommitLabel reports whether a button label is a commit, in any
@@ -151,16 +209,8 @@ func isCommitLabel(label string) bool {
 		if core == "" || len([]rune(core)) > maxCJKRunes || containsAny(core, cjkNegatives) {
 			return false
 		}
-		if hasPrefixAny(core, cjkCommitPrefixes) {
+		if startsAction(core, cjkCommitPrefixes) {
 			return true
-		}
-		// "同意并支付", "確認して購入": a commit after a conjunction.
-		for _, p := range cjkCommitPrefixes {
-			for _, joint := range []string{"并", "並", "して", "하고", "및"} {
-				if strings.Contains(core, joint+p) {
-					return true
-				}
-			}
 		}
 		// Mixed labels such as "Send 发送" fall through to the word check.
 	}
@@ -174,8 +224,8 @@ func isCommitLabel(label string) bool {
 	if commitVerbs[ws[0]] || startsWithPhrase(ws, commitPhrases) {
 		return true
 	}
-	// "Yes, delete", "OK, send it".
-	if affirmativeWords[ws[0]] && len(ws) >= 2 && (commitVerbs[ws[1]] || startsWithPhrase(ws[1:], commitPhrases)) {
+	// "Yes, delete", "OK, send it", "Agree and pay", "Proceed to checkout".
+	if rest := afterAffirmative(ws); len(rest) > 0 && (commitVerbs[rest[0]] || startsWithPhrase(rest, commitPhrases)) {
 		return true
 	}
 	// "Slide to pay", "Swipe to confirm", "Tap to send".
@@ -278,14 +328,19 @@ func screenAsksCommit(s *screen.Screen, target *screen.Element) bool {
 
 func isInstallLabel(label string) bool {
 	if hasCJK(label) {
-		return hasPrefixAny(cjkCore(label), cjkInstallPrefixes)
+		core := cjkCore(label)
+		for _, all := range []string{"全部", "すべて", "모두"} {
+			core = strings.TrimPrefix(core, all)
+		}
+		return startsAction(core, cjkInstallPrefixes)
 	}
 	ws := labelWords(label)
 	if len(ws) == 0 {
 		// A price alone, such as "$4.99", buys an app in a store.
 		return hasCurrency(label)
 	}
-	return len(ws) <= maxCommitWords && installVerbs[ws[0]]
+	rest := afterAffirmative(ws)
+	return len(ws) <= maxCommitWords && (installVerbs[ws[0]] || len(rest) > 0 && installVerbs[rest[0]])
 }
 
 func isCallTarget(e *screen.Element) bool {
@@ -301,13 +356,15 @@ func isCallTarget(e *screen.Element) bool {
 	}
 	label := e.Label
 	if hasCJK(label) {
-		return hasPrefixAny(cjkCore(label), cjkCallPrefixes)
+		return startsAction(cjkCore(label), cjkCallPrefixes)
 	}
 	ws := labelWords(label)
 	if len(ws) == 0 || len(ws) > maxCommitWords {
 		return false
 	}
-	return callWords[ws[0]] || startsWithPhrase(ws, callPhrases)
+	rest := afterAffirmative(ws)
+	return callWords[ws[0]] || startsWithPhrase(ws, callPhrases) ||
+		len(rest) > 0 && (callWords[rest[0]] || startsWithPhrase(rest, callPhrases))
 }
 
 func isSettingLabel(label string) bool {
@@ -343,13 +400,21 @@ func screenHasCurrency(s *screen.Screen) bool {
 // one of these words, or a CJK label of one of cjkSendLabels.
 var sendWords = words("send", "enviar", "envoyer", "senden", "absenden", "invia", "inviare", "отправить")
 
-var cjkSendLabels = []string{"发送", "傳送", "發送", "送信", "보내기", "전송"}
+// sendPhrases are such labels that name the message too (GitHub issue #450).
+var sendPhrases = phrases("send message", "send a message", "send reply", "enviar mensaje", "enviar mensagem",
+	"envoyer le message", "envoyer un message", "nachricht senden", "invia messaggio", "отправить сообщение")
 
-// isSendLabel reports whether a label says only "send", in any supported
-// language: "Send", "发送", "送信". "Send money", "发送红包" or "Send
-// $20" say more, and are not.
+var cjkSendLabels = []string{"发送", "傳送", "發送", "送信", "보내기", "전송",
+	"发送消息", "发送信息", "傳送訊息", "發送訊息", "メッセージを送信", "메시지 보내기", "메시지보내기", "메시지 전송", "메시지전송"}
+
+// isSendLabel reports whether a label says only to send, or to send a
+// message, in any supported language: "Send", "Send message", "发送",
+// "送信". "Send money", "发送红包", "Send message $20" say more, and are not.
 func isSendLabel(label string) bool {
 	if hasCJK(label) {
+		if strings.ContainsFunc(label, unicode.IsDigit) {
+			return false // an amount, perhaps, which cjkCore drops
+		}
 		core := cjkCore(label)
 		for _, l := range cjkSendLabels {
 			if core == l {
@@ -359,7 +424,39 @@ func isSendLabel(label string) bool {
 		return false
 	}
 	ws := tokenize(label)
-	return len(ws) == 1 && sendWords[ws[0]]
+	if len(ws) == 1 {
+		return sendWords[ws[0]]
+	}
+	for _, p := range sendPhrases {
+		if len(ws) == len(p) && equalWords(ws, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// signOutPhrases and cjkSignOutLabels are labels that only sign out.
+// "Sign off" (approve) and 注销 (also: delete the account) may mean more.
+var signOutPhrases = phrases("sign out", "log out", "logout", "se déconnecter", "cerrar sesión",
+	"esci dall'account", "выйти из аккаунта")
+
+var cjkSignOutLabels = []string{"退出登录", "登出", "ログアウト", "ログアウトする", "로그아웃", "로그아웃하기"}
+
+// isSignOutLabel reports whether a label says only to sign out, which moves
+// no money: an amount elsewhere on the screen does not make the tap a
+// payment (GitHub issue #409). It stays a commit. "Sign out and pay" says
+// more, and is none.
+func isSignOutLabel(label string) bool {
+	if hasCJK(label) {
+		return contains(cjkSignOutLabels, cjkCore(label))
+	}
+	ws := tokenize(label)
+	for _, p := range signOutPhrases {
+		if len(ws) == len(p) && equalWords(ws, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // bareNumberRe matches a field's text that is a number alone, as a
@@ -371,14 +468,15 @@ var bareNumberRe = regexp.MustCompile(`^[\s+\-]*\d[\d.,\s]*$`)
 // the chat's history, does not make the tap a payment (GitHub issue #132).
 // It stays a commit, which the person's rules for sending messages judge.
 //
-// It takes all of: a label that says only "send" (isSendLabel); an app
+// It takes all of: a label that says only to send (isSendLabel); an app
 // outside the finance and store categories; exactly one text field on the
 // screen that is not a search box, the composer, which is no password or
-// code field and sits on the button's row (sameRow); and no text field,
-// search boxes included, that holds or is named by an amount or holds a
-// number alone. It does not hold without bounds for the button and the
-// field. A wallet's "Send" below its amount field, or on a confirmation
-// page without a field, stays a payment. When unsure, the tap is a payment.
+// code field and sits on the button's row (sameRow); no text field, search
+// boxes included, that holds or is named by an amount or holds a number
+// alone; and no amount beside the button, on its row. It does not hold
+// without bounds for the button and the field. A wallet's "Send" below its
+// amount field, or on a confirmation page without a field, stays a payment.
+// When unsure, the tap is a payment.
 func sendsChatMessage(t *screen.Element, s *screen.Screen, cats []string) bool {
 	if t == nil || s == nil || t.Bounds.Empty() || !isSendLabel(t.Label) ||
 		contains(cats, CatFinance) || contains(cats, CatStores) {
@@ -388,6 +486,9 @@ func sendsChatMessage(t *screen.Element, s *screen.Screen, cats []string) bool {
 	for i := range s.Elements {
 		e := &s.Elements[i]
 		if !isInput(e) {
+			if y := e.Bounds.Center().Y; hasCurrency(e.Label) && !e.Bounds.Empty() && y >= t.Bounds.Y && y < t.Bounds.Y+t.Bounds.H {
+				return false // a price beside the button: what sending costs
+			}
 			continue
 		}
 		if hasCurrency(e.Label) || hasCurrency(e.Content) || bareNumberRe.MatchString(e.Content) {
@@ -424,21 +525,96 @@ func looksLikeURL(s string) bool {
 	return !strings.ContainsAny(s, " \t") && domainRe.MatchString(s)
 }
 
-// IsSearchField reports whether an input is a search box, by its label or
-// resource id.
+// IsSearchField reports whether an input is a search box: its name says
+// that search is what it is for (namesSearch), or its resource id names
+// search (idNamesSearch). Its name is fieldName: its label, or its
+// placeholder once it holds text, but not the text typed into it. What
+// someone typed says nothing about the field: a chat's compose field that
+// holds "Did you find it?" stays one, whose Enter sends the message, and a
+// search box that only its placeholder names stays one once the agent has
+// typed into it (GitHub issue #269). Nor does a search word elsewhere in
+// its name: "Message #find-a-job", a channel's compose field, sends.
 func IsSearchField(e *screen.Element) bool {
 	if e == nil {
 		return false
 	}
-	text := strings.ToLower(e.Label + " " + e.ID)
-	return containsAny(text, searchWords)
+	return namesSearch(fieldName(e)) || idNamesSearch(e.ID)
+}
+
+// mentionRe matches a channel or someone a name mentions, up to the next
+// space: "#find-a-job", "@sam".
+var mentionRe = regexp.MustCompile(`[#＃@＠]\S*`)
+
+// namesSearch reports whether a field's name says that search is what the
+// field is for: a search word where the name's language puts what a field
+// does, once the channels and people it mentions are left out (mentionRe).
+// That is:
+//
+//   - first: "Search", "Search messages", "Find in conversation", "Buscar",
+//     "搜索本地或网络结果", "검색어를 입력하세요";
+//   - last, in Japanese and Korean: "YouTube を検索", "채팅방 검색";
+//   - in Chinese, last after 在 ("在微信中搜索"), or anywhere after a
+//     prompt to type ("请输入搜索内容", "输入关键词搜索"). Elsewhere it may
+//     end the name of a group a compose field sends to ("发送给 专利检索").
+//
+// A search word anywhere else does not count: in the channel or person a
+// compose field names ("Message #search-team", "Message Findlay Smith"),
+// or in a field that does more than search ("Ask Meta AI or Search"). Enter
+// in such a field asks once more, which costs less than a message sent
+// without asking.
+func namesSearch(name string) bool {
+	name = strings.TrimSpace(mentionRe.ReplaceAllString(name, " "))
+	if name == "" {
+		return false
+	}
+	if isSearchLabel(name) {
+		return true
+	}
+	if ws := tokenize(name); len(ws) > 0 && searchWords[ws[0]] {
+		return true
+	}
+	if !hasCJK(name) {
+		return false
+	}
+	core := cjkCore(name)
+	if hasPrefixAny(core, cjkSearchWords) || hasSuffixAny(core, []string{"検索", "검색"}) ||
+		(strings.HasPrefix(core, "在") && hasSuffixAny(core, cjkSearchWords)) {
+		return true
+	}
+	for _, p := range cjkTypePrompts {
+		if rest, ok := strings.CutPrefix(core, p); ok && containsAny(rest, cjkSearchWords) {
+			return true
+		}
+	}
+	return false
+}
+
+// idNamesSearch reports whether a field's resource id or identifier names
+// search: one of its words (identifierWords) is a search word ("query",
+// "search_src_text"), or has "search" in it ("searchbox", "edtsearch") and
+// is no "research". An Android id's package, before ":id/", names the app
+// and not the field: in "com.google.android.googlequicksearchbox" every
+// field would be a search box.
+func idNamesSearch(id string) bool {
+	if _, after, ok := strings.Cut(id, ":id/"); ok {
+		id = after
+	}
+	for _, w := range identifierWords(id) {
+		if searchWords[w] || (strings.Contains(w, "search") && !strings.Contains(w, "research")) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsSearchBox reports whether a text field typed into is a search box:
 // target, the field, reads as one (IsSearchField) or sits where a search
 // box does (searchBoxByPlace), or, when the screen shows no field with
 // focus (target nil), the field is one the app draws itself and the
-// screen shows a search box at its top (impliedSearchBox).
+// screen shows a search box at its top (impliedSearchBox). It decides
+// where read-only may type, not whether Enter sends: Enter in a box known
+// only by its place or its drawn placeholder still sends (see detect's
+// OpType).
 func IsSearchBox(target *screen.Element, s *screen.Screen) bool {
 	if target != nil {
 		return IsSearchField(target) || searchBoxByPlace(target, s)
@@ -458,12 +634,20 @@ func IsSearchBox(target *screen.Element, s *screen.Screen) bool {
 //   - it is one line high and sits in the top quarter of the screen, where
 //     apps put their search box; a chat's or a comment's compose field
 //     sits at the bottom, above the keyboard;
-//   - on its row, a "Search" button or text ("搜索", "検索"), or a button
-//     whose resource id names search (a magnifier icon); or, anywhere on
-//     the screen, a search page's heading: "历史搜索", "Recent searches".
+//   - on its row, and not inside it, a "Search" button or text ("搜索",
+//     "検索"), a button whose resource id names search (a magnifier icon),
+//     or a button that says only that it closes search ("Close search",
+//     "关闭搜索", "検索を閉じる"; closesSearch); or, anywhere on the screen,
+//     a text that is all of a search page's heading: "历史搜索", "Recent
+//     searches", "Recent mail searches" (isSearchHeading); or, in the
+//     field, a text that reads as a search box's name: its placeholder,
+//     which the app draws on its own (isSearchPlaceholder). Proton Mail's
+//     search box names nothing; "Close search" beside it and "Recent mail
+//     searches" below say what it is (GitHub issue #281).
 //
 // A "Send" or "Post" button beside a field at the top does not count, nor
-// do search words in a message's text.
+// does a bare "Close" or "Cancel", nor do search words in a message's text
+// ("I cleared my recent mail searches").
 func searchBoxByPlace(target *screen.Element, s *screen.Screen) bool {
 	if target == nil || s == nil || s.Height <= 0 || target.Bounds.Empty() || !isInput(target) ||
 		IsCredentialField(target) || hasCurrency(target.Label) || hasCurrency(target.Content) {
@@ -486,11 +670,23 @@ func searchBoxByPlace(target *screen.Element, s *screen.Screen) bool {
 			continue
 		}
 		if isSearchHeading(e.Label) ||
-			sameRow(b, e.Bounds) && !overlaps(b, e.Bounds) && isSearchButton(e) {
+			sameRow(b, e.Bounds) && !overlaps(b, e.Bounds) && (isSearchButton(e) || closesSearch(e)) ||
+			isSearchPlaceholder(b, e) {
 			signal = true
 		}
 	}
 	return signal
+}
+
+// isSearchPlaceholder reports whether e, no text field, is the placeholder
+// of the field at b that the app draws as a text of its own: a text that
+// lies in the field and reads as a search box's name (IsSearchField).
+// WeChat's search box on iPhone names nothing, and its placeholder,
+// "搜索本地或网络结果", comes as a text over it (GitHub issue #269). A
+// button or link in a field is no placeholder.
+func isSearchPlaceholder(b screen.Rect, e *screen.Element) bool {
+	return e.Role != screen.RoleButton && e.Role != screen.RoleLink &&
+		b.Contains(e.Bounds.Center()) && IsSearchField(e)
 }
 
 // searchBoxMaxHeight bounds a one-line field: at most an eighth of the
@@ -516,11 +712,41 @@ var cjkSearchLabels = []string{"搜索", "搜尋", "搜", "搜一搜", "检索",
 var searchLabelWords = words("search", "find", "buscar", "rechercher", "suchen", "pesquisar", "cerca", "cercare",
 	"поиск", "найти", "искать")
 
-// searchHeadings head a search page's history and suggestions.
+// searchHeadings head a search page's history and suggestions. English
+// ones such as "Recent searches" follow searchHeadingStarts instead.
 var searchHeadings = []string{
 	"历史搜索", "搜索历史", "最近搜索", "搜索发现", "热门搜索", "大家都在搜", "猜你想搜",
 	"歷史搜尋", "搜尋紀錄", "最近搜尋", "熱門搜尋", "検索履歴", "最近の検索", "最近検索した項目", "최근 검색어",
-	"recent searches", "search history", "recent search", "popular searches", "trending searches",
+	"search history", "recent search",
+}
+
+// searchHeadingStarts start an English heading of a search page's history
+// or suggestions that ends in "searches", with at most maxHeadingTopic
+// words between that say what was searched (isSearchHeading): "Recent
+// searches", "Recent mail searches" (Proton Mail's, GitHub issue #281),
+// "Trending video searches".
+var searchHeadingStarts = words("recent", "popular", "trending", "previous")
+
+// maxHeadingTopic bounds the words between one of searchHeadingStarts and
+// "searches" in a heading.
+const maxHeadingTopic = 2
+
+// closeSearchPhrases and cjkCloseSearchLabels are labels of a button that
+// closes search and says nothing more (closesSearch), in the languages of
+// searchLabelWords and cjkSearchLabels.
+var closeSearchPhrases = phrases(
+	"close search", "exit search", "cancel search",
+	"cerrar búsqueda", "cancelar búsqueda", "salir de la búsqueda",
+	"fermer la recherche", "annuler la recherche", "quitter la recherche",
+	"suche schließen", "suche beenden", "suche abbrechen",
+	"fechar pesquisa", "cancelar pesquisa", "sair da pesquisa",
+	"chiudi ricerca", "annulla ricerca", "esci dalla ricerca",
+	"закрыть поиск", "отменить поиск", "выйти из поиска",
+)
+
+var cjkCloseSearchLabels = []string{
+	"关闭搜索", "取消搜索", "退出搜索", "關閉搜尋", "關閉搜索", "取消搜尋", "退出搜尋",
+	"検索を閉じる", "検索をキャンセル", "検索を終了", "검색 닫기", "검색 취소", "검색 종료",
 }
 
 // isSearchButton reports whether e, on a text field's row, searches: its
@@ -564,7 +790,11 @@ func isSearchLabel(label string) bool {
 	return len(ws) == 1 && searchLabelWords[ws[0]]
 }
 
-// isSearchHeading reports whether a label is a search page's heading.
+// isSearchHeading reports whether a label is all of a search page's
+// heading: one of searchHeadings, or one of searchHeadingStarts, at most
+// maxHeadingTopic words and "searches" ("Recent mail searches"). A text
+// that says more, as a message does ("I cleared my recent mail searches"),
+// is none.
 func isSearchHeading(label string) bool {
 	l := strings.ToLower(strings.TrimSpace(label))
 	if hasCJK(l) {
@@ -575,6 +805,33 @@ func isSearchHeading(label string) bool {
 			h = cjkCore(h)
 		}
 		if l == h {
+			return true
+		}
+	}
+	ws := tokenize(label)
+	return len(ws) >= 2 && len(ws) <= maxHeadingTopic+2 && searchHeadingStarts[ws[0]] && ws[len(ws)-1] == "searches"
+}
+
+// closesSearch reports whether e, a button or an icon, closes search and
+// says nothing more: "Close search", "Exit search", "Cancel search",
+// "关闭搜索", "検索を閉じる". A text that says so is no button, and a bare
+// "Close" or "Cancel" may close anything.
+func closesSearch(e *screen.Element) bool {
+	if e.Role != screen.RoleButton && e.Role != screen.RoleImage {
+		return false
+	}
+	if hasCJK(e.Label) {
+		core := cjkCore(e.Label)
+		for _, l := range cjkCloseSearchLabels {
+			if core == cjkCore(l) {
+				return true
+			}
+		}
+		return false
+	}
+	ws := tokenize(e.Label)
+	for _, p := range closeSearchPhrases {
+		if len(p) == len(ws) && equalWords(ws, p) {
 			return true
 		}
 	}
@@ -620,32 +877,50 @@ func impliedSearchBox(s *screen.Screen) bool {
 // field for the "otp" or "code" inside a longer word (GitHub issue #47). A
 // password word counts anywhere in both.
 func IsCredentialField(e *screen.Element) bool {
+	return CredentialSign(e) != ""
+}
+
+// What made a field a credential field (CredentialSign): the system's
+// mark, its name, or its identifier, which agents do not see.
+const (
+	SignSecure = "secure"
+	SignName   = "name"
+	SignID     = "identifier"
+)
+
+// CredentialSign returns what makes e a credential field (SignSecure,
+// SignName or SignID), or "" when it is none. It says which, never the
+// word, so that a refusal can tell a person why without the field's text.
+func CredentialSign(e *screen.Element) string {
 	if e == nil {
-		return false
+		return ""
 	}
 	if e.Has(screen.StatePassword) {
-		return true
+		return SignSecure
 	}
 	label, id := strings.ToLower(fieldName(e)), strings.ToLower(e.ID)
-	if containsAny(label, passwordWords) || containsAny(id, passwordWords) {
-		return true
+	if containsAny(label, passwordWords) {
+		return SignName
+	}
+	if containsAny(id, passwordWords) {
+		return SignID
 	}
 	idw := identifierWords(e.ID)
 	if containsAny(label, otpNegatives) || idHasAny(id, idw, otpNegatives) {
-		return false
+		return ""
 	}
-	if containsAny(label, otpWords) || idHasAny(id, idw, otpWords) {
-		return true
+	if containsAny(label, otpWords) || anyWord(tokenize(label), otpTokens) {
+		return SignName
 	}
-	if anyWord(tokenize(label), otpTokens) || anyWord(idw, otpTokens) {
-		return true
+	if idHasAny(id, idw, otpWords) || anyWord(idw, otpTokens) {
+		return SignID
 	}
 	for _, w := range idw {
 		if isIDCodeWord(w) {
-			return true
+			return SignID
 		}
 	}
-	return false
+	return ""
 }
 
 // fieldName is what a text field is called: its label without the text
@@ -668,6 +943,15 @@ func fieldName(e *screen.Element) string {
 			name = n
 		}
 	}
+	// A name runs a line or two. Longer, it is what the field holds, as an
+	// editor on iOS that labels itself with its text shows it: a 42,000
+	// character configuration that had a passcode key in it was taken for
+	// a passcode field (GitHub issue #67, Quantumult X on iOS 27.3).
+	if !isName(name) {
+		if name = e.Hint; !isName(name) {
+			name = ""
+		}
+	}
 	// Android drivers label an unnamed field by the end of its resource id
 	// ("com.app:id/footprint_text" gives "footprint_text"), iOS by its
 	// identifier.
@@ -675,6 +959,18 @@ func fieldName(e *screen.Element) string {
 		name = ""
 	}
 	return name
+}
+
+// The longest field name: a line or two, such as "Enter the 6-digit
+// verification code we sent to your phone number ending in 1234".
+const (
+	maxNameLines = 2
+	maxNameRunes = 120
+)
+
+// isName reports whether a field's label is short enough to be its name.
+func isName(s string) bool {
+	return strings.Count(s, "\n") < maxNameLines && utf8.RuneCountInString(s) <= maxNameRunes
 }
 
 // identifierWords splits an identifier into lower-case words: at anything
@@ -760,8 +1056,36 @@ func isIDCodeWord(w string) bool {
 	return false
 }
 
+// keyPress returns the tap that a key or typed text comes to when a button
+// has the focus instead of a text field: Android presses the focused button
+// on Enter and on a space, which typing without a field sends as keys. It
+// reports false for anything else.
+func (in Input) keyPress() (Input, bool) {
+	if in.Target == nil || isInput(in.Target) {
+		return in, false
+	}
+	switch {
+	case in.Op == OpKey && in.Key == "enter":
+	case in.Op == OpType && (in.Submit || strings.ContainsAny(in.Text, " \n\r")):
+	default:
+		return in, false
+	}
+	in.Op = OpTap
+	return in, true
+}
+
 func isInput(e *screen.Element) bool {
 	return e != nil && (e.Role == screen.RoleInput || e.Has(screen.StateEditable))
+}
+
+// MovesMoney reports whether an element says by itself that it moves money:
+// Pay or Buy, or a commit with an amount in its label.
+func MovesMoney(e *screen.Element) bool {
+	if e == nil {
+		return false
+	}
+	commit, money := commitParts(e)
+	return money || isMoneyIcon(e) || commit && hasCurrency(e.Label)
 }
 
 // commitParts reports whether an element's label commits, and whether
@@ -835,11 +1159,12 @@ func detect(in Input, cats []string) []Kind {
 			add(ChangeSetting)
 		}
 		// A payment: a commit that moves money by itself, or any commit on
-		// a screen that shows an amount, but for a chat's send button,
-		// whose message an amount in the chat's history does not make one.
+		// a screen that shows an amount, but for signing out and a chat's
+		// send button, whose message an amount in the chat's history does
+		// not make one.
 		if (hasKind(kinds, Commit) || hasKind(kinds, InstallApp)) &&
 			(money || isMoneyIcon(t) || hasCurrency(label) ||
-				(screenHasCurrency(in.Screen) && (hasKind(kinds, InstallApp) || !sendsChatMessage(t, in.Screen, cats)))) {
+				(screenHasCurrency(in.Screen) && (hasKind(kinds, InstallApp) || !isSignOutLabel(label) && !sendsChatMessage(t, in.Screen, cats)))) {
 			add(Payment)
 		}
 	case OpSwipe:
@@ -847,22 +1172,38 @@ func detect(in Input, cats []string) []Kind {
 		// Only a slider commits by a swipe: a swipe that starts on anything
 		// else, a list or a button in it ("删除订单" in an order list),
 		// scrolls.
-		if t == nil || !slidesAlong(t, in.Move) {
-			break
+		if t != nil && slidesAlong(t, in.Move) {
+			if commit, money := commitParts(t); commit || isCommitIcon(t) {
+				add(Commit)
+				if money || isMoneyIcon(t) || hasCurrency(label) || screenHasCurrency(in.Screen) {
+					add(Payment)
+				}
+			}
 		}
-		if commit, money := commitParts(t); commit || isCommitIcon(t) {
-			add(Commit)
-			if money || isMoneyIcon(t) || hasCurrency(label) || screenHasCurrency(in.Screen) {
-				add(Payment)
+		// The phone may take it for a tap: whatever a tap there does.
+		if in.mayTap() {
+			tap := in
+			tap.Op = OpTap
+			for _, k := range detect(tap, cats) {
+				add(k)
 			}
 		}
 	case OpType:
-		// A line break may press Enter, which sends in many chat apps.
+		// A line break may press Enter, which sends in many chat apps. Only
+		// a field that names itself a search box (IsSearchField) sends
+		// nothing. One known as a search box only by where it sits or by the
+		// placeholder drawn over it (searchBoxByPlace, isSearchPlaceholder:
+		// WeChat's search on iPhone) still sends, though read-only may type
+		// into it (IsSearchBox): else a chat's compose field with a text that
+		// names search lying over it would send a message without asking.
+		// Where sending asks, that costs one more question in such a box, and
+		// read-only refuses Enter there; WeChat shows results as one types.
 		submit := in.Submit || strings.ContainsAny(in.Text, "\n\r")
 		if submit && (has(CatMessaging) || has(CatSocial)) && !IsSearchField(t) {
 			add(SendMessage)
 		}
 	case OpKey:
+		// Enter sends as a typed line break does, above.
 		if in.Key == "enter" && (has(CatMessaging) || has(CatSocial)) && !IsSearchField(t) {
 			add(SendMessage)
 		}
@@ -894,6 +1235,44 @@ func slidesAlong(t *screen.Element, move screen.Point) bool {
 		return true
 	}
 	return !(t.Bounds.W > t.Bounds.H && 3*abs(move.X) < abs(move.Y))
+}
+
+// defaultWobble is how far, in pixels, a finger may move and still tap when
+// the size of the screen is unknown.
+const defaultWobble = 30
+
+// mayTap reports whether the phone may take a swipe or drag for a tap on
+// in.Target. Phones do so when the finger hardly moves: Android allows 8 dp
+// and iOS about 10 points, both under 3% of a phone's width. They also press
+// a button, where nothing scrolls, when the finger moves further but lets go
+// on it. Something that scrolls, or covers a sixth of the screen or more (a
+// page, a web view), is no such button: a longer move on it scrolls.
+func (in Input) mayTap() bool {
+	if in.Op != OpSwipe || in.Stroke == nil {
+		return false
+	}
+	w, h := 0, 0
+	if in.Screen != nil {
+		w, h = in.Screen.Width, in.Screen.Height
+	}
+	wobble := defaultWobble
+	if w > 0 && h > 0 {
+		wobble = max(min(w, h)*3/100, 1)
+	}
+	from, to := in.Stroke.From, in.Stroke.To
+	if abs(to.X-from.X) <= wobble && abs(to.Y-from.Y) <= wobble {
+		return true
+	}
+	t := in.Target
+	if t == nil || t.Has(screen.StateScrollable) || t.Role == screen.RoleList || (w > 0 && h > 0 && t.Bounds.W*t.Bounds.H*6 >= w*h) {
+		return false
+	}
+	b := t.Bounds
+	if t.Source == screen.SourceOCR {
+		// The box hugs the letters; the button reaches about a line further.
+		b = screen.Rect{X: b.X - b.H, Y: b.Y - b.H, W: b.W + 2*b.H, H: 3 * b.H}
+	}
+	return b.Contains(from) && b.Contains(to)
 }
 
 func abs(n int) int {

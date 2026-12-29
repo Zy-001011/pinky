@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	keyguardCmd = `dumpsys window policy | grep -E 'showing=|mIsShowing=|isKeyguardShowing=|mShowingLockscreen=|isStatusBarKeyguard='`
+	keyguardCmd = `dumpsys window policy | grep -E 'showing=|mIsShowing=|isKeyguardShowing=|mShowingLockscreen=|isStatusBarKeyguard=|^ *secure='`
 	// imeWindowCmd reads the keyboard window from the window manager,
 	// which is much faster than `dumpsys input_method` (that also dumps
 	// the keyboard app: 1.7 s on the Pixel).
@@ -51,6 +51,7 @@ func (d *Device) ObserveWithText(ctx context.Context, opt driver.ObserveOptions)
 	src := textSource{
 		shot:  d.screencap,
 		moved: d.movedSince(0),
+		langs: d.lang.Languages,
 	}
 	if d.info.Connection != "usb" {
 		// Over Wi-Fi a screenshot's PNG (1 to 2 MB) takes seconds to come,
@@ -309,9 +310,43 @@ func (d *Device) observeDump(ctx context.Context) (*screen.Screen, textScan, err
 
 // dumpUI runs `uiautomator dump`, writing to /dev/tty so the XML comes back
 // on stdout, or to a temporary file on phones where that does not work.
+//
+// When ctx ends it returns at once, but the dump is seen through behind it,
+// with dumpMu held: uiautomator may run on without its connection, and puts
+// the screen's rotation back when it ends (setRotation).
 func (d *Device) dumpUI(ctx context.Context) (*uiTree, error) {
-	d.dumpMu.Lock()
-	defer d.dumpMu.Unlock()
+	type result struct {
+		tree *uiTree
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		d.dumpMu.Lock()
+		defer d.dumpMu.Unlock()
+		if err := ctx.Err(); err != nil { // cancelled before its turn came
+			done <- result{nil, err}
+			return
+		}
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dumpTimeout)
+		defer cancel()
+		t, err := d.dumpLocked(dctx)
+		done <- result{t, err}
+	}()
+	select {
+	case r := <-done:
+		return r.tree, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// dumpTimeout bounds one dump: uiautomator gives up on a screen that never
+// stops changing after about 10 s. It is shorter than the time the gateway
+// gives to putting a task's changes back, which may wait for a dump.
+const dumpTimeout = 20 * time.Second
+
+// dumpLocked is dumpUI's dump. Callers hold d.dumpMu.
+func (d *Device) dumpLocked(ctx context.Context) (*uiTree, error) {
 	if !d.dumpFile {
 		out, err := d.client.Exec(ctx, d.info.ID, "uiautomator dump /dev/tty")
 		if err != nil {
@@ -367,7 +402,7 @@ func firstLine(out []byte) string {
 		s = s[:i]
 	}
 	if len(s) > 200 {
-		s = s[:200]
+		s = strings.ToValidUTF8(s[:200], "")
 	}
 	return s
 }
@@ -392,21 +427,32 @@ func (d *Device) Screenshot(ctx context.Context) (image.Image, error) {
 // Locked implements driver.LockReporter: true while the lock screen is
 // showing, even when an app such as an alarm covers it.
 func (d *Device) Locked(ctx context.Context) (bool, error) {
+	locked, _, err := d.LockState(ctx)
+	return locked, err
+}
+
+// LockState implements driver.OpenLockReporter: open is what the window
+// manager last heard of the lock's kind. Should a PIN have been set since,
+// Unlock without one finds the PIN pad and enters nothing.
+func (d *Device) LockState(ctx context.Context) (locked, open bool, err error) {
 	out, err := d.client.Shell(ctx, d.info.ID, keyguardCmd)
 	if err != nil {
-		return false, wrapErr(err)
+		return false, false, wrapErr(err)
 	}
-	if showing, ok := parseKeyguard(string(out)); ok {
-		return showing, nil
-	}
-	// Some builds keep the flag only in the full window dump.
-	out, err = d.client.Shell(ctx, d.info.ID, `dumpsys window | grep -E 'isKeyguardShowing=|mShowingLockscreen=|isStatusBarKeyguard='`)
-	if err != nil {
-		return false, wrapErr(err)
-	}
+	open = parseKeyguardOpen(string(out))
 	showing, ok := parseKeyguard(string(out))
 	if !ok {
-		return false, errors.New("android: cannot tell whether the phone is locked")
+		// Some builds keep the flag only in the full window dump.
+		out, err = d.client.Shell(ctx, d.info.ID, `dumpsys window | grep -E 'isKeyguardShowing=|mShowingLockscreen=|isStatusBarKeyguard='`)
+		if err != nil {
+			return false, false, wrapErr(err)
+		}
+		if showing, ok = parseKeyguard(string(out)); !ok {
+			return false, false, errors.New("android: cannot tell whether the phone is locked")
+		}
 	}
-	return showing, nil
+	if !showing {
+		d.companionSeenUnlocked()
+	}
+	return showing, open, nil
 }

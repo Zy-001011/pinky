@@ -41,15 +41,18 @@ type mirror struct {
 	// shotYUV is a private copy of the last good picture for screenshots.
 	// frame.YUV belongs to the player and is rewritten (or dropped) when the
 	// stream fails or the player closes; keeping a clone means Save screenshot
-	// still works after "没有画面" / EOF.
+	// still works after EOF.
 	shotYUV  *video.YUV
 	shotTurn int
-	state    string // "connecting", "playing", "failed", "still" (held: no stream, the last picture kept)
-	opening  bool   // a try to open the stream is under way
+	visible video.YUV       // the unpadded view of the frame, sharing its planes and strides
+	panel   image.Rectangle // sideways panel inside the encoded frame, empty on normal displays
+	state    string // connecting/playing/failed/still
+	opening  bool
 	err      error
 	remote   remoteInput // input over a stream from another Pinky
 	retry    time.Time
 	used     int
+	screenW, screenH int // screen size before rotation, zero if unknown
 	closed   bool
 
 	// halves are the picture halved, once and more, for the surfaces that
@@ -72,6 +75,7 @@ type mirror struct {
 	// picture was last logged.
 	stalls int
 	lateAt time.Time
+
 
 	picW, picH int     // the stream's picture size the right way up: the device's pixels
 	turn       int     // quarter turns clockwise that put the picture upright (driver.Packet.Turn)
@@ -286,7 +290,11 @@ func (m *mirror) open() {
 		if ri, ok := s.(remoteInput); ok {
 			remote = ri
 		}
+		var screenW, screenH int
 		if err == nil {
+			if sized, ok := s.(driver.ScreenSizer); ok {
+				screenW, screenH = sized.ScreenSize()
+			}
 			p, err = video.NewPlayer(s, video.PlayerOptions{YUV: true, SkipRepeats: true, OnFrame: m.wake,
 				OnWaiting: m.nudge, StallAfter: mirrorStallAfter, Decoder: video.DecoderOptions{Software: software}})
 			if err != nil {
@@ -328,6 +336,7 @@ func (m *mirror) open() {
 				m.logFailed(err, wait)
 				return
 			}
+			m.screenW, m.screenH = screenW, screenH
 			m.player, m.state, m.remote = p, "playing", remote
 			go func() {
 				<-p.Done()
@@ -509,7 +518,7 @@ func (m *mirror) lastPicture() (pic *video.YUV, turn int) {
 	if m.frame == nil || m.frame.YUV == nil {
 		return nil, 0
 	}
-	return m.frame.YUV.Clone(), m.turn
+	return m.visible.Clone(), m.turn
 }
 
 // drawTurned draws a picture into r, as large as it fits, turned turn
@@ -795,14 +804,22 @@ func (a *app) mirrorView(c *mg.Context, m *mirror, d gateway.DeviceView, t *gate
 				// again. Showing NV12's costs nothing, nor does a bitmap
 				// no surface draws cost the GPU an upload. The halvings
 				// are made as surfaces draw them (halvings).
-				m.bitmap = showPlanes(m.bitmap, f.YUV)
+				// Crop the right and bottom padding before rotation. Drawing
+				// and inverse touch rotation use the same dimensions, and
+				// the origin stays at (0, 0), so touches need no offset.
 				m.frame = f
 				// A newer picture is on screen; drop the copy kept from
 				// before the previous player closed, so a screenshot is
 				// the picture now shown.
 				m.shotYUV = nil
-				m.halves.next(f.YUV)
-				w, h := f.Width, f.Height
+				m.visible = *f.YUV
+				if m.screenW > 0 && m.screenH > 0 && m.screenW <= f.YUV.Width && m.screenH <= f.YUV.Height {
+					m.visible.Width, m.visible.Height = m.screenW, m.screenH
+				}
+				m.panel = yddPanel(d.Info, m.agent, f.Turn, &m.visible)
+				m.bitmap = showPlanes(m.bitmap, &m.visible)
+				m.halves.next(&m.visible)
+				w, h := m.visible.Width, m.visible.Height
 				if f.Turn%2 == 1 {
 					w, h = h, w
 				}
@@ -824,13 +841,10 @@ func (a *app) mirrorView(c *mg.Context, m *mirror, d gateway.DeviceView, t *gate
 		// A still, or a still opening its stream again, shows the picture
 		// it holds: halved as often as this surface's pixels need.
 		if m.bitmap != nil && (m.state == "playing" || m.state == "still" || m.state == "connecting") {
-			bm, src := m.halves.pictureFor(m.bitmap, m.turn, r, pt.Scale())
-			pt.Clip(r, radius, func() { drawTurned(pt, bm, src, r, m.turn) })
+			pt.Clip(r, radius, func() { m.drawPicture(pt, r) })
 		}
 		if outline && !locked && m.picW > 0 {
-			// Clipped to the screen: targets are in screen pixels, which on
-			// an iPhone differ from the picture's by about 1%, so an
-			// outline at the edge may reach a little past it.
+			// Keep target outlines inside the screen.
 			pt.Clip(r, radius, func() {
 				drawOverlay(pt, r, p, step, kind, way, float32(m.picW), float32(m.picH), tile)
 			})
@@ -963,8 +977,20 @@ func (a *app) waitingWay(t *gateway.TaskView, s gateway.StepView) shotMarks {
 // drawOverlay outlines the step's target and, while the agent touches,
 // draws the touch with two ripples, as the prototype does. A step that
 // waits for the person to allow a swipe, a drag or a pinch also shows the
-// finger's way (way), as its approval card does.
+// finger's way (way), as its approval card does. pw and ph are the size of
+// the picture in r.
 func drawOverlay(pt *mg.Painter, r mg.Rect, p *palette, s gateway.StepView, kind stepKind, way shotMarks, pw, ph float32, tile bool) {
+	// The positions are in the screen's pixels, and the whole screen fills a
+	// smaller picture: most recordings, and the live ones of some phones. A
+	// larger one has it at its top left, pixel for pixel, and a padding.
+	if w, h := float32(s.Screen.W), float32(s.Screen.H); w > 0 && h > 0 {
+		if (w > h) != (pw > ph) {
+			return // the phone turned since
+		}
+		if pw < w || ph < h {
+			pw, ph = w, h
+		}
+	}
 	sx, sy := r.W/pw, r.H/ph
 	if !s.Target.Empty() {
 		box := mg.Rect{

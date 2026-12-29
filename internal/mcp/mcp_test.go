@@ -125,7 +125,7 @@ func TestToolList(t *testing.T) {
 	want := []string{"phone_connect", "phone_release", "phone_observe", "phone_tap", "phone_type", "phone_swipe", "phone_pinch", "phone_drag", "phone_key",
 		"phone_launch", "phone_apps", "phone_batch", "phone_read_list", "phone_wait_for", "phone_files", "phone_app",
 		"phone_logs", "phone_traffic", "phone_device", "phone_request_approval", "phone_handoff",
-		"phone_task_run", "phone_task_status", "phone_task_wait", "phone_task_steer", "phone_task_cancel", "phone_task_list"}
+		"phone_task_run", "phone_task_status", "phone_task_wait", "phone_task_steer", "phone_task_cancel", "phone_task_export", "phone_task_list"}
 	got := map[string]*sdk.Tool{}
 	for _, tool := range res.Tools {
 		got[tool.Name] = tool
@@ -470,6 +470,18 @@ func TestStatusLine(t *testing.T) {
 	if got := StatusLine(&gateway.Result{Status: gateway.StatusSettled, DeviceName: "iPhone", Scan: &gateway.ScanView{
 		Pages: 3, Stop: "max_screens",
 	}}); got != "settled · iPhone · pages: 3 · stop: max_screens · complete: false" {
+		t.Fatal(got)
+	}
+}
+
+// A wait that ended because the screen changes all the time says so, and is
+// no read made early: its "no change" stands, unlike one settle_ms cut short.
+func TestStatusLineLive(t *testing.T) {
+	s := &screen.Screen{}
+	if got := StatusLine(&gateway.Result{Status: gateway.StatusSettled, DeviceName: "iPhone", Settle: "live", Screen: s}); got != "settled · iPhone · settle: live · no change" {
+		t.Fatal(got)
+	}
+	if got := StatusLine(&gateway.Result{Status: gateway.StatusSettled, DeviceName: "iPhone", Settle: "timeout", Early: true, Screen: s}); got != "settled · iPhone · settle: timeout" {
 		t.Fatal(got)
 	}
 }

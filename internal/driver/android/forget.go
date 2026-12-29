@@ -29,6 +29,8 @@ func (p *Provider) Forget(id string) {
 	}
 	p.forgotten[id] = true
 	p.mu.Unlock()
+	// Added back, it is new again (newphones.go).
+	p.newp.unuse(id)
 }
 
 // Remember implements driver.Forgetter.
@@ -54,7 +56,8 @@ func (p *Provider) forgot(id string) bool {
 // name (adb.Client.Disconnect) and would make it again; Pinky just no
 // longer uses it. A USB connection stays too. A phone Pinky reached over
 // the network without Wireless debugging (network.go) is forgotten there,
-// and its adb stops listening, when the phone can be reached.
+// and its adb stops listening, when the phone can be reached and Pinky had
+// it listen: one that another computer had listen goes on for that one.
 func (p *Provider) Disconnect(ctx context.Context, id string) error {
 	if id == "" {
 		return nil
@@ -68,8 +71,10 @@ func (p *Provider) Disconnect(ctx context.Context, id string) error {
 		if err := p.net.update(id, func(m *netPhone) { *m = netPhone{} }); err != nil {
 			p.cfg.logf("android: %s: forgetting its addresses: %v", id, err)
 		}
-		if err := p.stopListening(ctx, id, n); err != nil {
-			p.cfg.logf("android: %s: %v", id, err)
+		if !n.Elsewhere {
+			if err := p.stopListening(ctx, id, n); err != nil {
+				p.cfg.logf("android: %s: %v", id, err)
+			}
 		}
 	}
 	entries, err := p.devices(ctx)

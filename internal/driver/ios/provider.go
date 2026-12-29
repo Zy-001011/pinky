@@ -33,11 +33,11 @@ type Provider struct {
 	// (an iOS_DDI folder in it), looked in before Xcode's; "" for none.
 	DiskImageDir string
 
-	// WiFiMux lets the provider run a usbmuxd of its own to find phones on
-	// Wi-Fi (netmux.go): on Linux and Windows, whose usbmuxd lists them there
-	// not at all or only while they are on a cable too, and on macOS for a
-	// phone whose own Personal Hotspot the Mac is on, where Apple's does not
-	// reach it. Only the app's provider sets it: it points go-ios, for the
+	// WiFiMux lets the provider run a usbmuxd of its own for phones the
+	// system's does not list (netmux.go): on Linux and Windows for phones on
+	// Wi-Fi, which theirs lists not at all or only while they are on a cable
+	// too, and on macOS for a phone whose own Personal Hotspot the Mac is on
+	// and for the virtual iPhones of vphone 3.x (vphone.go). Only the app's provider sets it: it points go-ios, for the
 	// whole process, at that usbmuxd, which then carries every connection to
 	// an iPhone.
 	WiFiMux bool
@@ -99,7 +99,23 @@ type Provider struct {
 	openFails  map[string]string                // by UDID: why the last open got no picture (noVideoError.Detail)
 	paused     map[string]bool                  // by UDID: phones the person paused in Pinky (pause.go)
 	install    helperInstalling                 // installing the helper from the window (helperwindow.go)
+
+	// closes counts the opened phones' Close calls under way, which Close
+	// waits for (closesCounted).
+	closes inFlight
 }
+
+// closesCounted is a phone whose Close the provider waits for as Pinky
+// quits: the gateway closes a paused or removed phone in the background,
+// and its goodbye to remoteAXService and its tunnel's last packets
+// (raxSession.Close, Tunnel.Close) should reach the phone before the
+// process ends.
+type closesCounted interface{ countCloses(*inFlight) }
+
+// deviceCloseWait bounds how long Close waits for phones still closing.
+// One says goodbye within raxByeWait and flushes its tunnel within
+// tunnelFlushWait; they close side by side.
+const deviceCloseWait = 3 * time.Second
 
 // recheckOffline is how often List asks a phone that is not online again,
 // and one driven without the WebDriverAgent helper, so a helper installed
@@ -158,7 +174,9 @@ type ddiCheck struct {
 
 // NewProvider returns an iOS provider.
 func NewProvider() *Provider {
-	return &Provider{ddi: map[string]ddiCheck{}, known: map[string]known{}, setup: probeServices, legacySetup: probeLegacyServices}
+	p := &Provider{ddi: map[string]ddiCheck{}, known: map[string]known{}, setup: probeServices, legacySetup: probeLegacyServices}
+	p.prep.pairsHere = p.onVphone
+	return p
 }
 
 // Platform implements driver.Provider.
@@ -171,6 +189,8 @@ func (p *Provider) List(ctx context.Context) ([]driver.Info, error) {
 	// The search for phones on their own Personal Hotspot ends once this
 	// Mac has left it (netmux.go).
 	p.leaveHotspot()
+	// vphone 3.x machines, whose usbmuxd is their own (vphone.go).
+	p.vphoneMux()
 	list, ok, err := p.listUsbmuxd()
 	if !ok {
 		return nil, err // nil without usbmuxd: CheckHost says what to install
@@ -495,8 +515,9 @@ func (p *Provider) adoptLeftover(d *WDADevice, id string) {
 
 // Close ends the helper's runners that wait for the passcode, and returns
 // once they are gone from the phones (or after wdaEndTimeout): left there,
-// the request keeps the phone from locking by itself. The gateway closes
-// the provider when Pinky quits, after its devices.
+// the request keeps the phone from locking by itself. It also waits, up to
+// deviceCloseWait, for phones that still close (closesCounted). The gateway
+// closes the provider when Pinky quits, after its devices.
 func (p *Provider) Close() error {
 	p.mu.Lock()
 	waits := p.wdaWaits
@@ -510,6 +531,13 @@ func (p *Provider) Close() error {
 			s.stop()
 		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if !p.closes.wait(deviceCloseWait, nil) {
+			p.logger().Warn("iphone: phones still closing as Pinky quits", "waited", deviceCloseWait)
+		}
+	}()
 	wg.Wait()
 	return nil
 }
@@ -936,6 +964,7 @@ func (p *Provider) Open(ctx context.Context, id string) (driver.Device, error) {
 	if info.State != driver.StateOnline {
 		return nil, fmt.Errorf("%s is %s: %s", id, info.State, info.Detail)
 	}
+	raxLogTo(id, p.logger()) // remoteAXService's sessions log as the device does
 	dev, err := p.openBackend(ctx, info)
 	p.noteOpen(id, err)
 	if err != nil {
@@ -949,6 +978,9 @@ func (p *Provider) Open(ctx context.Context, id string) (driver.Device, error) {
 	}
 	if s, ok := dev.(imageDirSetter); ok {
 		s.setImageDir(p.DiskImageDir) // for the checkup (checkup.go)
+	}
+	if c, ok := dev.(closesCounted); ok {
+		c.countCloses(&p.closes)
 	}
 	return dev, nil
 }

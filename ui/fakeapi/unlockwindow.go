@@ -46,7 +46,7 @@ func (a *API) UnlockWindowsOpened() []time.Duration {
 // gateway's does once the person confirms.
 func (a *API) OpenUnlockWindow(deviceID string, length time.Duration) error {
 	if !slices.Contains(gateway.UnlockWindowLengths, length) {
-		return fmt.Errorf("unlock without asking lasts 1, 4 or 8 hours, not %s", length)
+		return fmt.Errorf("unlock without asking lasts 1, 4, 8, 12 or 24 hours, not %s", length)
 	}
 	a.mu.Lock()
 	d := a.device(deviceID)

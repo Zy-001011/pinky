@@ -107,6 +107,8 @@ Pinky's own setting (`127.0.0.1:<port>`, `localhost` or `::1`) is never saved as
 
 The setting goes back when the task ends, when the switch goes off, when the phone is removed, when Pinky stops, and at Pinky's next start (a crash), in each case only if the phone's setting is still `127.0.0.1:<port>`: a person who changed it meanwhile keeps their change. An empty previous value is restored as `:0`, which Android reads as no proxy. A restore that fails (the phone is unplugged) stays in the database and is tried again every pass until it works. Only one Android phone is routed at a time, since the port on the computer's loopback is shared; a second waits ("Another phone is routed over its cable").
 
+adb forgets a reverse port with the connection it was made over, so one that drops for a moment, or a phone that moves from its cable to Wi-Fi in a task, would leave the phone's proxy pointing at nothing. Every pass (10 s), and as soon as the phone opens again, Pinky sets the port of a routed phone again over the connection it has now (`driver.ProxyKeeper`); the phone's proxy setting is not touched, so a person's change in the task stays.
+
 While the phone is routed, its web goes through the cable. When the cable comes out or Pinky crashes or quits mid-task, the phone keeps `127.0.0.1:9277` (or the other port the route took), which then reaches nothing: it has no web until it is plugged into a running Pinky again, which puts the setting back. The switch's description says so, with the way to clear it from any computer with adb: `adb shell settings put global http_proxy :0`.
 
 ### iPhone without a Wi-Fi proxy (design only)
@@ -120,7 +122,7 @@ An iPhone over USB has no `adb reverse`, and a Wi-Fi proxy only covers that Wi-F
 - at most 2,000 requests and 32 MB across all phones; past either, the oldest go first, and the tool says how many of the task's requests were dropped;
 - each body cut at 16 KB as it streams (the request and response still go through whole);
 - repeated blocked connections to one host, within a minute of each other, as one row with a count (above);
-- gzip and deflate bodies decoded when read;
+- gzip and deflate bodies decoded when read (deflate as the zlib stream HTTP means, or as the raw DEFLATE some servers send); a body in another encoding (br, zstd), or one that does not decode, is not shown, only its size and encoding;
 - dropped for a phone when its task ends, when its switch goes off, and when it is removed. Each drop starts a new generation for the phone, and a request that finishes after it (it started in the ended task) is not kept;
 - nothing is written to disk; history keeps only the step line ("Read 12 network requests of Pixel 9").
 
@@ -181,6 +183,7 @@ Traffic is among the most sensitive things on a phone: tokens, cookies, messages
   - headers: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, and every header whose name looks like a secret (token, secret, password, session, signature, api key, auth, csrf, otp, …);
   - URLs: the user-info password and query parameters with such names, also in any header whose value is an absolute URL (`Location`, `Referer`, …);
   - JSON and form bodies: values of such keys, at any depth; an object or a list under such a key is replaced whole. Any body starting with `{` or `[` is tried as JSON whatever its type. JSON that does not parse (a body cut at 16 KB) is redacted by a text scan that replaces the value after each such key, up to its end or the end of the text;
+  - inside other text, that is a string in JSON, a form or query parameter, a header or a text body (HTML, an event stream, JSONP): the fields of JSON with such names, and the parameters of links with such names, also of a link that is not a whole URL (`/cb?access_token=…`, an app's `com.example.app:/oauth2redirect?code=…`);
   - anywhere: `Bearer …`, `Basic …` and `token …` credentials and JWTs;
   - binary bodies are left out, not shown.
   The `path` filter matches the redacted path and query, so an agent cannot guess a redacted value a letter at a time. Bodies are stored cut and redacted when read, not redacted before they are cut; the text scan covers the cut end.

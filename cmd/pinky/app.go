@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -44,6 +45,11 @@ func runApp(args []string) error {
 	background := fs.Bool("background", false, "start in the menu bar without a window; it opens when something needs you")
 	verbose := fs.Bool("verbose", false, "log debug messages")
 	if err := fs.Parse(args); err != nil {
+		return flagError(err)
+	}
+	// Before the window or the log is opened: `pinky app now --verbose`
+	// would drop --verbose and start the window quietly.
+	if err := wordsUsageError(fs); err != nil {
 		return err
 	}
 	// Opened from its icon, Pinky has no terminal for its errors: say in a
@@ -80,6 +86,10 @@ func runApp(args []string) error {
 	// crash file before the runtime wrote the panic to it.
 	defer func() { crashes.Exit(recover()) }()
 	c.Crashes = crashes
+	// In a packaged app, MyGo's App.Run sends crashes to its own crash.log
+	// (MyGo 0.11): take them back once MyGo is ready, whichever App.Run
+	// runs (ui.Run, or showStartError's), before anything of ui's.
+	mygo.App.WhenReady(crashes.Reclaim)
 	// Opened by the person, Pinky may be started by agents again
 	// (quitmark.go), even when another Pinky shows its window instead.
 	appStarted(dirs, *background, c.Fake, c.Log)
@@ -234,6 +244,7 @@ func runApp(args []string) error {
 		GatewaySettings: func(since int) (ui.Settings, int, bool) { return policySettings(rg, since) },
 		RulesFile:       dirs.Rules(),
 		AgentToken:      rg.srv.Token,
+		NewAgentToken:   rg.NewToken,
 		Telemetry:       tel,
 		Updates:         upd,
 		Changelog:       pinky.Changelog,
@@ -320,13 +331,23 @@ func openLog(path string) (*os.File, error) {
 // loadSettings reads the client's settings, or starts from the defaults.
 // What the gateway keeps (the preset, hiding codes, read-only mode and
 // blocked apps) comes from the gateway instead; see gatewaySettings.
+//
+// A file that is there and cannot be read may say to keep the history for
+// good, or not to share statistics: the defaults then delete and send
+// nothing.
 func loadSettings(path string, log *slog.Logger) ui.Settings {
 	s := ui.DefaultSettings()
-	if data, err := os.ReadFile(path); err == nil {
-		if err := json.Unmarshal(data, &s); err != nil {
-			log.Warn("settings file unreadable; using the defaults", "path", path, "err", err)
-			s = ui.DefaultSettings()
-		}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return s
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &s)
+	}
+	if err != nil {
+		log.Warn("settings file unreadable; using the defaults, keeping the whole history and sharing no statistics", "path", path, "err", err)
+		s = ui.DefaultSettings()
+		s.KeepDays, s.UsageStats = 0, false
 	}
 	return s
 }
@@ -542,6 +563,9 @@ func applySettings(rg *runningGateway, old, s ui.Settings, log *slog.Logger) {
 	}
 	if s.IOSWiFi != old.IOSWiFi {
 		rg.G.SetWiFi(s.IOSWiFi)
+	}
+	if s.AutoAddPhones != old.AutoAddPhones {
+		rg.G.SetAutoAdd(s.AutoAddPhones)
 	}
 	if old.UnlockFromComputer && !s.UnlockFromComputer {
 		// Unlock without asking ends with it, on every phone.

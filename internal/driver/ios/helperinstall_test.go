@@ -94,6 +94,47 @@ func TestParsePhones(t *testing.T) {
 	}
 }
 
+// Xcode 27.3 can omit reality for physical devices on both USB and Wi-Fi.
+func TestParsePhonesWithoutReality(t *testing.T) {
+	for _, c := range []struct {
+		transport string
+		want      bool
+	}{
+		{"wired", true},
+		{"localNetwork", true},
+		{"sameMachine", false},
+		{"unknown", false},
+		{"", false},
+	} {
+		name := c.transport
+		if name == "" {
+			name = "missing transport"
+		}
+		t.Run(name, func(t *testing.T) {
+			// Keep the Simulator's explicit reality and the watch and
+			// unpaired entries to check that none becomes an iPhone.
+			list := strings.ReplaceAll(devicectlList, `,"reality":"physical"`, "")
+			if c.transport != "" {
+				list = strings.ReplaceAll(list, `"pairingState":`, fmt.Sprintf(`"transportType":%q,"pairingState":`, c.transport))
+			}
+			phones, err := parsePhones([]byte(list))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []helperPhone
+			if c.want {
+				want = []helperPhone{
+					{UDID: "00008110-0001", Name: "Ann’s iPhone", OS: "27.0.1", DeveloperMode: "enabled", Reachable: true},
+					{UDID: "00008103-0002", Name: "Ann’s iPad", OS: "26.1", DeveloperMode: "disabled"},
+				}
+			}
+			if !slices.Equal(phones, want) {
+				t.Errorf("phones:\n got %+v\nwant %+v", phones, want)
+			}
+		})
+	}
+}
+
 func TestPickPhone(t *testing.T) {
 	phones, _ := parsePhones([]byte(devicectlList))
 	for _, c := range []struct {
@@ -282,6 +323,20 @@ func TestHelperFix(t *testing.T) {
 	}
 	if needsProvisioning("error: Developer Mode disabled") {
 		t.Error("Developer Mode asks for a profile")
+	}
+	// A paid team's wildcard profile lacks what the full app needs (#334):
+	// Xcode names the profile between the words.
+	for _, out := range []string{
+		`error: Provisioning profile "iOS Team Provisioning Profile: *" doesn't include the Network Extensions capability. (in target 'PinkyTunnel' from project 'Pinky')`,
+		`error: Provisioning profile "iOS Team Provisioning Profile: *" doesn't include the com.apple.developer.networking.networkextension entitlement. (in target 'PinkyTunnel' from project 'Pinky')`,
+	} {
+		if !needsProvisioning(out) {
+			t.Errorf("%q does not ask for a profile", out)
+		}
+	}
+	// A personal team gets none from Apple: the lite build comes next.
+	if out := `error: Personal development teams, including "Ada", do not support the Network Extensions capability. (in target 'PinkyTunnel' from project 'Pinky')`; needsProvisioning(out) {
+		t.Errorf("%q asks for a profile", out)
 	}
 }
 

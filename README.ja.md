@@ -2,7 +2,7 @@
 <h1 align="center">Pinky</h1>
 <p align="center"><b>macOS、Windows、Linux から、あなたが見守る中で、どんな AI エージェントにも iPhone や Android スマートフォンを使わせられます。</b></p>
 <p align="center"><a href="https://github.com/DIYgod/pinky/releases/latest">ダウンロード</a> · <a href="#はじめに">はじめに</a> · <a href="#よくある質問">よくある質問</a> · <a href="https://discord.gg/S27b7SHjng">Discord</a></p>
-<p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · 日本語 · <a href="README.tr.md">Türkçe</a> · <a href="README.vi.md">Tiếng Việt</a></p>
+<p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · 日本語 · <a href="README.tr.md">Türkçe</a> · <a href="README.vi.md">Tiếng Việt</a> · <a href="README.ar.md">العربية</a></p>
 <p align="center"><sub>この README はコミュニティによる翻訳です。最新の内容は英語版の <a href="README.md">README.md</a> を参照してください。</sub></p>
 <p align="center"><img src="assets/readme/demo.gif" width="760" alt="Claude Code がメッセージに返信を入力し、Pinky は許可されるまで送信のタップを保留し、そのあとでテキストが送られる"><br><sub>Android 16 エミュレーターでの、Claude Code の実際の実行です。Pinky はデフォルトで支払いの前に確認します。この実行では、メッセージの前にも確認するようにしています。</sub></p>
 
@@ -309,7 +309,7 @@ go tool mygo build -platform windows/amd64 cmd/pinky   # build/pinky/windows-amd
 go build -o pinky.exe ./cmd/pinky                      # a console build, for pinky devices and other commands in a terminal
 ```
 
-Pinky.exe はウィンドウのプログラムです：`Pinky.exe mcp` を起動するエージェントはパイプでそれと通信しますが、ターミナルにはその出力が何も表示されないので、ターミナルではコンソール版のビルドを使ってください。リリースのインストーラーと zip には、`Pinky.exe` の隣に FFmpeg（D3D11VA 付き）が入っています。自分でビルドする場合は、`scripts/ffmpeg.sh build/ffmpeg-windows windows-amd64` が `build/ffmpeg-windows/bin` に DLL を作ります（Docker のコンテナーの中で）。それを実行ファイルの隣に置くか、`PINKY_FFMPEG_DIR` にそのフォルダーを設定してください（[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases) の `ffmpeg-n9.0-…-win64-lgpl-shared` のビルドでも動きます）。自分でビルドしたものには adb が入っていないので、Android スマートフォンには Android の platform tools の adb が必要です。`scripts/adb.sh build/adb-windows windows-amd64` で Pinky 自身の adb をビルドでき（Docker のコンテナーの中で）、その `adb.exe` と 2 つの DLL を実行ファイルの隣に置きます。Windows での iPhone は未テストです。PIN は資格情報マネージャーに保存され、ロックの解除のたびに Windows Hello で、Hello が設定されていない場合はアカウントのパスワードで確認します。
+Pinky.exe はウィンドウのプログラムです：`Pinky.exe mcp` を起動するエージェントはパイプでそれと通信しますが、ターミナルにはその出力が何も表示されないので、ターミナルではコンソール版のビルドを使ってください。リリースのインストーラーと zip には、`Pinky.exe` の隣に FFmpeg（D3D11VA 付き）が入っています。自分でビルドする場合は、`scripts/ffmpeg.sh build/ffmpeg-windows windows-amd64` が `build/ffmpeg-windows/bin` に DLL を作ります（Docker のコンテナーの中で）。それを実行ファイルの隣に置くか、`PINKY_FFMPEG_DIR` にそのフォルダーを設定してください（[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases) の `ffmpeg-n9.x-…-win64-lgpl-shared` のビルドでも動きます）。自分でビルドしたものには adb が入っていないので、Android スマートフォンには Android の platform tools の adb が必要です。`scripts/adb.sh build/adb-windows windows-amd64` で Pinky 自身の adb をビルドでき（Docker のコンテナーの中で）、その `adb.exe` と 2 つの DLL を実行ファイルの隣に置きます。Windows での iPhone は未テストです。PIN は資格情報マネージャーに保存され、ロックの解除のたびに Windows Hello で、Hello が設定されていない場合はアカウントのパスワードで確認します。
 
 ### Linux
 

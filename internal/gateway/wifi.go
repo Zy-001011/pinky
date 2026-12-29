@@ -77,7 +77,8 @@ func (g *Gateway) discoverSoon() {
 }
 
 // UseFoundPhone lets Pinky use a phone it found on Wi-Fi, one listed with
-// driver.SetupConfirmWiFi: the person said it is theirs. Its provider
+// driver.SetupConfirmWiFi, or a new one on a cable or this computer
+// (driver.SetupConfirmNew): the person said it is theirs. Its provider
 // prepares it at once (Developer Mode, the developer disk image), and the
 // gateway opens it once it is ready. The choice is saved.
 func (g *Gateway) UseFoundPhone(deviceID string) error {
@@ -101,10 +102,19 @@ func (g *Gateway) UseFoundPhone(deviceID string) error {
 
 // IgnoreFoundPhone leaves a phone Pinky found on Wi-Fi alone: it is removed
 // as by RemoveDevice (it has no history), so it stays off the list while it
-// is on Wi-Fi, and comes back once it is plugged in.
+// is on Wi-Fi, and comes back once it is plugged in. A new phone on a cable
+// or this computer (driver.SetupConfirmNew) goes off the list only while
+// it stays listed (newphones.go).
 func (g *Gateway) IgnoreFoundPhone(ctx context.Context, deviceID string) error {
 	g.mu.Lock()
 	d := g.devices[deviceID]
+	if d != nil && newLocked(d) {
+		g.ignoreNewLocked(d)
+		g.mu.Unlock()
+		g.log.Info("new phone ignored", "device", deviceID, "name", d.name())
+		g.emit(Event{Kind: EventDevices, DeviceID: deviceID})
+		return nil
+	}
 	g.mu.Unlock()
 	if d == nil {
 		return ErrUnknownDevice
@@ -123,9 +133,11 @@ func lockedOnWiFi(d *device) bool {
 }
 
 // foundLocked reports whether the phone waits for the person to say
-// whether it is theirs. The caller holds g.mu.
+// whether it is theirs: found on Wi-Fi, or new while adding new phones
+// automatically is off (newLocked). The caller holds g.mu.
 func foundLocked(d *device) bool {
-	return !d.online && d.info.State == driver.StateNeedsSetup && d.info.Setup == driver.SetupConfirmWiFi
+	return !d.online && d.info.State == driver.StateNeedsSetup &&
+		(d.info.Setup == driver.SetupConfirmWiFi || d.info.Setup == driver.SetupConfirmNew)
 }
 
 // changedLocked reports whether the phone's connection over the network
@@ -177,7 +189,8 @@ func (g *Gateway) knowLocked(d *device) {
 		info := d.info
 		g.rec.do(func(ctx context.Context) error {
 			return g.store.SaveDevice(ctx, history.Device{ID: info.ID, Platform: string(info.Platform), Name: info.Name,
-				Model: info.Model, OSVersion: info.OSVersion, Backend: info.Backend, LastSeen: time.Now()})
+				Model: info.Model, OSVersion: info.OSVersion, Backend: info.Backend, LastSeen: time.Now(),
+				Connection: info.Connection, Virtual: info.Virtual})
 		})
 	}
 }
@@ -241,13 +254,12 @@ func connectionOf(listed string, dev driver.Device) string {
 
 // connectWait is how long calls wait for a phone Pinky is opening: one
 // that dropped and is back, listed and shown as Connecting. An Android
-// phone opens in a second or two, an iPhone over Wi-Fi in a few. An iOS
-// Simulator's first WebDriverAgent start can take about a minute, matching
-// openDeviceTimeout; waiting only 20s made agents see device_offline while
-// the UI still said Connecting. Before, such calls got device_offline
-// though the phone was back, which TestOfflineAndReconnect ran into on
-// Windows, where opening is slower.
-const connectWait = 90 * time.Second
+// phone opens in a second or two, an iPhone over Wi-Fi in a few, and a
+// Simulator that just booted in half a minute, so they wait as long as the
+// open may take, within the call's own budget. Before, such calls got
+// device_offline though the phone was back, which TestOfflineAndReconnect
+// ran into on Windows, where opening is slower.
+const connectWait = openTimeout
 
 // backBy is until when calls wait for a phone that is offline: while it
 // moves between its cable and Wi-Fi, or while Pinky opens it. The caller
@@ -299,10 +311,16 @@ func (g *Gateway) waitMovingLocked(ctx context.Context, d *device) bool {
 // ends, the lease's reconnect grace (Options.ReconnectGrace) is over, or
 // ctx ends, and reports whether the phone is online.
 func (g *Gateway) waitBack(ctx context.Context, l *lease) bool {
+	return g.waitBackUnless(ctx, l, func(*device) bool { return false })
+}
+
+// waitBackUnless is waitBack that also ends once over says so of the phone.
+// over runs with g.mu held.
+func (g *Gateway) waitBackUnless(ctx context.Context, l *lease, over func(*device) bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	d := l.dev
-	for !d.online && !l.ended {
+	for !d.online && !l.ended && !over(d) {
 		until := d.offlineSince.Add(g.opt.ReconnectGrace)
 		if b := backBy(d); b.After(until) {
 			until = b
@@ -326,6 +344,28 @@ func (g *Gateway) waitBack(ctx context.Context, l *lease) bool {
 		}
 	}
 	return d.online && !l.ended
+}
+
+// WaitBack waits, for Pinky's own agent, while the phone of its task is
+// offline, as waitBack does: its model has no way to wait by itself. It
+// reports whether the phone is back, or, with step, that it is connected
+// but waits for the person to do a step first (device_needs_setup), as the
+// lease then does too. Both are false at once when the agent runs no task
+// on it.
+func (g *Gateway) WaitBack(ctx context.Context, deviceID string) (back, step bool) {
+	g.mu.Lock()
+	var l *lease
+	if d := g.devices[deviceID]; d != nil && d.lease != nil && (d.lease.session.agent.Trusted || d.lease.session.agent.Pilot) {
+		l = d.lease
+	}
+	g.mu.Unlock()
+	if l == nil {
+		return false, false
+	}
+	back = g.waitBackUnless(ctx, l, waitingLocked)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return back, !back && !l.ended && waitingLocked(l.dev)
 }
 
 // RestartDeviceService restarts the computer's service a phone goes through,

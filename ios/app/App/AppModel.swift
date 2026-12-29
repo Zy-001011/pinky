@@ -446,8 +446,8 @@ final class AppModel: ObservableObject {
     // MARK: Tasks
 
     /// Starts a task; `shared` is text or a link to go with it (a
-    /// shortcut's, NewTaskIntent).
-    func startTask(_ text: String, shared: String = "", key: String? = nil) async {
+    /// shortcut's, NewTaskIntent), and `cut` says that it was longer.
+    func startTask(_ text: String, shared: String = "", cut: Bool = false, key: String? = nil) async {
         problem = nil
         let key = key ?? TaskSettings.key(TaskSettings.service) ?? ""
         // iOS starts a Live Activity only for the app in front, and the core
@@ -461,6 +461,7 @@ final class AppModel: ObservableObject {
         req["max_minutes"] = TaskSettings.maxMinutes
         req["max_cost"] = TaskSettings.maxCost
         if !shared.isEmpty { req["shared"] = shared }
+        if !shared.isEmpty && cut { req["shared_cut"] = true }
         let r = await call(req)
         if !r.ok {
             endActivities(nil)
@@ -649,6 +650,14 @@ final class AppModel: ObservableObject {
         let r = await call(["cmd": "history", "id": id])
         if r.ok, let t = r.history?.first { return .task(t) }
         return r.code == "gone" ? .gone : .failed
+    }
+
+    /// Deletes a task that ended from Activity; false when the core could
+    /// not (the task still runs, or the history could not be written).
+    func deletePastTask(_ id: String) async -> Bool {
+        guard await call(["cmd": "history_delete", "id": id]).ok else { return false }
+        recent.removeAll { $0.id == id }
+        return true
     }
 
     // MARK: Live Activity

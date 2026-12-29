@@ -130,7 +130,7 @@ func runUpdate(args []string) error {
 	fs := flag.NewFlagSet("pinky update", flag.ContinueOnError)
 	checkOnly := fs.Bool("check", false, "only say whether a newer version is out")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return flagError(err)
 	}
 	if err := wordsUsageError(fs); err != nil {
 		return err
@@ -148,7 +148,9 @@ func runUpdate(args []string) error {
 	u := newUpdater(dirs, slog.New(slog.DiscardHandler))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-	r, err := u.Check(ctx)
+	cctx, ccancel := context.WithTimeout(ctx, time.Minute)
+	r, err := u.Check(cctx)
+	ccancel()
 	if err != nil {
 		return err
 	}

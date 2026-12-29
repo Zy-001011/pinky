@@ -49,7 +49,7 @@ Why each answer is what it is:
 
 ## Android
 
-- Install: the APKs go to `/data/local/tmp`, then `pm install -r -t --user current` (one APK) or `pm install-create`, `install-write` per split and `install-commit` (`install-abandon` when one fails) for split APKs; the temporary files are removed either way. `-r` replaces, `-t` takes test-only builds (Android Studio's Run makes them), no `-d` (no downgrades) and no `-g` (the app asks for its permissions as it would after a store install). `--user current` installs for the user the phone's screen and its background displays run as.
+- Install: the APKs go to `/data/local/tmp`, then `pm install -r -t --user current` (one APK) or `pm install-create`, `install-write` per split and `install-commit` (`install-abandon` when one fails) for split APKs; the temporary files are removed either way. A copy the phone kept because it went offline first goes at a later install: each install, and each install of the companion, first deletes `pinky-app-*` and `pinky-companion-*` APKs in `/data/local/tmp` that are over an hour old. `-r` replaces, `-t` takes test-only builds (Android Studio's Run makes them), no `-d` (no downgrades) and no `-g` (the app asks for its permissions as it would after a store install). `--user current` installs for the user the phone's screen and its background displays run as.
 - Errors in plain words: `INSTALL_FAILED_UPDATE_INCOMPATIBLE` (signed with another key: uninstall first, which deletes its data), `INSTALL_FAILED_VERSION_DOWNGRADE`, `INSTALL_FAILED_USER_RESTRICTED` (Xiaomi's "Install via USB" is off, or the phone's install prompt was declined), `INSTALL_FAILED_DEPRECATED_SDK_VERSION`, `INSTALL_FAILED_NO_MATCHING_ABIS`, `INSTALL_FAILED_OLDER_SDK`, `INSTALL_PARSE_FAILED_NO_CERTIFICATES`, `INSTALL_FAILED_INSUFFICIENT_STORAGE`, `INSTALL_FAILED_MISSING_SPLIT`.
 - Uninstall: `pm uninstall --user current <package>`, or `--user <n>` for an app clone (the clone alone goes). When no other user has the app, Android removes it entirely.
 - Stop: `am force-stop --user current <package>` (`--user <n>` for a clone).
@@ -64,6 +64,7 @@ Why each answer is what it is:
 - The same three on the WebDriverAgent connection: installing and uninstalling go through usbmuxd as above (they need no tunnel), stopping through WebDriverAgent's `/wda/apps/terminate`, as XCTest stops an app.
 - A WebDriverAgent connection to an iOS Simulator (as in Pinky's own WDA tests) has no usbmuxd entry, so installing and uninstalling return `unsupported` there; stopping works.
 - Only development-signed builds whose profile lists the phone install; App Store and ad-hoc builds for other phones fail with the plain-words reason above. Simulator builds and iOS Simulators as phones are left to another change.
+- An install that worked writes `iphone: installed an app` to the phone's logger, which is pinky.log, on both connections: the phone in `device=`, the bundle id in `app=` and how long it took. Feedback takes both out (`<phone-1>`, `app=<redacted>`), as for every line of the log that names an app. The version stays out: the Redactor leaves `version=` in, and an app's version is its developer's words. Until 2026-12-06 the line went to `slog`'s default logger, stderr on the desktop, with the version (`TestInstalledAppLog`).
 
 ## In the app
 

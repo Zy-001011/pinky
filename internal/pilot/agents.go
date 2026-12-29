@@ -19,8 +19,9 @@ import (
 // phone step by step. Such a task works as that agent: its MCP session to
 // Pinky's server carries the agent's AgentInfo (mcp.Server.ConnectFor),
 // so its first connection asks the person as any new agent's does, its
-// scope and the person's rules apply, and a Stop keeps it off the phone as
-// it would the agent itself. Only Pinky's agent drives; the agent that
+// scope and the person's rules apply, and a Stop of the task or of the
+// agent's own work keeps both off the phone until the person allows the
+// agent back (AgentInfo.Owner). Only Pinky's agent drives; the agent that
 // handed the task follows it, and may cancel it.
 
 // Request is a task to start.
@@ -50,6 +51,10 @@ const (
 	keepEnded = 50
 )
 
+// expired reports whether an agent's task ended too long ago to be asked
+// about.
+func expired(s Status) bool { return !s.Running() && time.Since(s.Ended) > keepFor }
+
 // StartFor starts a task an agent hands Pinky (req.Agent). It returns at
 // once with the task's status; Task and Wait follow it.
 func (r *Runner) StartFor(cfg Config, req Request) (Status, error) {
@@ -76,7 +81,7 @@ func (r *Runner) keepLocked(ru *run) {
 		s := x.status()
 		switch {
 		case s.Running():
-		case time.Since(s.Ended) > keepFor:
+		case expired(s):
 			delete(r.byID, id)
 		default:
 			ended = append(ended, x)
@@ -96,7 +101,7 @@ func (r *Runner) find(agent, id string) *run {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ru := r.byID[strings.TrimSpace(id)]
-	if ru == nil || ru.req.Agent.Name != agent {
+	if ru == nil || ru.req.Agent.Name != agent || expired(ru.status()) {
 		return nil
 	}
 	return ru
@@ -117,8 +122,8 @@ func (r *Runner) Tasks(agent string) []Status {
 	r.mu.Lock()
 	var out []Status
 	for _, ru := range r.byID {
-		if ru.req.Agent.Name == agent {
-			out = append(out, ru.status())
+		if s := ru.status(); ru.req.Agent.Name == agent && !expired(s) {
+			out = append(out, s)
 		}
 	}
 	r.mu.Unlock()
@@ -149,8 +154,13 @@ func (r *Runner) Wait(ctx context.Context, agent, id string, version int) (Statu
 	}
 }
 
-// Cancel ends the task with the ID that agent handed Pinky, as Cancelled.
-// The task's lease ends with it, so the phone is free.
+// cancelWait is how long Cancel waits for the task's end: less than the
+// 5 s `pinky task` gives the call after Ctrl-C.
+const cancelWait = 3 * time.Second
+
+// Cancel ends the task with the ID that agent handed Pinky, as Cancelled,
+// and returns its status once it ended, or as it is after cancelWait. The
+// task's lease ends with it, so the phone is free.
 func (r *Runner) Cancel(agent, id string) (Status, error) {
 	ru := r.find(agent, id)
 	if ru == nil {
@@ -164,6 +174,14 @@ func (r *Runner) Cancel(agent, id string) (Status, error) {
 	ru.mu.Unlock()
 	if running {
 		cancel()
+		ctx, done := context.WithTimeout(r.ctx, cancelWait)
+		defer done()
+		for s := ru.status(); s.Running() && ctx.Err() == nil; {
+			var err error
+			if s, err = r.Wait(ctx, agent, id, s.Version); err != nil {
+				break // forgotten meanwhile: its zero Status looks running
+			}
+		}
 	}
 	return ru.status(), nil
 }
@@ -172,17 +190,23 @@ func (r *Runner) Cancel(agent, id string) (Status, error) {
 // from the agent: as Steer while it runs, and as Continue once it ended,
 // unless the person stopped it (ErrStoppedByPerson) or the phone has had
 // another task of Pinky's since (ErrCannotContinue). Like the person's,
-// the message approves nothing.
-func (r *Runner) SteerFor(agent, id, text string) (Status, error) {
+// the message approves nothing. A session that a Stop keeps off the phone
+// (agent.Owner) steers no running task there (ErrAgentStopped); a task it
+// carries on waits for the person's Allow, as one it hands over does.
+func (r *Runner) SteerFor(agent gateway.AgentInfo, id, text string) (Status, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return Status{}, ErrEmpty
 	}
-	ru := r.find(agent, id)
+	ru := r.find(agent.Name, id)
 	if ru == nil {
 		return Status{}, ErrNotFound
 	}
-	_, err := ru.steer(text, agent)
+	barred := agent.Owner != nil && agent.Owner.Stopped(ru.req.Device)
+	err := ErrNotRunning
+	if !barred {
+		_, err = ru.steer(text, agent.Name)
+	}
 	if errors.Is(err, ErrNotRunning) {
 		r.mu.Lock()
 		switch st := ru.status(); {
@@ -191,9 +215,12 @@ func (r *Runner) SteerFor(agent, id, text string) (Status, error) {
 		case r.runs[st.Device] != ru:
 			err = ErrCannotContinue
 		default:
-			err = r.continueRunLocked(ru, text, agent)
+			err = r.continueRunLocked(ru, text, agent, nil)
 		}
 		r.mu.Unlock()
+		if barred && errors.Is(err, ErrBusy) {
+			err = ErrAgentStopped
+		}
 		if err == nil {
 			r.notify()
 		}
@@ -205,12 +232,17 @@ func (r *Runner) SteerFor(agent, id, text string) (Status, error) {
 // not carry on.
 var ErrStoppedByPerson = errors.New("pilot: the person stopped this task")
 
+// ErrAgentStopped: the person stopped the agent's work on the phone and has
+// not allowed it back, so it may not steer the task that runs there.
+var ErrAgentStopped = errors.New("pilot: the person stopped the agent on this phone")
+
 // logMessages adds the person's messages the model is about to read to
 // the task's log.
 func (ru *run) logMessages(msgs []Message) {
 	ru.update(func(s *Status) {
 		for _, m := range msgs {
-			s.Log = append(s.Log, Step{At: m.At, Tool: gateway.PersonStep, Status: "read", Note: noteOf(m.Text), From: m.From})
+			s.Log = append(s.Log, Step{At: m.At, Tool: gateway.PersonStep, Status: "read", Note: noteOf(m.Text), From: m.From,
+				Quoted: len(m.Quotes)})
 		}
 		trimLog(s)
 	})
@@ -371,7 +403,7 @@ func (a agentTasks) Cancel(agent, id string) (mcp.Task, error) {
 	return taskOf(s), err
 }
 
-func (a agentTasks) Steer(agent, id, text string) (mcp.Task, error) {
+func (a agentTasks) Steer(agent gateway.AgentInfo, id, text string) (mcp.Task, error) {
 	if _, on := a.config(); !on {
 		return mcp.Task{}, &mcp.TaskError{Code: gateway.ErrUnsupported,
 			Message: "The person turned Ask Pinky off in Pinky's Settings › Agents, so Pinky's own agent takes no messages."}
@@ -387,6 +419,10 @@ func (a agentTasks) Steer(agent, id, text string) (mcp.Task, error) {
 	case errors.Is(err, ErrStoppedByPerson):
 		return mcp.Task{}, &mcp.TaskError{Code: gateway.ErrUnsupported,
 			Message: "The person stopped this task in Pinky, so it cannot be carried on. Do not start it again unless they ask you to."}
+	case errors.Is(err, ErrAgentStopped):
+		return mcp.Task{}, &mcp.TaskError{Code: gateway.ErrUnsupported,
+			Message: "The person stopped your work on this phone in Pinky and has not allowed you back, so the running task does not get your message. " +
+				"If Pinky is asking them now, send it again once they allow you. Otherwise go on only if they ask you to, with phone_connect: Pinky asks them first."}
 	case errors.Is(err, ErrCannotContinue):
 		return mcp.Task{}, &mcp.TaskError{Code: gateway.ErrUnsupported,
 			Message: "This task cannot be carried on: Pinky has done another task on the phone since, or it ended before it reached the phone or the model. Hand Pinky a new task with phone_task_run."}
@@ -400,9 +436,9 @@ func (a agentTasks) Steer(agent, id, text string) (mcp.Task, error) {
 
 // taskOf is a Status as the MCP server shows it.
 func taskOf(s Status) mcp.Task {
-	t := mcp.Task{ID: s.ID, Device: s.Device, Task: s.Task, Model: s.Config.Model, Started: s.Started, Ended: s.Ended,
+	t := mcp.Task{ID: s.ID, Device: s.Device, Activity: s.TaskID, Task: s.Task, Model: s.Config.Model, Started: s.Started, Ended: s.Ended,
 		End: string(s.End), Summary: s.Summary, Steps: s.Steps, MaxSteps: s.Config.MaxSteps, MaxTime: s.Config.MaxTime,
-		Waited: s.Waited, Elapsed: s.Elapsed(time.Now()), Continues: s.Continues, Pending: len(s.Pending), Cost: s.Cost, MaxCost: s.Config.MaxCost, Tokens: s.Tokens, MaxTok: s.Config.TokenLimit(),
+		Waited: s.Waited, Elapsed: s.Elapsed(time.Now()), Continues: s.Continues, Cost: s.Cost, MaxCost: s.Config.MaxCost, Tokens: s.Tokens, MaxTok: s.Config.TokenLimit(),
 		Priced: s.Priced, Waiting: s.Waiting, First: max(s.LogFirst, 1), Version: s.Version}
 	if !s.Running() && s.Summary == "" {
 		// Pinky's own line for an end it made itself.
@@ -411,8 +447,14 @@ func taskOf(s Status) mcp.Task {
 			t.Summary = Describe(s)
 		}
 	}
+	for _, m := range s.Pending {
+		if m.From != "" {
+			t.Unread++
+		}
+	}
 	for _, st := range s.Log {
-		t.Log = append(t.Log, mcp.TaskStep{At: st.At, Tool: st.Tool, Intent: st.Intent, Status: st.Status, Note: st.Note, From: st.From})
+		t.Log = append(t.Log, mcp.TaskStep{At: st.At, Tool: st.Tool, Intent: st.Intent, Status: st.Status, Note: st.Note, From: st.From,
+			Quoted: st.Quoted})
 	}
 	return t
 }

@@ -29,9 +29,9 @@ func re(s string) *regexp.Regexp { return regexp.MustCompile(s) }
 
 // An action as describe words it, in the past tense.
 var (
-	reTapLabel   = re(`^(Tapped|Long-pressed) “(.*)”$`)
-	reTapAt      = re(`^(Tapped|Long-pressed) at (-?\d+),(-?\d+)$`)
-	reTapBare    = re(`^(Tapped|Long-pressed)$`)
+	reTapLabel   = re(`^(Tapped|Long-pressed|Double-tapped|Triple-tapped) “(.*)”$`)
+	reTapAt      = re(`^(Tapped|Long-pressed|Double-tapped|Triple-tapped) at (-?\d+),(-?\d+)$`)
+	reTapBare    = re(`^(Tapped|Long-pressed|Double-tapped|Triple-tapped)$`)
 	reTyped      = re(`^Typed “(.*?)”(?: into “(.*)”)?( and submitted)?$`)
 	reSwipeIn    = re(`^Swiped (\S+) in “(.*)”$`)
 	reSwipeFrom  = re(`^Swiped from (-?\d+),(-?\d+) to (-?\d+),(-?\d+)$`)
@@ -45,7 +45,7 @@ var (
 	reOpenedIn   = re(`^Opened (.+) in ([a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$`)
 	reOpenedReg  = re(`^Opened (.+) with region ([A-Z]{2}|[0-9]{3})$`)
 	reOpened     = re(`^Opened (.+)$`)
-	reSetSwitch  = re(`^[Ss]et (the screen's rotation|the appearance|the location) to ([^;]+)$`)
+	reSetSwitch  = re(`^[Ss]et (the screen's rotation|the appearance|the location|the fold) to ([^;]+)$`)
 	reCopyOne    = re(`^[Cc]opy “(.*)” to (.+)$`)
 	reCopyMany   = re(`^[Cc]opy (\d+) files? to (.+)$`)
 	reListFolder = re(`^[Ll]ist the phone's Pinky folder$`)
@@ -73,7 +73,7 @@ var (
 
 // action is a parsed action, which says itself as done or as asked.
 type action struct {
-	verb                 string // tap, longpress, type, swipe, swipefrom, zoomin, zoomout, turn, drag, dragfrom, press, open, openlink, openin, openregion, set, stoplocation, copy, copymany, list, copyfrom, copyto, receive, install, update, uninstall, stop, installfrom, readlogs, readtraffic, readtrafficwith, readbodies
+	verb                 string // tap, longpress, doubletap, tripletap, type, swipe, swipefrom, zoomin, zoomout, turn, drag, dragfrom, press, open, openlink, openin, openregion, set, stoplocation, copy, copymany, list, copyfrom, copyto, receive, install, update, uninstall, stop, installfrom, readlogs, readtraffic, readtrafficwith, readbodies
 	label, text, x, y    string
 	x2, y2, dir, key     string
 	app, files, phone    string
@@ -164,6 +164,7 @@ var switchNames = map[string]func() string{
 	"the screen's rotation": locales.GwSwitchRotation,
 	"the appearance":        locales.GwSwitchAppearance,
 	"the location":          locales.GwSwitchLocation,
+	"the fold":              locales.GwSwitchFold,
 }
 
 var switchValues = map[string]func() string{
@@ -171,7 +172,8 @@ var switchValues = map[string]func() string{
 	"reverse landscape": locales.GwValueReverseLandscape, "auto-rotate": locales.GwValueAutoRotate,
 	"light": locales.GwValueLight, "dark": locales.GwValueDark, "automatic": locales.GwValueAutomatic,
 	"custom": locales.GwValueCustom, "custom_schedule": locales.GwValueCustom, "custom_bedtime": locales.GwValueCustom,
-	"none": locales.GwValueNoLocation,
+	"none":   locales.GwValueNoLocation,
+	"closed": locales.GwValueFoldClosed, "half open": locales.GwValueFoldHalf, "open": locales.GwValueFoldOpen,
 }
 
 func switchName(s string) string {
@@ -255,8 +257,13 @@ func parseAppAsked(s string) (action, bool) {
 }
 
 func tapVerb(s string) string {
-	if s == "Long-pressed" {
+	switch s {
+	case "Long-pressed":
 		return "longpress"
+	case "Double-tapped":
+		return "doubletap"
+	case "Triple-tapped":
+		return "tripletap"
 	}
 	return "tap"
 }
@@ -264,6 +271,22 @@ func tapVerb(s string) string {
 // done says the action as a step that happened, as "Tapped “Pay”" does.
 func (a action) done() string {
 	switch a.verb {
+	case "doubletap":
+		switch {
+		case a.into:
+			return locales.GwDidDoubleTap(a.label)
+		case a.placed:
+			return locales.GwDidDoubleTapAt(a.x, a.y)
+		}
+		return locales.GwDidDoubleTapBare()
+	case "tripletap":
+		switch {
+		case a.into:
+			return locales.GwDidTripleTap(a.label)
+		case a.placed:
+			return locales.GwDidTripleTapAt(a.x, a.y)
+		}
+		return locales.GwDidTripleTapBare()
 	case "tap", "longpress":
 		long := a.verb == "longpress"
 		switch {
@@ -338,6 +361,22 @@ func (a action) done() string {
 // does.
 func (a action) ask() string {
 	switch a.verb {
+	case "doubletap":
+		switch {
+		case a.into:
+			return locales.GwDoDoubleTap(a.label)
+		case a.placed:
+			return locales.GwDoDoubleTapAt(a.x, a.y)
+		}
+		return locales.GwDoDoubleTapBare()
+	case "tripletap":
+		switch {
+		case a.into:
+			return locales.GwDoTripleTap(a.label)
+		case a.placed:
+			return locales.GwDoTripleTapAt(a.x, a.y)
+		}
+		return locales.GwDoTripleTapBare()
 	case "tap", "longpress":
 		long := a.verb == "longpress"
 		switch {
@@ -590,16 +629,24 @@ func stepText(s string) string {
 	switch s {
 	case "Unlocked from the computer":
 		return locales.GwStepUnlocked()
+	case "Unlocked the phone, which asks for no PIN":
+		return locales.GwStepUnlockedOpen()
+	case "Could not unlock the phone without a PIN, so nothing was entered":
+		return locales.GwStepUnlockOpenFailed()
 	case "Unlocking without asking failed: the phone did not accept the saved PIN. Unlock without asking has ended":
 		return locales.GwStepUnlockWindowWrongPIN()
 	case "Unlocking without asking failed: Pinky could not get to the passcode screen and entered nothing. Unlock without asking has ended":
 		return locales.GwStepUnlockWindowNoPad()
+	case "Did not unlock without asking: the phone has not been unlocked since it restarted, and that first unlock is yours":
+		return locales.GwStepUnlockWindowRestarted()
 	case "Unlocking without asking failed. Unlock without asking has ended":
 		return locales.GwStepUnlockWindowFailed()
 	case "You took over":
 		return locales.GwStepYouTookOver()
 	case "You stopped the task":
 		return locales.GwStepYouStopped()
+	case "You quoted Pinky's reply":
+		return locales.GwStepYouQuoted()
 	case "Saved the task's report for the agent":
 		return locales.GwStepSavedReport()
 	case "Saved the task's report and screen recording for the agent":
@@ -715,9 +762,9 @@ func stepText(s string) string {
 // What Pinky did when a task ended to put back the settings an agent
 // changed (gateway/switches.go).
 var (
-	reSwitchBack      = re(`^Put (the screen's rotation|the appearance|the location) back to (.+)$`)
-	reSwitchLeft      = re(`^Left (the screen's rotation|the appearance|the location) as the person set it$`)
-	reSwitchNotBack   = re(`^Could not put (the screen's rotation|the appearance|the location) back to (.+)$`)
+	reSwitchBack      = re(`^Put (the screen's rotation|the appearance|the location|the fold) back to (.+)$`)
+	reSwitchLeft      = re(`^Left (the screen's rotation|the appearance|the location|the fold) as the person set it$`)
+	reSwitchNotBack   = re(`^Could not put (the screen's rotation|the appearance|the location|the fold) back to (.+)$`)
 	reLanguageBack    = re(`^Put the language of (.+) back$`)
 	reLanguageLeft    = re(`^Left the language of (.+) as the person set it$`)
 	reLanguageNotBack = re(`^Could not put the language of (.+) back$`)
@@ -790,9 +837,10 @@ var (
 	reLinkTitle   = re(`^Open “(.*)” in (.+)\?$`)
 	reOpenTitle   = re(`^Open (.+)\?$`)
 	reChangeTitle = re(`^Change “(.*)”\?$`)
-	reTapTitle    = re(`^(Tap|Long-press|Type into|Swipe|Drag) “(.*)”\?$`)
+	reTapTitle    = re(`^(Tap|Long-press|Double-tap|Triple-tap|Type into|Swipe|Drag) “(.*)”\?$`)
 	rePressTitle  = re(`^Press (\S+) in “(.*)”\?$`)
 	reAgentTitle  = re(`^Let (.+) use your phones\?$`)
+	reAgainTitle  = re(`^Let (.+) use (.+) again\?$`)
 	reAskedTitle  = re(`^((?:Copy|Install|Update|Uninstall|Stop) .+|Read the logs of .+|Read the network traffic of .+|Read the request and response bodies in the network traffic of .+)\?$`)
 	reQuestion    = re(`^(.+)\?$`)
 )
@@ -820,6 +868,10 @@ func approvalText(s string) string {
 			return locales.GwAskTap(m[2])
 		case "Long-press":
 			return locales.GwAskLongPress(m[2])
+		case "Double-tap":
+			return locales.GwAskDoubleTap(m[2])
+		case "Triple-tap":
+			return locales.GwAskTripleTap(m[2])
 		case "Type into":
 			return locales.GwAskTypeInto(m[2])
 		case "Drag":
@@ -832,6 +884,9 @@ func approvalText(s string) string {
 	}
 	if m := reAgentTitle.FindStringSubmatch(s); m != nil {
 		return locales.GwAskAgent(m[1])
+	}
+	if m := reAgainTitle.FindStringSubmatch(s); m != nil {
+		return locales.GwAskAgentAgain(m[1], m[2])
 	}
 	if m := reAskedTitle.FindStringSubmatch(s); m != nil {
 		if a, ok := parseAsked(m[1]); ok {
@@ -871,7 +926,8 @@ func approvalText(s string) string {
 // itself ("Tap at 540,1200?", internal/gateway's question), each with
 // describe's past tense, which parseAction reads.
 var askedVerbs = map[string]string{
-	"Tap": "Tapped", "Long-press": "Long-pressed", "Type": "Typed", "Swipe": "Swiped",
+	"Tap": "Tapped", "Long-press": "Long-pressed", "Double-tap": "Double-tapped", "Triple-tap": "Triple-tapped",
+	"Type": "Typed", "Swipe": "Swiped",
 	"Zoom": "Zoomed", "Turn": "Turned", "Drag": "Dragged", "Press": "Pressed",
 }
 
@@ -943,9 +999,13 @@ var (
 	reUnlockDetail = re(`^(.+) is waiting for the phone to unlock · (.*)$`)
 	reSetupDetail  = re(`^iOS asks for it on the phone before (?:Pinky on the iPhone|Pinky for iPhone|the WebDriverAgent helper) can control it, and stops asking after a while\. (.+) is waiting · (.*)$`)
 	reLostDetail   = re(`^This computer's device service lost the phone on Wi-Fi, and only someone at the computer can restart it\. (.+) is waiting · (.*)$`)
-	reAgentWants   = re(`^(.+) wants to connect for “(.*)”\.(?: Allowing gives it (\S+) access\.)?$`)
+	reAgentWants   = re(`^(.+) wants to connect for “(.*)”\.(?: If allowed, it (.+)\.| Allowing gives it (\S+) access\.)?$`)
 	reFilesDetail  = re(`^(.+) · into the phone's Pinky folder(: .*)?$`)
 	reSettingsBack = re(`^(.+) · Pinky puts it back when the task ends$`)
+	reStopOther    = re(`^You stopped “(.*)” at ([^.“”]+)\. (.+?) now wants to connect for “(.*)”\.$`)
+	reStopSame     = re(`^You stopped “(.*)” at ([^.“”]+)\. (.+?) wants to continue it\.$`)
+	reStopAll      = re(`^You pressed Stop all at ([^.]+)\. (.+?) now wants to connect for “(.*)”\.$`)
+	reStopAccess   = re(`\nAllowing restores .+’s access to this phone, including in other conversations\. If you deny, (.+) cannot ask again until ([^.]+)\.$`)
 )
 
 // needDetail is a Needs you card's second line.
@@ -964,10 +1024,25 @@ func needDetail(n gateway.NeedView) string {
 	}
 	if m := reAgentWants.FindStringSubmatch(n.Detail); m != nil && newAgentNeed(n) {
 		d := locales.GwAgentWants(m[1], m[2])
-		if m[3] != "" {
-			d += locales.GwAgentGives(scopeLine(gateway.Scope{Mode: gateway.ScopeMode(m[3])}))
+		if mode, ok := agentGives(m[3], m[4]); ok {
+			d += locales.GwAgentGives(scopeLine(gateway.Scope{Mode: mode}))
 		}
 		return d
+	}
+	if n.Rule == "After Stop" {
+		what, access := n.Detail, ""
+		if m := reStopAccess.FindStringSubmatch(what); m != nil {
+			what, access = strings.TrimSuffix(what, m[0]), "\n"+locales.GwAfterStopAccess(m[1], m[2])
+		}
+		if m := reStopOther.FindStringSubmatch(what); m != nil {
+			return locales.GwAfterStopOther(m[1], m[2], m[3], m[4]) + access
+		}
+		if m := reStopSame.FindStringSubmatch(what); m != nil {
+			return locales.GwAfterStopSame(m[1], m[2], m[3]) + access
+		}
+		if m := reStopAll.FindStringSubmatch(what); m != nil {
+			return locales.GwAfterStopAll(m[1], m[2], m[3]) + access
+		}
 	}
 	if m := reFilesDetail.FindStringSubmatch(n.Detail); m != nil {
 		return locales.GwFilesDetail(m[1], fileNames(m[2]))
@@ -1061,6 +1136,8 @@ func statusLine(d gateway.DeviceView) string {
 		return locales.GwStatusBusyComputer()
 	case "Found on Wi-Fi":
 		return locales.GwStatusFoundOnWiFi()
+	case "New phone":
+		return locales.GwStatusNewPhone()
 	case "Not the same phone":
 		return locales.GwStatusPhoneChanged()
 	case "Locked on Wi-Fi":
@@ -1071,6 +1148,8 @@ func statusLine(d gateway.DeviceView) string {
 		return locales.GwStatusLostOnHotspot()
 	case "Not seen on Wi-Fi":
 		return locales.GwStatusNotSeenOnWiFi()
+	case "adb server can't reach the network":
+		return locales.GwStatusServerNoNetwork()
 	case "Connecting":
 		return locales.GwStatusConnecting()
 	case "Moving to Wi-Fi":

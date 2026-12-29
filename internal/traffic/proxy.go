@@ -166,7 +166,7 @@ const (
 
 // Listen starts taking connections at addr ("192.168.1.5:9277", or
 // "127.0.0.1:0" for any free port) and returns the address it listens at.
-// Listening there already is not an error.
+// Listening there in the same mode already is not an error.
 func (p *Proxy) Listen(addr string) (string, error) { return p.listen(addr, "") }
 
 // ListenSetup starts serving only the setup files at addr: the CA's
@@ -178,7 +178,11 @@ func (p *Proxy) ListenSetup(addr, proxy string) (string, error) { return p.liste
 func (p *Proxy) listen(addr, setupFor string) (string, error) {
 	p.mu.Lock()
 	if _, ok := p.listeners[addr]; ok {
+		_, wasSetup := p.setupOnly[addr]
 		p.mu.Unlock()
+		if wasSetup != (setupFor != "") {
+			return "", fmt.Errorf("traffic: %s is already listening in another mode", addr)
+		}
 		return addr, nil
 	}
 	p.mu.Unlock()
@@ -713,7 +717,7 @@ func writeError(w io.Writer, status int, msg string) {
 func shortErr(err error) string {
 	s := err.Error()
 	if len(s) > 200 {
-		s = s[:200] + "…"
+		s = strings.ToValidUTF8(s[:200], "") + "…"
 	}
 	return s
 }

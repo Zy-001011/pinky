@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"log"
 	"runtime"
 	"strings"
 
@@ -24,7 +23,7 @@ func (a *app) newTray() {
 	}
 	t, err := mygo.NewTray(mygo.TrayOptions{ID: "pinky", Icon: img, IconIsTemplate: template, ToolTip: "Pinky"})
 	if err != nil {
-		log.Printf("pinky: tray: %v", err)
+		a.logWarn("pinky: could not show the tray icon", "err", err)
 		return
 	}
 	a.tray = t
@@ -165,11 +164,7 @@ func (a *app) flyoutView(c *mg.Context) {
 					if a.flyout != nil {
 						a.flyout.Close()
 					}
-					if inPanel(n) {
-						a.showPanel(true)
-					} else {
-						a.openNeed(n.ID)
-					}
+					a.openNeed(n.ID)
 				}
 				row.Label(locales.FlyoutNeedLabel(n.DeviceName, needTitle(n))).Children(func() {
 					dot(c, p.amberDot, false)

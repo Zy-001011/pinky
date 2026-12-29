@@ -392,8 +392,9 @@ func (a *app) checkWords(d gateway.DeviceView, v gateway.CheckupView, ck driver.
 		case android && ck.Fix == driver.FixAuthorize:
 			w.text, w.detail = locales.CheckAuthorizedAndroidFail(), false
 			w.note = locales.AddAndroidNoPrompt()
-		case ck.Fix == driver.SetupConfirmWiFi:
-			// Connected over the network, and not yet the person's (wifi.go).
+		case ck.Fix == driver.SetupConfirmWiFi || ck.Fix == driver.SetupConfirmNew:
+			// Connected over the network, or new, and not yet the person's
+			// (wifi.go).
 			w.text, w.detail = foundDetail(d), false
 		case ck.Fix == driver.SetupPhoneChanged:
 			// What answers over the network lacks the phone's mark (wifi.go).
@@ -413,6 +414,9 @@ func (a *app) checkWords(d gateway.DeviceView, v gateway.CheckupView, ck driver.
 			w.detail = false
 		}
 	case driver.CheckCompanion:
+		// keep: an install's error does not replace the note, which says
+		// more.
+		keep := false
 		switch ck.Fix {
 		case "":
 			if pass {
@@ -443,18 +447,36 @@ func (a *app) checkWords(d gateway.DeviceView, v gateway.CheckupView, ck driver.
 			}
 		case driver.FixUpdateCompanion:
 			w.text, w.detail = locales.CheckCompanionOutdated(), false
-			if a.comp.state[d.Info.ID] == driver.CompanionPublicKey {
+			switch a.comp.state[d.Info.ID] {
+			case driver.CompanionPublicKey:
 				w.text = locales.CheckCompanionPublicKey()
+			case driver.CompanionSignedElsewhere:
+				w.text = locales.CheckCompanionSignedElsewhere()
+			}
+			if a.needsReinstall(d.Info.ID) {
+				// Signed with another key: only a reinstall replaces it.
+				w.note = locales.CompanionReinstallDeletes()
+				if !a.canReinstall(d.Info.ID) && a.refusedUSB(d.Info.ID) {
+					// The error of the refused install would say to try
+					// again, which Pinky does not offer here.
+					w.note, keep = locales.CompanionReinstallRefusedUSB(), true
+				}
 			}
 		case driver.FixTurnOnCompanionByHand:
 			// The phone ignores Pinky's change to its accessibility
 			// settings (vivo's OriginOS 6): the text says so and the note
 			// says where the switch is. An install's error would only say
-			// the same again, so it does not replace the note.
+			// the same again.
 			w.text, w.detail = locales.CheckCompanionManual(), false
-			w.note = companionManualWhere(b.id)
+			w.note, keep = companionManualWhere(b.id), true
+		case driver.FixReinstallCompanionByHand:
+			// Newer than the bundled build and signed with another key: no
+			// button, as nothing Pinky does replaces it (checkAction); the
+			// text says how the person switches, which an install's error
+			// would only say again.
+			w.text, w.detail, keep = locales.CheckCompanionNewerElsewhere(), false, true
 		}
-		if msg := a.comp.err[d.Info.ID]; msg != "" && !pass && ck.Fix != driver.FixTurnOnCompanionByHand {
+		if msg := a.comp.err[d.Info.ID]; msg != "" && !pass && !keep {
 			w.note = msg
 		}
 	case driver.CheckInput:
@@ -562,6 +584,8 @@ func hostWords(missing, detail string) string {
 		return locales.CheckHostADBRestarts()
 	case "adb_no_network":
 		return locales.CheckHostADBNoNetwork()
+	case driver.FixLocalNetwork:
+		return locales.CheckHostLocalNetwork()
 	}
 	return ""
 }
@@ -647,10 +671,15 @@ func (a *app) checkAction(c *mg.Context, d gateway.DeviceView, ck driver.Check) 
 	switch ck.Fix {
 	case driver.FixInstallCompanion, driver.FixTurnOnCompanion, driver.FixUpdateCompanion:
 		label := locales.CompanionInstall()
-		switch ck.Fix {
-		case driver.FixTurnOnCompanion:
+		// reinstall: signed with another key, which only a reinstall the
+		// person confirms replaces (companionDialog).
+		reinstall := ck.Fix == driver.FixUpdateCompanion && a.needsReinstall(id)
+		switch {
+		case ck.Fix == driver.FixTurnOnCompanion:
 			label = locales.CompanionTurnOn()
-		case driver.FixUpdateCompanion:
+		case reinstall:
+			label = locales.CompanionReinstall()
+		case ck.Fix == driver.FixUpdateCompanion:
 			label = locales.CompanionUpdate()
 		}
 		busy := !a.comp.installing[id].IsZero()
@@ -661,8 +690,15 @@ func (a *app) checkAction(c *mg.Context, d gateway.DeviceView, ck driver.Check) 
 				c.After(time.Second)
 				return
 			}
+			if reinstall && !a.canReinstall(id) {
+				return // left to the person: the note and the links say how
+			}
 			if button(c, label, btnOpt{small: true, kind: btnPrimary}).Clicked() {
-				a.installCompanion(d)
+				if reinstall {
+					a.askReinstall(id)
+				} else {
+					a.installCompanion(d)
+				}
 			}
 		})
 		if !busy {
@@ -675,6 +711,14 @@ func (a *app) checkAction(c *mg.Context, d gateway.DeviceView, ck driver.Check) 
 					openURL(c, localNetworkSettings, func(error) {})
 				}
 			})
+		}
+	case "adb_no_network":
+		// The computer's adb server cannot reach phones on the network
+		// that Pinky reaches (hostWords): Restart adb server…, as on an
+		// offline phone's page (adbserver.go).
+		if ck.ID == driver.CheckHost {
+			a.serverRestartButton(c, d, true)
+			a.serverRestartDialog(c, d)
 		}
 	}
 }

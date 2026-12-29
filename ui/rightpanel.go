@@ -14,6 +14,7 @@ import (
 // rightPanel is the column of Needs you and Tasks.
 func (a *app) rightPanel(c *mg.Context) {
 	p := pal(c)
+	a.placeCards(c.Now())
 	mg.Scroll(c).Width(rightPanelWidth).Shrink(0).BorderWidth(0, 0, 0, 1).BorderColor(p.line).Background(p.wing).
 		Padding(sp5, sp4).Gap(sp6).Label(locales.NeedsAndTasksLabel()).Children(func() {
 		if len(a.needs) > 0 {
@@ -52,6 +53,24 @@ func (a *app) rightPanel(c *mg.Context) {
 		})
 		a.scheduledSection(c)
 	})
+}
+
+// placeCards notes which cards of Needs you came or moved since the last
+// frame: those from the first one that is not where it was. The cards of the
+// first frame were there when the person opened the window.
+func (a *app) placeCards(now time.Time) {
+	since, moved := make(map[string]time.Time, len(a.needs)), false
+	for i, n := range a.needs {
+		moved = moved || i >= len(a.cards) || a.cards[i] != n.ID
+		since[n.ID] = a.cardSince[n.ID]
+		if moved && a.cardSince != nil {
+			since[n.ID] = now
+		}
+	}
+	a.cards, a.cardSince = a.cards[:0], since
+	for _, n := range a.needs {
+		a.cards = append(a.cards, n.ID)
+	}
 }
 
 func (a *app) taskList(c *mg.Context) {
@@ -155,6 +174,7 @@ func (a *app) needCard(c *mg.Context, n gateway.NeedView, floating bool) {
 			}
 			a.approvalControls(c, n)
 		}
+		guardClicks(c, a.cardSince[n.ID])
 	})
 }
 
@@ -271,8 +291,8 @@ func (a *app) handoffControls(c *mg.Context, n gateway.NeedView) {
 }
 
 // agentRequestControls answer an agent's first connection: what it may do,
-// then Deny or Approve. An agent that asked to only browse and read is
-// offered that first.
+// then Deny or Allow, the word the agent and the remote agents' setup use
+// too. An agent that asked to only browse and read is offered that first.
 func (a *app) agentRequestControls(c *mg.Context, n gateway.NeedView) {
 	p := pal(c)
 	scope := gateway.Scope{Mode: gateway.ScopeEverything}
@@ -296,7 +316,7 @@ func (a *app) agentRequestControls(c *mg.Context, n gateway.NeedView) {
 		if button(c, locales.NeedsDeny(), btnOpt{}).Clicked() {
 			a.decide(n, gateway.Deny, "")
 		}
-		ok := button(c, locales.NeedsApprove(), btnOpt{kind: btnPrimary}).Disabled(noApps)
+		ok := button(c, locales.NeedsAllow(), btnOpt{kind: btnPrimary}).Disabled(noApps)
 		if noApps {
 			ok.Tooltip(locales.NeedsApproveNoApps())
 		}
@@ -363,7 +383,7 @@ func (a *app) approvalControls(c *mg.Context, n gateway.NeedView) {
 			a.decide(n, gateway.AllowAlways, "")
 		}
 		// Not where nothing on the phone waits on the answer.
-		if n.Rule != "Recordings" && m.Item(locales.PhoneTakeOver()).Chosen() {
+		if n.Rule != "Recordings" && n.Rule != "After Stop" && m.Item(locales.PhoneTakeOver()).Chosen() {
 			a.decide(n, gateway.TakeOver, "")
 		}
 		if m.Item(locales.NeedsDenyWithNote()).Chosen() {
@@ -567,6 +587,11 @@ func (a *app) stepList(c *mg.Context, t gateway.TaskView, last int) {
 						}
 					})
 					mg.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+						// The passages of Pinky's reply the person's message
+						// quoted, above it.
+						for _, q := range s.Quotes {
+							quoteText(c, q, fsCaption, 3).Margin(0, 0, 2, 0)
+						}
 						tx := mg.Text(c, text).FontSize(fsSmall).LineHeight(1.45)
 						switch kind {
 						case stepWait:

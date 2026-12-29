@@ -89,7 +89,7 @@ func TestUnlockWindowOpenAndEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	for _, want := range []string{locales.UnlockWindowHowLong(), locales.UnlockWindowFor(1), locales.UnlockWindowFor(4), locales.UnlockWindowFor(8)} {
+	for _, want := range []string{locales.UnlockWindowHowLong(), locales.UnlockWindowFor(1), locales.UnlockWindowFor(4), locales.UnlockWindowFor(8), locales.UnlockWindowFor(12), locales.UnlockWindowFor(24)} {
 		if !hasText(tt, want) {
 			t.Errorf("no %q once it is turned on: %q", want, tt.Texts())
 		}
@@ -208,6 +208,59 @@ func TestUnlockWindowExpires(t *testing.T) {
 	tt.Frame()
 	if sw := uwSwitch(t, tt); sw.Checked || sw.Disabled || !hasText(tt, locales.UnlockWindowDesc()) {
 		t.Errorf("once the time is up the switch is %+v: %q", sw, tt.Texts())
+	}
+}
+
+// TestUnlockWindowTomorrow (#251): a window that ends tomorrow, as a 24
+// hour one always does, says so in its notice and under its switch, and
+// says only the time once that day has come.
+func TestUnlockWindowTomorrow(t *testing.T) {
+	ta := newWindowApp(t)
+	ta.page, ta.set.sec = pageSettings, secPhones
+	tt := mg.NewTester(ta.view, 1280, 820)
+	tt.Frame()
+	if err := tt.Click(locales.UnlockWindowTitle()); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click(locales.UnlockWindowFor(24)); err != nil {
+		t.Fatal(err)
+	}
+	ta.windowSettled(t, "the window to open", true)
+	if got := ta.api.UnlockWindowsOpened(); !slices.Equal(got, []time.Duration{24 * time.Hour}) {
+		t.Fatalf("opened %v, want 24h", got)
+	}
+	tomorrow := locales.UnlockWindowTomorrow("14:30")
+	if want := locales.UnlockWindowOnToast(tomorrow, uwName); !slices.Contains(ta.toasts, want) {
+		t.Errorf("no %q in %q", want, ta.toasts)
+	}
+	tt.Frame()
+	if want := locales.UnlockWindowUntil(tomorrow, leftWords(24*60)); !hasText(tt, want) {
+		t.Errorf("Settings › Phones does not say %q: %q", want, tt.Texts())
+	}
+	clockAt(t, wallTime(2026, 11, 27, 9, 30))
+	tt.Frame()
+	if want := locales.UnlockWindowUntil("14:30", leftWords(5*60)); !hasText(tt, want) {
+		t.Errorf("the next morning, no %q: %q", want, tt.Texts())
+	}
+}
+
+// TestUntilWords: the end of a window says its day only when that is not
+// today.
+func TestUntilWords(t *testing.T) {
+	now := wallTime(2026, 11, 26, 14, 30)
+	later := wallTime(2026, 11, 28, 12, 30)
+	for _, c := range []struct {
+		until time.Time
+		want  string
+	}{
+		{wallTime(2026, 11, 26, 18, 30), "18:30"},
+		{wallTime(2026, 11, 27, 9, 30), locales.UnlockWindowTomorrow("09:30")},
+		{later, dayLabel(later, now) + " 12:30"},
+	} {
+		if got := untilWords(c.until, now); got != c.want {
+			t.Errorf("until %s: %q, want %q", c.until, got, c.want)
+		}
 	}
 }
 
@@ -610,7 +663,7 @@ func TestUnlockWindowFits(t *testing.T) {
 			tt.Frame()
 			right := sw.Bounds.X + sw.Bounds.W + 1
 			var last mg.Rect
-			for i, name := range []string{locales.UnlockWindowCancel(), locales.UnlockWindowFor(1), locales.UnlockWindowFor(4), locales.UnlockWindowFor(8)} {
+			for i, name := range []string{locales.UnlockWindowCancel(), locales.UnlockWindowFor(1), locales.UnlockWindowFor(4), locales.UnlockWindowFor(8), locales.UnlockWindowFor(12), locales.UnlockWindowFor(24)} {
 				b, ok := tt.AccessByRole(mg.RoleButton, name)
 				if !ok {
 					t.Fatalf("no %q in ⋯: %q", name, tt.Texts())
@@ -628,9 +681,9 @@ func TestUnlockWindowFits(t *testing.T) {
 			}
 			tt.Key(0, mg.KeyEscape)
 
-			ta.openWindowNow(t, 8*time.Hour)
+			ta.openWindowNow(t, 24*time.Hour)
 			clockAt(t, wallTime(2026, 11, 26, 14, 31))
-			words := locales.UnlockWindowBanner(leftWords(8*60 - 1))
+			words := locales.UnlockWindowBanner(leftWords(24*60 - 1))
 			whole := textWidth(t, lang, words)
 			for _, w := range []int{960, 1280} {
 				tt.SetSize(w, 820)

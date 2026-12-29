@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DIYgod/pinky/internal/approval"
 	"github.com/DIYgod/pinky/internal/demo"
 	"github.com/DIYgod/pinky/internal/driver"
 	"github.com/DIYgod/pinky/internal/policy"
@@ -371,6 +372,9 @@ func TestStop(t *testing.T) {
 		t.Fatal("stop acted or left the panel open")
 	}
 	mustStatus(t, s.Observe(context.Background(), ObserveRequest{}), StatusStopped)
+	// Connecting again asks the person; their no keeps it off.
+	go denyAfterStop(t, g)
+	mustStatus(t, s.Connect(context.Background(), ConnectRequest{Task: "again"}), StatusDenied)
 	mustStatus(t, s.Connect(context.Background(), ConnectRequest{Task: "again"}), StatusStopped)
 	if tasks := g.Tasks(); len(tasks) == 0 || tasks[0].State != TaskStopped {
 		t.Fatalf("tasks after stop: %+v", tasks)
@@ -703,6 +707,9 @@ func TestNewAgentNeedsApproval(t *testing.T) {
 	if n.Rule != "New agent" || !strings.Contains(n.Title, "Claude Code") {
 		t.Fatalf("need %+v", n)
 	}
+	if !strings.HasSuffix(n.Detail, " for “Lunch”. If allowed, it can use all apps except blocked ones.") {
+		t.Errorf("detail %q", n.Detail)
+	}
 	g.Decide(n.ID, AllowOnce, "")
 	mustStatus(t, s.Connect(context.Background(), ConnectRequest{Call: Call{ApprovalID: res.ApprovalID}, Task: "Lunch"}), StatusSettled)
 	// Approved agents connect straight away next time.
@@ -710,6 +717,167 @@ func TestNewAgentNeedsApproval(t *testing.T) {
 	defer s2.Close()
 	s.Close()
 	mustStatus(t, s2.Connect(context.Background(), ConnectRequest{Task: "Dinner"}), StatusSettled)
+}
+
+// An agent in a chat ends its turn while its New agent card waits, and
+// comes back after the person allowed it, later than the answer is kept for
+// a call (approval.Options.Keep, ApprovalTimeout here). The Allow counts
+// from when the person gave it: the agent connects with its expired
+// approval_id or without one, nobody is asked again, and the agent stays
+// allowed after a restart.
+func TestNewAgentAllowedWhileAway(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	g, _ := newTestGateway(t, func(o *Options) {
+		o.TrustNewAgents, o.DataDir = false, dir
+		o.ApprovalTimeout, o.NewAgentTimeout, o.MaxBlock = 100*time.Millisecond, 5*time.Second, 30*time.Millisecond
+	})
+	s := g.OpenSession(agent)
+	defer s.Close()
+	res := s.Connect(ctx, ConnectRequest{Task: "Lunch"})
+	mustStatus(t, res, StatusPending)
+	for _, want := range []string{"first connection", "Repeat phone_connect with approval_id " + `"` + res.ApprovalID + `"`,
+		"returns as soon as they answer", "If you must end your turn", "call phone_connect again"} {
+		if !strings.Contains(res.Message, want) {
+			t.Errorf("the pending result lacks %q: %s", want, res.Message)
+		}
+	}
+	// NewAgentTimeout's 5 s, less the call's MaxBlock (4 s on a slow run).
+	if !strings.Contains(res.Message, "they have 5 s left") && !strings.Contains(res.Message, "they have 4 s left") {
+		t.Errorf("the pending result does not count NewAgentTimeout: %s", res.Message)
+	}
+	n := waitNeed(t, g)
+	if wait := n.Deadline.Sub(n.Created); wait != 5*time.Second {
+		t.Errorf("the card waits %v, want NewAgentTimeout", wait)
+	}
+
+	// No call waits when the person allows it.
+	if err := g.Decide(n.ID, AllowOnce, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !g.agentApproved(ctx, agent) {
+		t.Fatal("the agent is not allowed until it picks up the answer")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := g.approvals.Get(res.ApprovalID); errors.Is(err, approval.ErrExpired) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the answer was kept for a call forever")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Back with the expired approval_id, then without one in a new session.
+	mustStatus(t, s.Connect(ctx, ConnectRequest{Call: Call{ApprovalID: res.ApprovalID}, Task: "Lunch"}), StatusSettled)
+	s.Release(ctx, ReleaseRequest{})
+	s2 := g.OpenSession(agent)
+	defer s2.Close()
+	mustStatus(t, s2.Connect(ctx, ConnectRequest{Task: "Dinner"}), StatusSettled)
+	if needs := g.Needs(); len(needs) != 0 {
+		t.Fatalf("asked again: %+v", needs)
+	}
+
+	g.Flush()
+	g.Close()
+	g2, err := New(Options{DataDir: dir, DiscoverEvery: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g2.Close()
+	stored, err := g2.Agents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range stored {
+		if a.Name == agent.Name && (!a.Approved || a.Scope.Mode != ScopeEverything) {
+			t.Fatalf("stored: %+v", a)
+		}
+	}
+}
+
+// Two sessions of one new agent, such as two windows of it, each open a New
+// agent card. The person allows the agent, not the session: the answer to
+// one card also lets the other's call through, and leaves no card asking
+// about an agent already allowed. Another agent's card stays.
+func TestNewAgentAllowedInEverySession(t *testing.T) {
+	ctx := context.Background()
+	g, _ := newTestGateway(t, func(o *Options) { o.TrustNewAgents = false; o.MaxBlock = 30 * time.Millisecond })
+	s, s2 := g.OpenSession(agent), g.OpenSession(agent)
+	defer s.Close()
+	defer s2.Close()
+	other := g.OpenSession(AgentInfo{Name: "Codex"})
+	defer other.Close()
+	res := s.Connect(ctx, ConnectRequest{Task: "Lunch"})
+	mustStatus(t, res, StatusPending)
+	res2 := s2.Connect(ctx, ConnectRequest{Task: "Dinner"})
+	mustStatus(t, res2, StatusPending)
+	res3 := other.Connect(ctx, ConnectRequest{Task: "Taxi"})
+	mustStatus(t, res3, StatusPending)
+
+	// The scope picked on the card holds for both.
+	g.SetAgentScope(agent.Name, Scope{Mode: ScopeReadOnly})
+	if err := g.Decide(res.ApprovalID, AllowOnce, ""); err != nil {
+		t.Fatal(err)
+	}
+	if needs := g.Needs(); len(needs) != 1 || needs[0].ID != res3.ApprovalID {
+		t.Fatalf("after the answer these cards wait, want only the other agent's: %+v", needs)
+	}
+	mustStatus(t, s2.Connect(ctx, ConnectRequest{Call: Call{ApprovalID: res2.ApprovalID}, Task: "Dinner"}), StatusSettled)
+	if st := g.agentState(ctx, agent); !st.approved || st.scope.Mode != ScopeReadOnly {
+		t.Fatalf("the agent may do %+v, want what the person picked", st.scope)
+	}
+	if g.agentApproved(ctx, AgentInfo{Name: "Codex"}) {
+		t.Fatal("the other agent was allowed too")
+	}
+}
+
+// Denying one session's card answers that call only.
+func TestNewAgentDeniedInOneSession(t *testing.T) {
+	ctx := context.Background()
+	g, _ := newTestGateway(t, func(o *Options) { o.TrustNewAgents = false; o.MaxBlock = 30 * time.Millisecond })
+	s, s2 := g.OpenSession(agent), g.OpenSession(agent)
+	defer s.Close()
+	defer s2.Close()
+	res := s.Connect(ctx, ConnectRequest{Task: "Lunch"})
+	mustStatus(t, res, StatusPending)
+	res2 := s2.Connect(ctx, ConnectRequest{Task: "Dinner"})
+	mustStatus(t, res2, StatusPending)
+	if err := g.Decide(res.ApprovalID, Deny, ""); err != nil {
+		t.Fatal(err)
+	}
+	if needs := g.Needs(); len(needs) != 1 || needs[0].ID != res2.ApprovalID {
+		t.Fatalf("these cards wait, want the other session's: %+v", needs)
+	}
+}
+
+// The New agent card waits NewAgentTimeout, 5 minutes by default, or
+// ApprovalTimeout (pinky daemon --approval-timeout) when that is longer.
+func TestNewAgentTimeout(t *testing.T) {
+	for _, c := range []struct {
+		approval, newAgent, want time.Duration
+	}{
+		{3 * time.Second, 0, 5 * time.Minute},
+		{3 * time.Second, 3 * time.Minute, 3 * time.Minute},
+		{10 * time.Minute, 0, 10 * time.Minute},
+	} {
+		g, _ := newTestGateway(t, func(o *Options) {
+			o.TrustNewAgents, o.MaxBlock = false, 10*time.Millisecond
+			o.ApprovalTimeout, o.NewAgentTimeout = c.approval, c.newAgent
+		})
+		s := g.OpenSession(agent)
+		res := s.Connect(context.Background(), ConnectRequest{Task: "Lunch"})
+		mustStatus(t, res, StatusPending)
+		n := waitNeed(t, g)
+		if wait := n.Deadline.Sub(n.Created); wait != c.want {
+			t.Errorf("approval timeout %v, new agent timeout %v: the card waits %v, want %v", c.approval, c.newAgent, wait, c.want)
+		}
+		if left := approval.Human(c.want); !strings.Contains(res.Message, "they have "+left+" left") {
+			t.Errorf("the pending result does not say %s are left: %s", left, res.Message)
+		}
+		s.CloseNow()
+	}
 }
 
 func TestLockedPhone(t *testing.T) {

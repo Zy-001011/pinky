@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/DIYgod/pinky/internal/driver"
+	"github.com/DIYgod/pinky/internal/ocr"
 	"github.com/DIYgod/pinky/internal/screen"
 	goios "github.com/danielpaulus/go-ios/ios"
 	"github.com/danielpaulus/go-ios/ios/instruments"
@@ -43,8 +45,10 @@ type WDADevice struct {
 
 	scale float64
 	// width and height are the screen's size in pixels when the phone was
-	// opened, in the orientation it had then; size gives it the right way
-	// up for the orientation last seen.
+	// opened, in the orientation it had then, and again after it folded
+	// (another screen); size gives it the right way up for the orientation
+	// last seen. Under geomMu once the device is open.
+	geomMu        sync.Mutex
 	width, height int
 	landscape     atomic.Int32 // orientation as last seen: 0 not yet, 1 portrait, 2 landscape
 	ui            atomic.Int32 // the interface's turn from GET /rotation, plus one; 0 not read yet
@@ -65,24 +69,49 @@ type WDADevice struct {
 	// one did not come (ocrPicture); unix nanos, 0 at once.
 	framesAfter atomic.Int64
 
+	// pinned: the session has an app of Pinky's choice for the active one
+	// (treeOf). topApp is the bundle id of the app on top when the last
+	// tree's was not the one WebDriverAgent takes to be in front, "" when it
+	// was; topLost says that nothing told what is on top (wda_front.go).
+	pinned  atomic.Bool
+	topApp  atomic.Value // string
+	topLost atomic.Bool
+
+	cardless cardless // short trees that did not come (cardTree)
+
 	trees wdaTrees // tree requests, and the apps whose trees are slow (wda_tree.go)
 	// recognize reads a picture's text; nil: recognizeText (tests set it).
 	recognize func([]byte) ([]ocrLine, error)
+	// lang keeps the languages OCR reads the screen in (ocr.go); nil reads
+	// in ocr.Languages.
+	lang *ocr.Phone
 
 	closeOnce sync.Once
-	idle      wdaIdle // rest_wda.go
 
-	logs    appLogs    // the apps whose logs a task reads (logs.go)
+	// The hinge of a foldable (fold_device.go): foldOnce asks the phone
+	// whether it has one, the first time, and foldable keeps the answer.
+	// foldL is a tunnel of the hinge's own, when the device has none (l:
+	// WDA was running already); foldAsked is when Foldable last asked.
+	hinge      hinge
+	foldMu     sync.Mutex
+	foldKnown  bool
+	foldable   bool
+	foldAsked  time.Time
+	foldL      *link
+	foldLMu    sync.Mutex
+	foldClosed bool    // under foldLMu: Close ended the hinge's tunnel
+	idle       wdaIdle // rest_wda.go
+
+	logs    appLogs // the apps whose logs a task reads (logs.go)
 	rt      runtimeLog // the phone's runtime log for the person (runtimelog.go)
+	done   chan struct{} // closed by Close; drives webDbg shutdown
+	webDbg *webDebug     // all-interfaces CDP web debug port while the phone is open
 	procMu  sync.Mutex
 	procSvc *instruments.DeviceInfoService // lists processes for logs
 
 	imageDir string // Pinky's folder for developer disk images (checkup.go)
 
 	log *slog.Logger // slow reads, with what took the time; nil: none
-
-	done   chan struct{} // closed by Close; drives webDbg shutdown
-	webDbg *webDebug     // all-interfaces CDP 「网页调试口」 while the phone is open
 
 	// appsFn lists a Simulator's apps (simctl), which has no installation
 	// proxy; nil on a phone.
@@ -94,8 +123,9 @@ type WDADevice struct {
 
 // openWDA connects to a WDA server that is running and reads the screen's
 // size. run, when not nil, is the test run that hosts it and is stopped on
-// Close.
-func openWDA(ctx context.Context, info driver.Info, c *wdaClient, entry goios.DeviceEntry, run *wdaRun) (*WDADevice, error) {
+// Close. lang reads the language the phone is set to, for OCR; nil when
+// there is no way to know it.
+func openWDA(ctx context.Context, info driver.Info, c *wdaClient, entry goios.DeviceEntry, run *wdaRun, lang func(context.Context) (string, error)) (*WDADevice, error) {
 	st, err := c.waitReady(ctx)
 	if err != nil {
 		return nil, err
@@ -124,9 +154,19 @@ func openWDA(ctx context.Context, info driver.Info, c *wdaClient, entry goios.De
 	c.gone = d.gone
 	c.enter = d.idle.enter
 	d.idle.init()
-	ocrWarm() // as Device.run does
+	d.lang = phoneLanguages(lang)
+	d.lang.Refresh() // as Device.run does
 	d.done = make(chan struct{})
 	return d, nil
+}
+
+// lockdownLanguageOf reads the language of the phone at e from lockdown
+// (lockdownLanguage); nil for a simulator, which has no lockdown.
+func lockdownLanguageOf(e goios.DeviceEntry) func(context.Context) (string, error) {
+	if e.DeviceID == 0 {
+		return nil
+	}
+	return func(ctx context.Context) (string, error) { return lockdownLanguage(ctx, e) }
 }
 
 func (d *WDADevice) startWebDebug() {
@@ -142,7 +182,6 @@ func (d *WDADevice) startWebDebug() {
 	d.webDbg = startWebDebugPort(entry, d.info.ID, d.done, d.log)
 }
 
-// WebDebugAddr returns the iPhone 网页调试口 URL while listening, or "".
 func (d *WDADevice) WebDebugAddr() string {
 	if d == nil {
 		return ""
@@ -150,14 +189,16 @@ func (d *WDADevice) WebDebugAddr() string {
 	return d.webDbg.Addr()
 }
 
+
 // gone wraps err, a request that failed to reach WDA, as driver.ErrOffline
 // once WDA is gone, so the phone does not stay open with every call
 // failing: the gateway reads driver.ErrOffline as the phone having dropped,
 // and opens it again, which starts the runner anew. A runner Pinky started
 // is gone when its test ended (testmanagerd ends it when the runner dies)
 // or the tunnel stopped; while it runs, a failed request is only that. A
-// runner Pinky did not start (Xcode's) gives no such sign: it is gone when
-// its port no longer takes connections.
+// runner Pinky did not start (Xcode's), and a Simulator's, whose test run
+// is not d.run, give no such sign: they are gone when their port no longer
+// takes connections.
 func (d *WDADevice) gone(err error) error {
 	if err == nil || errors.Is(err, driver.ErrOffline) {
 		return err
@@ -288,13 +329,18 @@ func (s *wdaStart) running() bool {
 // open waits for WebDriverAgent to answer and opens the phone through it;
 // the device then owns the run and the tunnel. It stops waiting when the
 // run ends, and returns errAutomation as soon as the phone asks for its
-// passcode, leaving the start to the caller, to stop or keep. Once WDA
-// answers, a leftover asking flag (a missed completion log line after the
-// passcode was entered) must not cancel the open: that used to loop
-// Connecting forever until Pinky restarted.
+// passcode, leaving the start to the caller, to stop or keep.
+// clearAsking forgets a leftover automation-passcode wait on this start.
+func (s *wdaStart) clearAsking() {
+	if s == nil || s.run == nil || s.run.log == nil {
+		return
+	}
+	s.run.log.clearAsking()
+}
+
 func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, error) {
 	if s.run == nil {
-		d, err := openWDA(ctx, info, s.c, s.base, nil)
+		d, err := openWDA(ctx, info, s.c, s.base, nil, lockdownLanguageOf(s.base))
 		if err != nil {
 			return nil, err
 		}
@@ -334,7 +380,7 @@ func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, erro
 			}
 		}
 	}()
-	d, err := openWDA(wctx, info, s.c, s.base, s.run)
+	d, err := openWDA(wctx, info, s.c, s.base, s.run, lockdownLanguageOf(s.base))
 	if err != nil {
 		if alive, rerr := s.run.alive(); !alive && rerr != nil {
 			err = fmt.Errorf("start WebDriverAgent: %w", rerr)
@@ -348,7 +394,7 @@ func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, erro
 				// Passcode entered; a cancel from a stale asking flag must
 				// not stop the runner or report NeedsSetup again.
 				s.clearAsking()
-				d, err = openWDA(ctx, info, s.c, s.base, s.run)
+				d, err = openWDA(ctx, info, s.c, s.base, s.run, lockdownLanguageOf(s.base))
 			}
 		}
 		if err != nil {
@@ -358,14 +404,6 @@ func (s *wdaStart) open(ctx context.Context, info driver.Info) (*WDADevice, erro
 	d.l = s.l
 	d.startWebDebug()
 	return d, nil
-}
-
-// clearAsking forgets a leftover automation-passcode wait on this start.
-func (s *wdaStart) clearAsking() {
-	if s == nil || s.run == nil || s.run.log == nil {
-		return
-	}
-	s.run.log.clearAsking()
 }
 
 // stop ends what the start began.
@@ -379,7 +417,7 @@ func (s *wdaStart) stop() {
 }
 
 func OpenWDAURL(ctx context.Context, base, mjpeg string) (*WDADevice, error) {
-	return openWDA(ctx, driver.Info{ID: base, Platform: driver.IOS, Name: "WebDriverAgent", Connection: "usb", State: driver.StateOnline}, newWDAURL(base, mjpeg), goios.DeviceEntry{}, nil)
+	return openWDA(ctx, driver.Info{ID: base, Platform: driver.IOS, Name: "WebDriverAgent", Connection: "usb", State: driver.StateOnline}, newWDAURL(base, mjpeg), goios.DeviceEntry{}, nil, nil)
 }
 
 // Info implements driver.Device.
@@ -413,16 +451,35 @@ func (d *WDADevice) source(ctx context.Context) (*wdaNode, error) {
 	return d.tree(ctx, wdaDepth)
 }
 
-// sourceNow reads WDA's tree and records the orientation from it. In
-// landscape, XCTest gives an alert's window the panel's native frame
-// instead of the interface's (seen on the iPad Simulator, iPadOS 26.5:
-// Settings' Enable Dictation? alert, its buttons tall and narrow); such
-// windows are turned upright the way the picture is. Reads go through
+// sourceNow reads WDA's tree, without the children XCTest lists twice
+// (dropRepeats), and records the orientation from it. In landscape, XCTest
+// gives an alert's window the panel's native frame instead of the
+// interface's (seen on the iPad Simulator, iPadOS 26.5: Settings' Enable
+// Dictation? alert, its buttons tall and narrow); such windows are turned
+// upright the way the picture is. An app that does not fill an iPad's screen
+// tells neither the orientation nor its place, and may not be the one on
+// top: onScreenTree finds that and moves it onto the screen. Reads go through
 // tree, one at a time.
 func (d *WDADevice) sourceNow(ctx context.Context) (*wdaNode, error) {
+	if err := d.unpin(ctx); err != nil {
+		return nil, err
+	}
 	root, err := d.c.source(ctx)
 	if err != nil {
 		return nil, err
+	}
+	dropRepeats(root)
+	if d.iPad() {
+		root = d.onScreenTree(ctx, root)
+		upright := root.place != nil || d.uprightBoard(ctx, root)
+		top := wdaTop{}
+		if root.top != nil {
+			top = *root.top
+		}
+		d.noteTop(top)
+		if upright || top.state == topUnknown && top.bare {
+			return root, nil // a tree that is not listed tells no turn either
+		}
 	}
 	d.seeOrientation(root.Rect.Width, root.Rect.Height)
 	if sideways := sidewaysWindows(root); len(sideways) > 0 {
@@ -466,6 +523,50 @@ func turnTree(n *wdaNode, w, h float64, q quarter) {
 	for i := range n.Children {
 		turnTree(&n.Children[i], w, h, q)
 	}
+}
+
+// dropRepeats leaves out the children XCTest lists twice. Its snapshot of
+// an element sometimes holds one of the element's children twice: the same
+// accessibility element, which WDA's element queries find under one uid,
+// with the same attributes and descendants (the iPhone 17e Simulator, iOS
+// 27.0, WDA 16.15.3: the Dictate button in the search fields of Settings
+// and Files, the dictation key beside the keyboard, the scroll bars of most
+// scroll views). WDA writes the snapshot as it is, so such an element was
+// listed twice, under two refs; the iOS 27 path walks each element once.
+// A child that repeats an earlier sibling in all that Pinky reads of it,
+// down to its last descendant, goes when it has a label or an identifier
+// and a size. Containers with neither, and a keyboard's zero-size padding
+// keys, can read the same and be other elements (other uids), so they stay.
+func dropRepeats(root *wdaNode) {
+	type key struct {
+		typ, label, id string
+		r              wdaRect
+	}
+	kept := map[key][]int{} // one node's children so far, by key
+	var walk func(n *wdaNode)
+	walk = func(n *wdaNode) {
+		if len(n.Children) > 1 {
+			clear(kept)
+			out := n.Children[:0]
+			for _, c := range n.Children {
+				label, id := strings.TrimSpace(strOr(c.Label)), strOr(c.Identifier)
+				if (label != "" || id != "") && c.Rect.Width > 0 && c.Rect.Height > 0 {
+					k := key{c.Type, label, id, c.Rect}
+					if slices.ContainsFunc(kept[k], func(i int) bool { return reflect.DeepEqual(out[i], c) }) {
+						continue
+					}
+					kept[k] = append(kept[k], len(out))
+				}
+				out = append(out, c)
+			}
+			clear(n.Children[len(out):])
+			n.Children = out
+		}
+		for i := range n.Children {
+			walk(&n.Children[i])
+		}
+	}
+	walk(root)
 }
 
 // landscapeTurn is how far the panel is turned in landscape: from GET
@@ -518,18 +619,37 @@ func (d *WDADevice) seeOrientation(w, h float64) {
 // size returns the screen's size in pixels the right way up, for the
 // orientation last seen.
 func (d *WDADevice) size() (int, int) {
+	w, h := d.dims()
 	switch d.landscape.Load() {
 	case wdaLandscape:
-		return max(d.width, d.height), min(d.width, d.height)
+		return max(w, h), min(w, h)
 	case wdaPortrait:
-		return min(d.width, d.height), max(d.width, d.height)
+		return min(w, h), max(w, h)
 	}
+	return w, h
+}
+
+// dims returns width and height as they were read.
+func (d *WDADevice) dims() (int, int) {
+	d.geomMu.Lock()
+	defer d.geomMu.Unlock()
 	return d.width, d.height
 }
 
 // sizeNow reads the orientation and returns the screen's size, for input
-// that no read of the screen came before (the unlock swipe).
+// that no read of the screen came before (the unlock swipe). On an iPad, GET
+// /window/size may be a window's, and GET /rotation tells.
 func (d *WDADevice) sizeNow(ctx context.Context) (int, int) {
+	if d.iPad() {
+		if q, ok := d.turnNow(ctx); ok {
+			if q.swaps() {
+				d.landscape.Store(wdaLandscape)
+			} else {
+				d.landscape.Store(wdaPortrait)
+			}
+			return d.size()
+		}
+	}
 	var ws struct {
 		Width  float64 `json:"width"`
 		Height float64 `json:"height"`
@@ -550,8 +670,32 @@ func (d *WDADevice) toPoints(p screen.Point) wdaPoint {
 
 // Observe implements driver.Device: WDA's page source, with frames. A tree
 // that does not come in time, or an app whose tree is known to be too slow,
-// makes a read of what OCR finds in a picture instead (wda_tree.go).
+// makes a read of what OCR finds in a picture instead (wda_tree.go). An app
+// that has just come to the front and lists nothing yet, or whose page is
+// still to come, is read again once it lists something and its page came
+// (wda_start.go).
 func (d *WDADevice) Observe(ctx context.Context, opt driver.ObserveOptions) (*screen.Screen, error) {
+	before := d.trees.shown()
+	start := time.Now()
+	s, root, named, err := d.observeOnce(ctx, opt)
+	if err == nil && d.unsettled(s, named) && awaitSettled(ctx, time.Since(start)) {
+		if again, tree, _, err := d.observeOnce(ctx, opt); err == nil {
+			s, root = again, tree
+		}
+	}
+	if err != nil || !d.startingUp(s, root, before) || !d.awaitStart(ctx, s.App.ID) {
+		return s, err
+	}
+	// The picture and OCR's text are taken again with the tree.
+	if again, _, _, err := d.observeOnce(ctx, opt); err == nil {
+		return again, nil
+	}
+	return s, nil
+}
+
+// observeOnce is one read of the screen (Observe), with the tree it listed,
+// if any, and the app WebDriverAgent named as in front.
+func (d *WDADevice) observeOnce(ctx context.Context, opt driver.ObserveOptions) (*screen.Screen, *wdaNode, wdaApp, error) {
 	var (
 		wg       sync.WaitGroup
 		root     *wdaNode
@@ -626,7 +770,10 @@ func (d *WDADevice) Observe(ctx context.Context, opt driver.ObserveOptions) (*sc
 			go func() {
 				defer wg.Done()
 				<-known
-				if app.BundleID != "" {
+				// On an iPad, another app's window may be over the one in
+				// front, one that fills the screen too: the picture waits
+				// for the tree, which tells (wda_front.go).
+				if app.BundleID != "" && !d.iPad() {
 					w, h := d.size()
 					gate.early([]*screen.Screen{{Width: w, Height: h, Orientation: orientationOf(w, h),
 						App: d.appInfo(ctx, app, nil), Locked: locked}})
@@ -635,6 +782,7 @@ func (d *WDADevice) Observe(ctx context.Context, opt driver.ObserveOptions) (*sc
 		}
 	}
 	wg.Wait()
+	named := app
 	treeless := level == treeNone
 	if srcErr != nil && tctx.Err() != nil && ctx.Err() == nil {
 		// The tree did not come in time: the read goes on without it, and
@@ -644,7 +792,33 @@ func (d *WDADevice) Observe(ctx context.Context, opt driver.ObserveOptions) (*sc
 	} else if srcErr == nil && !treeless && tm.source >= wdaTreeSlow {
 		d.trees.slower(d.appOr(app), level, time.Now())
 	}
-	d.trees.sawApp(app.BundleID)
+	// What is on top, where that is not WebDriverAgent's app in front. The
+	// lock screen is SpringBoard's.
+	top := wdaTop{}
+	switch {
+	case !d.iPad() || srcErr != nil:
+	case locked:
+		// An app's tree is not the lock screen's.
+		top.bare = root != nil && root.top != nil && root.top.state == topApp
+	case root == nil:
+		top = d.topNow(ctx, app.BundleID)
+		d.noteTop(top)
+	case root.top != nil:
+		top = *root.top
+	}
+	switch top.state {
+	case topApp:
+		if root != nil || top.app.BundleID != app.BundleID {
+			app = top.app
+		}
+	case topHome:
+		app = wdaApp{BundleID: springBoard}
+	case topNone:
+		if top.app.BundleID != "" {
+			app = top.app // the one the tree is of, whatever came between
+		}
+	}
+	d.trees.sawApp(app)
 	// At the end, once the picture is in (pictured.Wait below).
 	defer func() { d.noteSlowRead(start, tm, root, gate != nil) }()
 	w, h := d.size() // d.source saw the orientation
@@ -658,32 +832,58 @@ func (d *WDADevice) Observe(ctx context.Context, opt driver.ObserveOptions) (*sc
 	if srcErr == nil {
 		s.App = d.appInfo(ctx, app, root)
 	}
-	if gate == nil && treeless {
+	if top.state == topUnknown {
+		s.App = screen.App{} // which MayCapture refuses
+	}
+	// Nothing but the picture tells where the app is (wda_window.go): a
+	// read without OCR takes one too, when it may, so that it agrees with
+	// one that has it, and lists nothing of its text.
+	lost := srcErr == nil && !treeless && root.place != nil && root.place.state == windowUnsure
+	forPlace := lost && gate == nil && opt.MayCapture != nil
+	if gate == nil && treeless || forPlace {
 		gate = newCaptureGate(opt.MayCapture, picture)
 	}
 	if gate != nil {
-		use := gate.late(s)
+		use := (!top.bare || top.state == topHome) && top.mayWith(opt, s) && gate.late(s)
 		pictured.Wait()
 		if !use {
 			lines, ocrDone = nil, false
 		}
 	}
 	if srcErr != nil {
-		return nil, fmt.Errorf("observe: %w", srcErr)
+		return nil, nil, named, fmt.Errorf("observe: %w", srcErr)
 	}
 	if treeless {
 		s.TreeTooSlow = true
 		if ocrDone {
 			addOCR(s, lines)
 		}
-		return s, nil
+		return s, nil, named, nil
+	}
+	if top.bare {
+		// The app on top is known, and nothing of it: the tree is another's.
+		s.Partial = true
+		if ocrDone {
+			addOCR(s, lines)
+		}
+		return s, root, named, nil
 	}
 	s.Partial = level == treeShallow
-	scale := d.scale
-	if root.Rect.Width > 0 {
-		scale = float64(w) / root.Rect.Width
+	if lost {
+		var text []ocrLine
+		if ocrDone && !(picSized && picWide != (w > h)) {
+			text = lines
+		}
+		if placed := d.placeByLabels(root, text); placed != nil {
+			s.Elements, s.Keyboard, s.KeyboardFrame = d.elementsOf(placed)
+		} else {
+			s.Elements, s.Keyboard, _ = d.elementsOf(root)
+			unplaced(s.Elements, text, w, h)
+		}
+		ocrDone = ocrDone && !forPlace
+	} else {
+		s.Elements, s.Keyboard, s.KeyboardFrame = d.elementsOf(root)
 	}
-	s.Elements, s.Keyboard, s.KeyboardFrame = wdaScreenElements(root, scale, w, h, wdaTreeApp(root))
 	if len(s.Elements) == 0 && !locked {
 		// Nothing of the app in its tree: the lock screen may be in front
 		// while lockdown says unlocked (GitHub issue #7: a first read gave
@@ -691,7 +891,7 @@ func (d *WDADevice) Observe(ctx context.Context, opt driver.ObserveOptions) (*sc
 		// knows whether the lock screen shows.
 		if l, err := d.c.locked(ctx); err == nil && l {
 			s.Locked = true
-			return s, nil
+			return s, root, named, nil
 		}
 	}
 	if ocrDone && picSized && picWide != (w > h) {
@@ -710,7 +910,24 @@ func (d *WDADevice) Observe(ctx context.Context, opt driver.ObserveOptions) (*sc
 	if ocrDone {
 		addOCR(s, lines)
 	}
-	return s, nil
+	return s, root, named, nil
+}
+
+// elementsOf lists a tree's elements, in pixels of the screen the way it is
+// turned now. One that something else may lie over has no place.
+func (d *WDADevice) elementsOf(root *wdaNode) ([]screen.Element, bool, screen.Rect) {
+	w, h := d.size()
+	scale := d.scale
+	if root.Rect.Width > 0 {
+		scale = float64(w) / root.Rect.Width
+	}
+	els, keyboard, kb := wdaElementsIn(root, scale, w, h, root.place.windowIn(scale, w, h), wdaTreeApp(root))
+	for i := range els {
+		if root.covered(els[i].Bounds.Center(), scale) {
+			els[i].Bounds = screen.Rect{}
+		}
+	}
+	return els, keyboard, kb
 }
 
 // pictureWide reports whether a picture (JPEG or PNG) is wider than it is
@@ -751,13 +968,18 @@ func addOCR(s *screen.Screen, lines []ocrLine) {
 	s.Elements = append(s.Elements, ocrExtras(s.Elements, lines, s.Width, s.Height)...)
 }
 
-// readText reads a picture's text.
+// readText reads a picture's text, in the phone's languages.
 func (d *WDADevice) readText(pic []byte) ([]ocrLine, error) {
 	if d.recognize != nil {
 		return d.recognize(pic)
 	}
-	return recognizeText(pic, ocrOptions{Languages: ocrLanguages})
+	return recognizeText(pic, ocrOptions{Languages: d.lang.Languages()})
 }
+
+// Language implements driver.LanguageReporter.
+func (d *WDADevice) Language() string { return d.lang.Language() }
+
+var _ driver.LanguageReporter = (*WDADevice)(nil)
 
 // appOr is a's bundle id, or the last read's app when WDA did not say
 // (its answer waited behind the tree).
@@ -845,6 +1067,8 @@ func (d *WDADevice) appInfo(ctx context.Context, a wdaApp, root *wdaNode) screen
 // app that opened them.
 var homeScreenServices = map[string]bool{
 	"DockFolderViewService": true,
+	// Its bundle id on the iPadOS 26.5 Simulator.
+	"DocumentManager.DockFolderViewService": true,
 }
 
 // homeScreenService reports whether WDA's app in front is one of
@@ -900,10 +1124,19 @@ func (d *WDADevice) Screenshot(ctx context.Context) (image.Image, error) {
 func (d *WDADevice) Tap(ctx context.Context, p screen.Point, opt driver.TapOptions) error {
 	hold := 60 * time.Millisecond
 	if opt.LongPress {
+		if opt.Taps() > 1 {
+			return errors.New("a long press taps once")
+		}
 		hold = 800 * time.Millisecond
 	}
 	d.inputMu.Lock()
 	defer d.inputMu.Unlock()
+	if err := d.unpin(ctx); err != nil {
+		return err
+	}
+	if n := opt.Taps(); n > 1 {
+		return d.c.taps(ctx, d.toPoints(p), n, driver.MultiTapHold, driver.MultiTapGap)
+	}
 	return d.c.gesture(ctx, []wdaPoint{d.toPoints(p)}, 0, hold)
 }
 
@@ -914,6 +1147,9 @@ func (d *WDADevice) Swipe(ctx context.Context, from, to screen.Point, dur time.D
 	}
 	d.inputMu.Lock()
 	defer d.inputMu.Unlock()
+	if err := d.unpin(ctx); err != nil {
+		return err
+	}
 	return d.c.gesture(ctx, []wdaPoint{d.toPoints(from), d.toPoints(to)}, dur, 0)
 }
 
@@ -923,8 +1159,11 @@ func (d *WDADevice) Swipe(ctx context.Context, from, to screen.Point, dur time.D
 func (d *WDADevice) Type(ctx context.Context, text string, opt driver.TypeOptions) error {
 	d.inputMu.Lock()
 	defer d.inputMu.Unlock()
+	if err := d.unpin(ctx); err != nil {
+		return fmt.Errorf("type: %w", err)
+	}
 	if !opt.Append {
-		if err := d.c.clearFocused(ctx); err != nil {
+		if err := d.clearField(ctx); err != nil {
 			if errors.Is(err, errNoFocus) {
 				return fmt.Errorf("type: %v: %w", err, driver.ErrNotFound)
 			}
@@ -942,6 +1181,43 @@ func (d *WDADevice) Type(ctx context.Context, text string, opt driver.TypeOption
 		}
 	}
 	return nil
+}
+
+// topLostError refuses an input while nothing tells which app is on top of an
+// iPad's screen: nothing was sent. It is a driver.ErrUnsupported, which the
+// gateway reports as an error after which nothing was done, not as an
+// uncertain action.
+type topLostError string
+
+func (e topLostError) Error() string { return string(e) }
+
+func (topLostError) Is(target error) bool { return target == driver.ErrUnsupported }
+
+const (
+	// ErrBackLost refuses to go back in an app Pinky cannot name or whose
+	// tree did not come.
+	ErrBackLost topLostError = "Pinky cannot tell what is on top of the iPad's screen, so it did not go back; bring the app to the front (launch it, or tap its window) and observe again"
+	// ErrTopLost refuses to empty a field in an app Pinky cannot name.
+	ErrTopLost topLostError = "Pinky cannot tell which app is on top of the iPad's screen, so it did not empty the field and typed nothing; bring the app to the front (launch it, or tap its window) and observe again"
+)
+
+// clearField empties the field with the keyboard focus, which WebDriverAgent
+// looks for in the active app: the one on top, where Pinky knows better than
+// it which that is (wda_front.go). Text goes to the focus, whosever it is.
+// While nothing tells which app is on top, the field is left alone. The
+// caller holds inputMu.
+func (d *WDADevice) clearField(ctx context.Context) error {
+	if d.topLost.Load() {
+		return ErrTopLost
+	}
+	if app, _ := d.topApp.Load().(string); app != "" {
+		d.pinned.Store(true)
+		defer d.unpin(ctx)
+		if err := d.activeAppSetting(ctx, app); err != nil {
+			return err
+		}
+	}
+	return d.c.clearFocused(ctx)
 }
 
 // wdaKeys are the keys WDA types as characters (XCUIKeyboardKey values).
@@ -987,6 +1263,9 @@ func (d *WDADevice) Key(ctx context.Context, k driver.Key) error {
 	if s, ok := wdaKeys[k]; ok {
 		d.inputMu.Lock()
 		defer d.inputMu.Unlock()
+		if err := d.unpin(ctx); err != nil {
+			return err
+		}
 		return d.c.keys(ctx, s)
 	}
 	if u, ok := wdaHIDKeys[k]; ok {
@@ -1005,20 +1284,29 @@ func (d *WDADevice) back(ctx context.Context) error {
 	// The app of the last read is most likely still in front: where its
 	// tree is too slow, a shallow one has the bar, and with none at all
 	// the swipe goes at once.
+	bare := false
 	if level := d.trees.level(d.trees.last(), time.Now()); level != treeNone {
 		tctx, cancel := context.WithTimeout(ctx, wdaBackWait)
 		root, err := d.tree(tctx, level.depth())
 		cancel()
-		if err == nil {
-			if p, ok := backButton(root, d.scale); ok {
+		// Known to be on top, but the tree is another's.
+		bare = err == nil && root.top != nil && root.top.state == topApp && root.top.bare
+		if err == nil && !bare && !d.topLost.Load() && (root.place == nil || root.place.state == windowPlaced) {
+			if p, ok := backButton(root, d.scale); ok && !root.covered(p, d.scale) {
 				return d.Tap(ctx, p, driver.TapOptions{})
 			}
 		}
+	}
+	if bare || d.topLost.Load() {
+		return ErrBackLost
 	}
 	w, h := d.size()
 	y := h / 2
 	d.inputMu.Lock()
 	defer d.inputMu.Unlock()
+	if err := d.unpin(ctx); err != nil {
+		return err
+	}
 	from, to := d.toPoints(screen.Point{X: 0, Y: y}), d.toPoints(screen.Point{X: w * 7 / 10, Y: y})
 	from.X = 0
 	return d.c.gesturePath(ctx, []wdaPoint{from, from, to}, []time.Duration{0, 50 * time.Millisecond, 250 * time.Millisecond}, 0)
@@ -1120,32 +1408,28 @@ func (d *WDADevice) Launch(ctx context.Context, app string) error {
 	return nil
 }
 
-// resolveApp turns a display name into a bundle id through the app list.
-// Without one (WDA at a URL), the name is taken as a bundle id.
+// resolveApp turns a display name into a bundle id through the app list,
+// as on the CoreDevice path (appCatalog.resolve). Without one (WDA at a
+// URL), the name is taken as a bundle id.
 func (d *WDADevice) resolveApp(ctx context.Context, app string) (string, error) {
 	app = strings.TrimSpace(app)
 	if app == "" {
 		return "", fmt.Errorf("no app given: %w", driver.ErrNotFound)
 	}
-	if d.entry.DeviceID == 0 && d.appsFn == nil {
+	if d.appsFn != nil {
+		apps, err := d.appsFn(ctx)
+		if err != nil {
+			return "", err
+		}
+		if id, ok := findAppID(apps, app); ok {
+			return id, nil
+		}
+		return "", fmt.Errorf("app %q: %w", app, driver.ErrNotFound)
+	}
+	if d.entry.DeviceID == 0 {
 		return app, nil
 	}
-	apps, err := d.Apps(ctx)
-	if err != nil {
-		return "", err
-	}
-	for _, a := range apps {
-		if a.ID == app {
-			return a.ID, nil
-		}
-	}
-	for _, a := range apps {
-		if strings.EqualFold(a.Name, app) || strings.EqualFold(a.ID, app) ||
-			slices.ContainsFunc(a.Aliases, func(n string) bool { return strings.EqualFold(n, app) }) {
-			return a.ID, nil
-		}
-	}
-	return "", fmt.Errorf("app %q: %w", app, driver.ErrNotFound)
+	return d.appCache().resolve(ctx, app, d.readAppList)
 }
 
 // Apps implements driver.Device, through the installation proxy, or simctl
@@ -1157,38 +1441,47 @@ func (d *WDADevice) Apps(ctx context.Context) ([]driver.App, error) {
 	if d.entry.DeviceID == 0 {
 		return nil, fmt.Errorf("app list: %w", driver.ErrUnsupported)
 	}
+	c := d.appCache()
+	// One read at a time, and none kept that began before an install
+	// (appsChanged).
+	if _, err := c.await(ctx, appCacheTTL, d.readAppList); err != nil {
+		return nil, err
+	}
+	return c.list(), nil
+}
+
+// AppsNow implements driver.AppsNower: the list as it is, one older than
+// appCacheTTL read again in the background, as on the CoreDevice path
+// (appCatalog.ready). A Simulator's comes from simctl, as for Apps.
+func (d *WDADevice) AppsNow(ctx context.Context) ([]driver.App, error) {
+	if d.appsFn != nil {
+		return d.appsFn(ctx)
+	}
+	if d.entry.DeviceID == 0 {
+		return nil, fmt.Errorf("app list: %w", driver.ErrUnsupported)
+	}
+	c := d.appCache()
+	if err := c.ready(ctx, d.readAppList); err != nil {
+		return nil, err
+	}
+	return c.list(), nil
+}
+
+var _ driver.AppsNower = (*WDADevice)(nil)
+
+// appCache returns the app catalog, empty until read.
+func (d *WDADevice) appCache() *appCatalog {
 	d.appMu.Lock()
+	defer d.appMu.Unlock()
 	if d.apps == nil {
 		d.apps = &appCatalog{}
 	}
-	c := d.apps
-	d.appMu.Unlock()
-	c.mu.Lock()
-	fresh := c.apps != nil && time.Since(c.at) < appCacheTTL
-	apps := append([]driver.App(nil), c.apps...)
-	c.mu.Unlock()
-	if fresh {
-		return apps, nil
-	}
-	type result struct {
-		list appList
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		list, err := browseApps(&link{base: d.entry})
-		ch <- result{list, err}
-	}()
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			return nil, r.err
-		}
-		c.set(r.list)
-		return append([]driver.App(nil), r.list.apps...), nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return d.apps
+}
+
+// readAppList reads the app list from the phone, through usbmuxd.
+func (d *WDADevice) readAppList() (appList, error) {
+	return browseApps(&link{base: d.entry})
 }
 
 // Locked implements driver.LockReporter: whether the phone needs its
@@ -1210,6 +1503,7 @@ func (d *WDADevice) Stream(ctx context.Context, opt driver.StreamOptions) (drive
 		return nil, err
 	}
 	d.interfaceTurn(ctx) // the first frames' turn
+	w0, h0 := d.dims()
 	s, err := startFrameStreamLog(ctx, d.log, func(ctx context.Context) (frameSource, error) {
 		src, err := openMJPEG(ctx, d.c.long, d.c.mjpeg)
 		if r, ok := src.(*mjpegReader); ok {
@@ -1217,7 +1511,7 @@ func (d *WDADevice) Stream(ctx context.Context, opt driver.StreamOptions) (drive
 			r.upside = d.cachedPictureTurn
 		}
 		return src, err
-	}, d.width, d.height)
+	}, w0, h0)
 	if err != nil {
 		return nil, err
 	}
@@ -1337,20 +1631,11 @@ func (d *WDADevice) videoSize() (int, int) {
 // the test run Pinky started; WDA itself stays installed.
 func (d *WDADevice) Close() error {
 	d.closeOnce.Do(func() {
-		if d.done != nil {
-			close(d.done)
-		}
 		d.webDbg.stop()
+		d.rt.stop()
 		d.trees.close()
 		d.idle.close()
-		d.logs.stopAll()
-		d.procMu.Lock()
-		if d.procSvc != nil {
-			d.procSvc.Close()
-			d.procSvc = nil
-		}
-		d.procMu.Unlock()
-		d.rt.stop()
+		d.StopAppLogs()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		d.c.deleteSession(ctx)
 		cancel()
@@ -1362,6 +1647,7 @@ func (d *WDADevice) Close() error {
 				d.leftoverEnded()
 			}
 		}
+		d.closeFoldLink()
 		if d.l != nil {
 			d.l.Close()
 		}

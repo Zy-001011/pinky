@@ -132,14 +132,14 @@ func (d *Device) Push(ctx context.Context, p string, r io.Reader, size int64, mt
 	if size >= 0 && cr.n != size {
 		return fmt.Errorf("android: pushed %d bytes of %s, expected %d", cr.n, rel, size)
 	}
-	// Android 11 and later index files written through /sdcard by
-	// themselves; older versions need the media scanner told, or galleries
-	// and pickers do not see the file.
-	if d.props.SDK > 0 && d.props.SDK < 30 {
-		uri := fileURI(remotePath(rel))
-		if _, err := d.client.Shell(ctx, d.info.ID, "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "+adb.Quote(uri)+" >/dev/null"); err != nil {
-			d.cfg.logf("android: %s: media scan of %s: %v", d.info.ID, rel, err)
-		}
+	// Galleries and photo pickers see a file written through /sdcard only
+	// once the media scanner has scanned it: Android 10 and earlier leave
+	// it out of the media store, and later versions list it as pending,
+	// which only the shell that wrote it sees (GitHub issue #265). The
+	// broadcast returns at once, and the scan follows within a second.
+	uri := fileURI(remotePath(rel))
+	if _, err := d.client.Shell(ctx, d.info.ID, "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "+adb.Quote(uri)+" >/dev/null"); err != nil {
+		d.cfg.logf("android: %s: media scan of %s: %v", d.info.ID, rel, err)
 	}
 	return nil
 }

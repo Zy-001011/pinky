@@ -307,9 +307,10 @@ func TestUnlockWindowPIN(t *testing.T) {
 	}
 	p.on.Store(true)
 	for length, want := range map[time.Duration]string{
-		time.Hour:     "unlock pixel without asking for the next hour",
-		4 * time.Hour: "unlock pixel without asking for the next 4 hours",
-		8 * time.Hour: "unlock pixel without asking for the next 8 hours",
+		time.Hour:      "unlock pixel without asking for the next hour",
+		4 * time.Hour:  "unlock pixel without asking for the next 4 hours",
+		8 * time.Hour:  "unlock pixel without asking for the next 8 hours",
+		24 * time.Hour: "unlock pixel without asking for the next 24 hours",
 	} {
 		reasons = nil
 		if pin, err := p.windowPIN(ctx, "pixel", length); err != nil || pin != "4711" {

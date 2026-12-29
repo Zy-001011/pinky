@@ -60,6 +60,7 @@ type oaPart struct {
 	Type     string      `json:"type"`
 	Text     string      `json:"text,omitempty"`
 	ImageURL *oaImageURL `json:"image_url,omitempty"`
+	shared   bool        // a picture the person shared, not a screenshot (clearOld)
 }
 
 type oaImageURL struct {
@@ -93,7 +94,8 @@ type oaResponse struct {
 		PromptTokens        int64 `json:"prompt_tokens"`
 		CompletionTokens    int64 `json:"completion_tokens"`
 		PromptTokensDetails struct {
-			CachedTokens int64 `json:"cached_tokens"`
+			CachedTokens     int64 `json:"cached_tokens"`
+			CacheWriteTokens int64 `json:"cache_write_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 }
@@ -186,6 +188,9 @@ func (o *openAI) send(ctx context.Context, results []result, text string) (*turn
 	var shared []oaPart // pictures the person shared, with their text
 	if text != "" {
 		shared = imageParts(o.pending)
+		for i := range shared {
+			shared[i].shared = true
+		}
 		o.pending = nil
 	}
 	if o.noImages {
@@ -227,11 +232,12 @@ func (o *openAI) send(ctx context.Context, results []result, text string) (*turn
 		return nil, errors.New("the API answered with no message")
 	}
 	ch := resp.Choices[0]
-	cached := resp.Usage.PromptTokensDetails.CachedTokens
+	cached, written := resp.Usage.PromptTokensDetails.CachedTokens, resp.Usage.PromptTokensDetails.CacheWriteTokens
 	t := &turn{usage: usage{
-		input:     max(0, resp.Usage.PromptTokens-cached),
-		output:    resp.Usage.CompletionTokens,
-		cacheRead: cached,
+		input:      max(0, resp.Usage.PromptTokens-cached-written),
+		output:     resp.Usage.CompletionTokens,
+		cacheRead:  cached,
+		cacheWrite: written,
 	}}
 	if ch.Message.Refusal != "" || ch.FinishReason == "content_filter" {
 		t.refused = true
@@ -319,11 +325,12 @@ func (o *openAI) dropImages() {
 }
 
 // clearOld clears old tool results and screenshots once the history grows
-// past keepChars.
+// past keepChars or keepBytes.
 func (o *openAI) clearOld() {
 	var tools []int
-	size := 0
+	size, rawBytes := 0, 0
 	for i, m := range o.history {
+		rawBytes += oaMessageBytes(m)
 		switch c := m.Content.(type) {
 		case string:
 			if m.Role == "tool" {
@@ -338,29 +345,109 @@ func (o *openAI) clearOld() {
 			}
 		}
 	}
-	if size <= keepChars {
+	if size <= keepChars && rawBytes <= keepBytes {
 		return
 	}
-	if len(tools) <= keepResults {
+	if len(tools) == 0 {
 		return
 	}
-	keep := tools[len(tools)-keepResults]
-	for i := range o.history[:keep] {
-		m := &o.history[i]
-		switch c := m.Content.(type) {
-		case string:
-			if m.Role == "tool" {
-				m.Content = cleared
-			}
-		case []oaPart:
-			var texts []string
-			for _, p := range c {
-				if p.Type == "text" && p.Text != shotLabel {
-					texts = append(texts, p.Text)
-				}
-			}
-			texts = append(texts, cleared)
-			m.Content = strings.Join(texts, "\n")
+	clearedTo := 0
+	clearTo := func(keep int) {
+		for i := clearedTo; i < keep; i++ {
+			rawBytes -= clearOAMessage(&o.history[i])
+		}
+		if keep > clearedTo {
+			clearedTo = keep
 		}
 	}
+	lastTurn := tools[len(tools)-1]
+	for lastTurn > 0 && o.history[lastTurn-1].Role == "tool" {
+		lastTurn--
+	}
+	if len(tools) > keepResults {
+		clearTo(min(tools[len(tools)-keepResults], lastTurn))
+	}
+	if rawBytes <= keepBytes {
+		return
+	}
+	// Still over keepBytes, as with large screenshots: drop older results
+	// one call at a time, never the latest turn's or its screenshots.
+	for _, idx := range tools {
+		if idx > lastTurn || rawBytes <= keepBytes {
+			break
+		}
+		if idx > clearedTo {
+			clearTo(idx)
+		}
+	}
+	// Last, the pictures the person shared: no call brings them back.
+	for i := 0; i < lastTurn && rawBytes > keepBytes; i++ {
+		rawBytes -= dropOAPictures(&o.history[i], true, sharedGone)
+	}
+}
+
+func oaMessageBytes(m oaMessage) int {
+	n := len(m.ReasoningContent)
+	switch c := m.Content.(type) {
+	case string:
+		n += len(c)
+	case []oaPart:
+		for _, p := range c {
+			n += len(p.Text)
+			if p.ImageURL != nil {
+				n += len(p.ImageURL.URL)
+			}
+		}
+	}
+	for _, tc := range m.ToolCalls {
+		n += len(tc.Function.Name) + len(tc.Function.Arguments) + len(tc.ExtraContent)
+	}
+	return n
+}
+
+// clearOAMessage clears a tool result, or a message's screenshots, and
+// returns how many bytes went.
+func clearOAMessage(m *oaMessage) int {
+	if c, ok := m.Content.(string); ok && m.Role == "tool" {
+		m.Content = cleared
+		return len(c) - len(cleared)
+	}
+	return dropOAPictures(m, false, cleared)
+}
+
+// dropOAPictures takes the pictures the person shared, or the screenshots,
+// out of a message, leaves note in their place, and returns how many bytes
+// went.
+func dropOAPictures(m *oaMessage, shared bool, note string) int {
+	parts, ok := m.Content.([]oaPart)
+	if !ok {
+		return 0
+	}
+	before := oaMessageBytes(*m)
+	var kept []oaPart
+	var texts []string
+	dropped, pictures := false, false
+	for _, p := range parts {
+		switch {
+		case p.ImageURL != nil && p.shared == shared:
+			dropped = true
+			continue
+		case p.ImageURL != nil:
+			pictures = true
+		case !shared && p.Text == shotLabel:
+			continue
+		default:
+			texts = append(texts, p.Text)
+		}
+		kept = append(kept, p)
+	}
+	if !dropped {
+		return 0
+	}
+	if pictures {
+		m.Content = append(kept, oaPart{Type: "text", Text: note})
+	} else {
+		m.Content = strings.Join(append(texts, note), "\n")
+	}
+	return before - oaMessageBytes(*m)
 }
